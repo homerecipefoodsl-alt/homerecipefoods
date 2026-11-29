@@ -4552,9 +4552,7 @@ export function AdminCategoriesPanel() {
       } else {
         const updatePayload: Record<string, unknown> = {
           ...payload,
-          createdAt: hasValidTimestamp(existingData?.createdAt)
-            ? existingData!.createdAt
-            : serverTimestamp(),
+          ...(!hasValidTimestamp(existingData?.createdAt) ? { createdAt: serverTimestamp() } : {}),
         };
         for (const unknownKey of getUnknownKeys(existingData!, ALLOWED_CATEGORY_KEYS)) {
           updatePayload[unknownKey] = deleteField();
@@ -4659,9 +4657,7 @@ export function AdminCategoriesPanel() {
           visible: nextVisible,
           active: nextVisible,
           deleted: Boolean(cat.deleted),
-          createdAt: hasValidTimestamp(existingData.createdAt)
-            ? existingData.createdAt
-            : serverTimestamp(),
+          ...(!hasValidTimestamp(existingData.createdAt) ? { createdAt: serverTimestamp() } : {}),
           updatedAt: serverTimestamp(),
         };
         for (const unknownKey of getUnknownKeys(existingData, ALLOWED_CATEGORY_KEYS)) {
@@ -5291,9 +5287,7 @@ export function AdminOccasionsPanel() {
       } else {
         const updatePayload: Record<string, unknown> = {
           ...payload,
-          createdAt: hasValidTimestamp(existingData?.createdAt)
-            ? existingData!.createdAt
-            : serverTimestamp(),
+          ...(!hasValidTimestamp(existingData?.createdAt) ? { createdAt: serverTimestamp() } : {}),
         };
         for (const unknownKey of getUnknownKeys(existingData!, ALLOWED_OCCASION_KEYS)) {
           updatePayload[unknownKey] = deleteField();

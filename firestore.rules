@@ -136,10 +136,14 @@ service cloud.firestore {
       return hasActiveAdminDoc() ? normalizedStaffRole(adminDoc()) : normalizedStaffRole(rbacDoc());
     }
 
+    function isProtectedSuperAdminEmail(email) {
+      return email in ['homerecipefoods.l@gmail.com', 'mdmahmudulhashan0@gmail.com'];
+    }
+
     // Primary Super Admin gate: verified email + active Super Admin authority record in Firestore
     function isPrimarySuperAdmin() {
       return hasVerifiedEmail()
-        && authEmail() == 'mdmahmudulhashan0@gmail.com'
+        && authEmail() == 'homerecipefoods.l@gmail.com'
         && (
           (hasActiveAdminDoc() && normalizedStaffRole(adminDoc()) in ['primary_super_admin', 'super_admin'])
           || (hasActiveRbacDoc() && normalizedStaffRole(rbacDoc()) in ['primary_super_admin', 'super_admin'])
@@ -694,7 +698,7 @@ service cloud.firestore {
           'id', 'sectionKey', 'enabled', 'visible', 'display_order',
           'title_bn', 'title_en', 'subtitle_bn', 'subtitle_en',
           'content_bn', 'content_en', 'ctaTextBn', 'ctaTextEn', 'ctaLink',
-          'cta_bn', 'cta_en', 'cta_link', 'backgroundImage', 'status', 'updatedAt'
+          'cta_bn', 'cta_en', 'cta_link', 'backgroundImage', 'status', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && data.sectionKey in [
@@ -718,6 +722,7 @@ service cloud.firestore {
         && (!('content_en' in data) || (data.content_en is string && data.content_en.size() <= 1000))
         && (!('backgroundImage' in data) || (data.backgroundImage is string && data.backgroundImage.size() <= 400000))
         && (!('status' in data) || data.status in ['draft', 'published', 'archived'])
+        && (!('createdAt' in data) || data.createdAt is timestamp)
         && data.updatedAt is timestamp;
     }
 
@@ -1046,22 +1051,22 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (hasVerifiedEmail()
-            && authEmail() == 'mdmahmudulhashan0@gmail.com'
-            && emailKey == 'mdmahmudulhashan0@gmail.com'
+            && authEmail() == 'homerecipefoods.l@gmail.com'
+            && emailKey == 'homerecipefoods.l@gmail.com'
             && incoming().uid == request.auth.uid
             && incoming().role in ['primary_super_admin', 'super_admin']
             && incoming().status == 'active')
           ||
           (isPrimarySuperAdmin()
-            && emailKey != 'mdmahmudulhashan0@gmail.com'
+            && !isProtectedSuperAdminEmail(emailKey)
             && incoming().role in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
           ||
           (isSuperAdmin()
-            && emailKey != 'mdmahmudulhashan0@gmail.com'
+            && !isProtectedSuperAdminEmail(emailKey)
             && incoming().role in ['admin', 'manager', 'editor', 'moderator', 'support_agent'])
           ||
           (hasPermission('manager_manage')
-            && emailKey != 'mdmahmudulhashan0@gmail.com'
+            && !isProtectedSuperAdminEmail(emailKey)
             && incoming().role == 'manager')
         );
       allow update: if isValidEmailId(emailKey)
@@ -1076,20 +1081,22 @@ service cloud.firestore {
               'permissions', 'role', 'status', 'addedByEmail', 'createdBy', 'updatedAt', 'lastLoginAt'
             ])
             && (
-              (emailKey == 'mdmahmudulhashan0@gmail.com'
+              (isPrimarySuperAdmin()
+                && isProtectedSuperAdminEmail(emailKey)
                 && incoming().role in ['primary_super_admin', 'super_admin']
                 && incoming().status == 'active')
               ||
               (isPrimarySuperAdmin()
-                && emailKey != 'mdmahmudulhashan0@gmail.com'
+                && !isProtectedSuperAdminEmail(emailKey)
                 && incoming().role in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
               ||
-              (emailKey != 'mdmahmudulhashan0@gmail.com'
+              (!isProtectedSuperAdminEmail(emailKey)
+                && existing().role != 'primary_super_admin'
                 && incoming().role in ['admin', 'manager', 'editor', 'moderator', 'support_agent'])
             ))
           ||
           (hasPermission('manager_manage')
-            && emailKey != 'mdmahmudulhashan0@gmail.com'
+            && !isProtectedSuperAdminEmail(emailKey)
             && existing().role == 'manager'
             && incoming().role == 'manager'
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1109,7 +1116,7 @@ service cloud.firestore {
         );
       allow delete: if isSuperAdmin()
         && isValidEmailId(emailKey)
-        && emailKey != 'mdmahmudulhashan0@gmail.com';
+        && !isProtectedSuperAdminEmail(emailKey);
     }
 
     // Admin Username-to-Email Lookup (/admin_usernames/{usernameId})
@@ -1122,9 +1129,13 @@ service cloud.firestore {
         && incoming().username == usernameId
         && incoming().updatedAt == request.time
         && (
-          isSuperAdmin()
-          || (hasPermission('manager_manage') && usernameId != 'mahmud' && incoming().email != 'mdmahmudulhashan0@gmail.com')
-          || (isPrimarySuperAdmin() && usernameId == 'mahmud' && incoming().email == 'mdmahmudulhashan0@gmail.com')
+          (usernameId == 'mahmud'
+            && incoming().email == 'mdmahmudulhashan0@gmail.com'
+            && incoming().active == true
+            && (isPrimarySuperAdmin() || (hasVerifiedEmail() && authEmail() == 'mdmahmudulhashan0@gmail.com' && isSuperAdmin())))
+          || (usernameId != 'mahmud'
+            && (isSuperAdmin()
+              || (hasPermission('manager_manage') && !isProtectedSuperAdminEmail(incoming().email))))
         );
       allow delete: if isSuperAdmin()
         && isValidId(usernameId)
@@ -1169,15 +1180,16 @@ service cloud.firestore {
               'role', 'status', 'createdBy', 'updatedAt', 'lastLoginAt'
             ])
             && (
-              (existing().email == 'mdmahmudulhashan0@gmail.com'
+              (isProtectedSuperAdminEmail(existing().email)
                 && incoming().role in ['primary_super_admin', 'super_admin']
                 && incoming().status == 'active')
               ||
               (isPrimarySuperAdmin()
-                && existing().email != 'mdmahmudulhashan0@gmail.com'
+                && !isProtectedSuperAdminEmail(existing().email)
                 && incoming().role in ['customer', 'primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
               ||
-              (existing().email != 'mdmahmudulhashan0@gmail.com'
+              (!isProtectedSuperAdminEmail(existing().email)
+                && existing().role != 'primary_super_admin'
                 && incoming().role in ['customer', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
             ))
           ||
@@ -1194,7 +1206,7 @@ service cloud.firestore {
       allow delete: if isSuperAdmin()
         && isValidId(userId)
         && userId != request.auth.uid
-        && existing().email != 'mdmahmudulhashan0@gmail.com';
+        && !isProtectedSuperAdminEmail(existing().email);
     }
 
     // Admin Records (/admins/{adminUid}) - Client self-creation/self-elevation strictly prohibited
@@ -1208,8 +1220,8 @@ service cloud.firestore {
         && (
           (adminUid == request.auth.uid
             && hasVerifiedEmail()
-            && authEmail() == 'mdmahmudulhashan0@gmail.com'
-            && incoming().email == 'mdmahmudulhashan0@gmail.com'
+            && authEmail() == 'homerecipefoods.l@gmail.com'
+            && incoming().email == 'homerecipefoods.l@gmail.com'
             && incoming().role == 'primary_super_admin'
             && incoming().active == true
             && incoming().isActive == true
@@ -1220,8 +1232,8 @@ service cloud.firestore {
           (adminUid != request.auth.uid
             && (
               (isPrimarySuperAdmin() && incoming().role in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
-              || (isSuperAdmin() && incoming().role in ['admin', 'manager', 'editor', 'moderator', 'support_agent'] && incoming().email != 'mdmahmudulhashan0@gmail.com')
-              || (hasPermission('manager_manage') && incoming().role == 'manager' && incoming().email != 'mdmahmudulhashan0@gmail.com')
+              || (isSuperAdmin() && incoming().role in ['admin', 'manager', 'editor', 'moderator', 'support_agent'] && !isProtectedSuperAdminEmail(incoming().email))
+              || (hasPermission('manager_manage') && incoming().role == 'manager' && !isProtectedSuperAdminEmail(incoming().email))
             ))
         );
       allow update: if isValidId(adminUid)
@@ -1230,20 +1242,28 @@ service cloud.firestore {
         && incoming().email == existing().email
         && adminUid != request.auth.uid
         && (
-          (isPrimarySuperAdmin() && incoming().role in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
+          (isPrimarySuperAdmin()
+            && !isProtectedSuperAdminEmail(existing().email)
+            && incoming().role in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
+          || (isPrimarySuperAdmin()
+            && isProtectedSuperAdminEmail(existing().email)
+            && incoming().role in ['primary_super_admin', 'super_admin']
+            && incoming().active == true
+            && (!('isActive' in incoming()) || incoming().isActive == true)
+            && (!('status' in incoming()) || incoming().status == 'active'))
           || (isSuperAdmin()
-            && existing().email != 'mdmahmudulhashan0@gmail.com'
+            && !isProtectedSuperAdminEmail(existing().email)
             && existing().role != 'primary_super_admin'
             && incoming().role in ['admin', 'manager', 'editor', 'moderator', 'support_agent'])
           || (hasPermission('manager_manage')
             && existing().role == 'manager'
             && incoming().role == 'manager'
-            && existing().email != 'mdmahmudulhashan0@gmail.com')
+            && !isProtectedSuperAdminEmail(existing().email))
         );
       allow delete: if isSuperAdmin()
         && isValidId(adminUid)
         && adminUid != request.auth.uid
-        && existing().email != 'mdmahmudulhashan0@gmail.com'
+        && !isProtectedSuperAdminEmail(existing().email)
         && existing().role != 'primary_super_admin';
     }
 
@@ -1360,6 +1380,7 @@ service cloud.firestore {
           !('createdBy' in existing())
           || !(existing().createdBy is string)
           || existing().createdBy.trim() == ''
+          || existing().createdBy.size() > 254
           || (('createdBy' in incoming()) && incoming().createdBy == existing().createdBy)
         )
         && incoming().updatedAt == request.time
@@ -1458,21 +1479,14 @@ service cloud.firestore {
         && isValidId(greetingId)
         && incoming().updatedAt == request.time
         && (
-          (greetingId == 'daily' && isValidGreeting(incoming())
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'useDynamicDate', 'customDateText', 'customDateTextEn',
-              'greetingText', 'greetingTextEn', 'greeting_bn', 'greeting_en',
-              'dailyMessage', 'dailyMessageEn', 'message_bn', 'message_en',
-              'specialMessage', 'specialMessageEn', 'special_message_bn', 'special_message_en',
-              'announcement', 'announcementEn', 'announcement_bn', 'announcement_en',
-              'updatedAt'
-            ]))
+          (greetingId == 'daily' && isValidGreeting(incoming()))
           ||
-          (greetingId != 'daily' && isValidGreetingItem(incoming())
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'text_bn', 'text_en', 'type', 'active', 'visible', 'display_order',
-              'durationMs', 'startDate', 'endDate', 'deleted', 'updatedAt'
-            ]))
+          (greetingId != 'daily'
+            && isValidGreetingItem(incoming())
+            && (
+              ('id' in existing() && isValidId(existing().id) && incoming().id == existing().id)
+              || ((!('id' in existing()) || !isValidId(existing().id)) && incoming().id == greetingId)
+            ))
         );
       allow delete: if hasPermission('banners_manage') && isValidId(greetingId) && greetingId != 'daily';
     }
@@ -1531,24 +1545,7 @@ service cloud.firestore {
         && isValidSiteSettings(incoming())
         && incoming().updatedAt == request.time
         && (
-          ((isSuperAdmin() || hasPermission('settings_view')) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'brandName', 'brandNameBn', 'brandNameEn', 'logoUrl', 'faviconUrl',
-            'tagline', 'taglineBn', 'taglineEn',
-            'shortDescriptionBn', 'shortDescriptionEn', 'longDescriptionBn', 'longDescriptionEn',
-            'supportOnline', 'supportPhone', 'brandEmail', 'brandAddressBn', 'brandAddressEn',
-            'messengerUrl', 'facebookUrl', 'instagramUrl', 'youtubeUrl', 'whatsappUrl',
-            'footerTextBn', 'footerTextEn',
-            'announcementEnabled', 'announcementBn', 'announcementEn', 'announcementLink',
-            'primaryColor', 'accentColor', 'heroSlides', 'defaultLanguage',
-            'aiSupportEnabled', 'aiAssistantName', 'aiFallbackMessage', 'aiCustomInstructions',
-            'chatSupportHours', 'chatOfflineMessage', 'chatWelcomeMessage', 'chatCategories',
-            'complaintCategories', 'complaintRefPrefix', 'complaintTemplates',
-            'aboutHeadingEn', 'aboutHeadingBn', 'aboutSubtitleEn', 'aboutSubtitleBn',
-            'aboutStoryEn', 'aboutStoryBn', 'aboutMissionEn', 'aboutMissionBn', 'aboutImageUrl',
-            'contactHeadingEn', 'contactHeadingBn', 'contactSubtitleEn', 'contactSubtitleBn',
-            'supportHoursEn', 'supportHoursBn', 'secondaryPhone', 'officeMapUrl',
-            'updatedAt'
-          ]))
+          (isSuperAdmin() || hasPermission('settings_view'))
           ||
           (hasPermission('showrooms_manage') && settingId == 'main' && incoming().diff(existing()).affectedKeys().hasOnly([
             'aboutHeadingEn', 'aboutHeadingBn', 'aboutSubtitleEn', 'aboutSubtitleBn',

@@ -15,6 +15,7 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   onSnapshot,
   orderBy,
@@ -130,6 +131,112 @@ const ALLOWED_SITE_SETTINGS_KEYS = [
   'secondaryPhone',
   'officeMapUrl',
 ] as const;
+
+const ALLOWED_SITE_SETTINGS_DOC_KEYS = new Set<string>([...ALLOWED_SITE_SETTINGS_KEYS, 'updatedAt']);
+
+const REQUIRED_SITE_SETTINGS_KEYS = [
+  'brandName',
+  'tagline',
+  'supportOnline',
+  'supportPhone',
+  'messengerUrl',
+  'facebookUrl',
+  'instagramUrl',
+  'youtubeUrl',
+  'heroSlides',
+] as const;
+
+const ALLOWED_GREETING_DAILY_KEYS = new Set<string>([
+  'useDynamicDate',
+  'customDateText',
+  'customDateTextEn',
+  'greetingText',
+  'greetingTextEn',
+  'greeting_bn',
+  'greeting_en',
+  'dailyMessage',
+  'dailyMessageEn',
+  'message_bn',
+  'message_en',
+  'specialMessage',
+  'specialMessageEn',
+  'special_message_bn',
+  'special_message_en',
+  'announcement',
+  'announcementEn',
+  'announcement_bn',
+  'announcement_en',
+  'updatedAt',
+]);
+
+const ALLOWED_GREETING_ITEM_KEYS = new Set<string>([
+  'id',
+  'text_bn',
+  'text_en',
+  'type',
+  'active',
+  'visible',
+  'display_order',
+  'durationMs',
+  'startDate',
+  'endDate',
+  'deleted',
+  'createdAt',
+  'updatedAt',
+]);
+
+const ALLOWED_HERO_BANNER_KEYS = new Set<string>([
+  'id',
+  'title',
+  'title_bn',
+  'title_en',
+  'subtitle',
+  'subtitle_bn',
+  'subtitle_en',
+  'displayLanguage',
+  'ctaLabel',
+  'ctaLink',
+  'image',
+  'mobileImage',
+  'order',
+  'active',
+  'visible',
+  'deleted',
+  'startDate',
+  'endDate',
+  'overlayOpacity',
+  'status',
+  'createdAt',
+  'updatedAt',
+]);
+
+const ALLOWED_AI_KNOWLEDGE_KEYS = new Set<string>([
+  'id',
+  'title',
+  'category',
+  'question_bn',
+  'question_en',
+  'answer_bn',
+  'answer_en',
+  'content_bn',
+  'content_en',
+  'active',
+  'visible',
+  'deleted',
+  'order',
+  'createdAt',
+  'updatedAt',
+]);
+
+function needsSiteSettingsSchemaRepair(data: Record<string, unknown>): boolean {
+  for (const reqKey of REQUIRED_SITE_SETTINGS_KEYS) {
+    if (!(reqKey in data)) return true;
+  }
+  for (const key of Object.keys(data)) {
+    if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) return true;
+  }
+  return false;
+}
 
 function buildWhitelistedSiteSettingsPayload(merged: SiteSettings): Record<string, unknown> {
   const src = merged as unknown as Record<string, unknown>;
@@ -809,7 +916,14 @@ export function AdminGreetingPanel() {
       };
 
       if (existingSnap.exists()) {
-        await updateDoc(dailyRef, payload);
+        const existingData = existingSnap.data() as Record<string, unknown>;
+        const updatePayload: Record<string, unknown> = { ...payload };
+        for (const key of Object.keys(existingData)) {
+          if (!ALLOWED_GREETING_DAILY_KEYS.has(key)) {
+            updatePayload[key] = deleteField();
+          }
+        }
+        await updateDoc(dailyRef, updatePayload);
       } else {
         await setDoc(dailyRef, payload);
       }
@@ -911,10 +1025,48 @@ export function AdminGreetingPanel() {
       if (!existingSnap.exists()) {
         throw new AdminAuthError('not-found', 'গ্রিটিং আইটেমটি Firestore-এ পাওয়া যায়নি।');
       }
-      await updateDoc(itemRef, {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      const validId =
+        typeof existingData.id === 'string' && isValidFirestoreId(existingData.id)
+          ? existingData.id
+          : item.id;
+      const itemUpdatePayload: Record<string, unknown> = {
         active: !item.active,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (existingData.id !== validId) itemUpdatePayload.id = validId;
+      if (typeof existingData.text_bn !== 'string') {
+        itemUpdatePayload.text_bn = String(item.text_bn || '').slice(0, 240);
+      }
+      if (typeof existingData.text_en !== 'string') {
+        itemUpdatePayload.text_en = String(item.text_en || '').slice(0, 240);
+      }
+      if (
+        typeof existingData.type !== 'string' ||
+        !['greeting', 'welcome', 'announcement', 'rotating'].includes(existingData.type)
+      ) {
+        itemUpdatePayload.type = item.type || 'greeting';
+      }
+      if (typeof existingData.visible !== 'boolean') {
+        itemUpdatePayload.visible = item.visible !== false;
+      }
+      if (
+        typeof existingData.display_order !== 'number' ||
+        !Number.isInteger(existingData.display_order) ||
+        existingData.display_order < 0 ||
+        existingData.display_order > 1000
+      ) {
+        itemUpdatePayload.display_order = Math.min(
+          1000,
+          Math.max(0, Math.round(Number(item.display_order) || 1))
+        );
+      }
+      for (const key of Object.keys(existingData)) {
+        if (!ALLOWED_GREETING_ITEM_KEYS.has(key)) {
+          itemUpdatePayload[key] = deleteField();
+        }
+      }
+      await updateDoc(itemRef, itemUpdatePayload);
       await logAdminActivity(
         'toggle_active',
         'greetings',
@@ -1562,7 +1714,14 @@ export function AdminSettingsPanel() {
       const existingSnap = await fetchDocFromServer(settingsRef);
       operation = existingSnap.exists() ? 'UPDATE' : 'CREATE';
       if (existingSnap.exists()) {
-        await updateDoc(settingsRef, payload);
+        const existingData = existingSnap.data() as Record<string, unknown>;
+        const updatePayload: Record<string, unknown> = { ...payload };
+        for (const key of Object.keys(existingData)) {
+          if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+            updatePayload[key] = deleteField();
+          }
+        }
+        await updateDoc(settingsRef, updatePayload);
       } else {
         await setDoc(settingsRef, payload);
       }
@@ -2197,6 +2356,7 @@ export function AdminBannersPanel() {
     mediaItems,
     siteSettings,
     seoSettings,
+    isSuperAdmin,
     hasPermission,
     logAdminActivity,
     refreshStoreData,
@@ -2311,10 +2471,28 @@ export function AdminBannersPanel() {
       const existingSettingsSnap = await fetchDocFromServer(settingsRef);
       if (existingSettingsSnap.exists()) {
         currentOp = 'UPDATE';
-        await updateDoc(settingsRef, {
-          heroSlides: normalized,
-          updatedAt: serverTimestamp(),
-        });
+        const existingSettingsData = existingSettingsSnap.data() as Record<string, unknown>;
+        if (
+          (isSuperAdmin || hasPermission('settings_view')) &&
+          needsSiteSettingsSchemaRepair(existingSettingsData)
+        ) {
+          const fullPayload = buildWhitelistedSiteSettingsPayload({
+            ...SEED_SITE_SETTINGS,
+            ...siteSettings,
+            heroSlides: normalized,
+          });
+          for (const key of Object.keys(existingSettingsData)) {
+            if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+              fullPayload[key] = deleteField();
+            }
+          }
+          await updateDoc(settingsRef, fullPayload);
+        } else {
+          await updateDoc(settingsRef, {
+            heroSlides: normalized,
+            updatedAt: serverTimestamp(),
+          });
+        }
       } else {
         currentOp = 'CREATE';
         const fullPayload = buildWhitelistedSiteSettingsPayload({
@@ -2331,8 +2509,17 @@ export function AdminBannersPanel() {
         currentPath = `hero_banners/${s.id}`;
         const bannerRef = doc(firestore, 'hero_banners', s.id);
         const existingBannerSnap = await fetchDocFromServer(bannerRef);
+        const existingBannerData = existingBannerSnap.exists()
+          ? (existingBannerSnap.data() as Record<string, unknown>)
+          : undefined;
+        const resolvedBannerId =
+          existingBannerData &&
+          typeof existingBannerData.id === 'string' &&
+          isValidFirestoreId(existingBannerData.id)
+            ? existingBannerData.id
+            : s.id;
         const bannerPayload: Record<string, unknown> = {
-          id: s.id,
+          id: resolvedBannerId,
           title: s.title.slice(0, 200),
           title_bn: (s.title_bn || '').slice(0, 200),
           title_en: (s.title_en || '').slice(0, 200),
@@ -2354,7 +2541,15 @@ export function AdminBannersPanel() {
         };
         if (existingBannerSnap.exists()) {
           currentOp = 'UPDATE';
-          await updateDoc(bannerRef, bannerPayload);
+          const bannerUpdate: Record<string, unknown> = { ...bannerPayload };
+          if (existingBannerData) {
+            for (const key of Object.keys(existingBannerData)) {
+              if (!ALLOWED_HERO_BANNER_KEYS.has(key)) {
+                bannerUpdate[key] = deleteField();
+              }
+            }
+          }
+          await updateDoc(bannerRef, bannerUpdate);
         } else {
           currentOp = 'CREATE';
           await setDoc(bannerRef, {
@@ -2681,6 +2876,7 @@ export function AdminLiveChatPanel({
     user,
     siteSettings,
     allAiKnowledge,
+    isSuperAdmin,
     isCatalogAdmin,
     hasPermission,
     logAdminActivity,
@@ -2781,10 +2977,28 @@ export function AdminLiveChatPanel({
           })
         );
       } else {
-        await updateDoc(settingsRef, {
-          supportOnline: nextOnline,
-          updatedAt: serverTimestamp(),
-        });
+        const existingSettingsData = existingSnap.data() as Record<string, unknown>;
+        if (
+          (isSuperAdmin || hasPermission('settings_view')) &&
+          needsSiteSettingsSchemaRepair(existingSettingsData)
+        ) {
+          const fullPayload = buildWhitelistedSiteSettingsPayload({
+            ...SEED_SITE_SETTINGS,
+            ...siteSettings,
+            supportOnline: nextOnline,
+          });
+          for (const key of Object.keys(existingSettingsData)) {
+            if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+              fullPayload[key] = deleteField();
+            }
+          }
+          await updateDoc(settingsRef, fullPayload);
+        } else {
+          await updateDoc(settingsRef, {
+            supportOnline: nextOnline,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
       await logAdminActivity(
         'toggle_chat_status',
@@ -3037,10 +3251,39 @@ export function AdminLiveChatPanel({
       if (!existingSnap.exists()) {
         throw new AdminAuthError('not-found', 'AI Knowledge এন্ট্রিটি আর পাওয়া যায়নি।');
       }
-      await updateDoc(ref, {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      const validId =
+        typeof existingData.id === 'string' && isValidFirestoreId(existingData.id)
+          ? existingData.id
+          : entry.id;
+      const knowledgeUpdate: Record<string, unknown> = {
         active: !entry.active,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (existingData.id !== validId) knowledgeUpdate.id = validId;
+      if (typeof existingData.title !== 'string' || existingData.title.trim().length < 1) {
+        knowledgeUpdate.title = (entry.title || 'FAQ Entry').trim().slice(0, 160) || 'FAQ Entry';
+      }
+      if (typeof existingData.category !== 'string' || existingData.category.trim().length < 1) {
+        knowledgeUpdate.category = (entry.category || 'General').trim().slice(0, 80) || 'General';
+      }
+      if (typeof existingData.visible !== 'boolean') {
+        knowledgeUpdate.visible = entry.visible !== false;
+      }
+      if (
+        typeof existingData.order !== 'number' ||
+        !Number.isInteger(existingData.order) ||
+        existingData.order < 0 ||
+        existingData.order > 1000
+      ) {
+        knowledgeUpdate.order = Math.min(1000, Math.max(0, Math.round(Number(entry.order) || 1)));
+      }
+      for (const key of Object.keys(existingData)) {
+        if (!ALLOWED_AI_KNOWLEDGE_KEYS.has(key)) {
+          knowledgeUpdate[key] = deleteField();
+        }
+      }
+      await updateDoc(ref, knowledgeUpdate);
       await logAdminActivity('toggle_active', 'ai_knowledge', entry.id, entry.title);
     } catch (err) {
       setFeedback({
@@ -3672,7 +3915,25 @@ export function AdminAboutContactPanel() {
         );
       } else {
         operation = 'UPDATE';
-        await updateDoc(settingsRef, aboutContactPayload);
+        const existingData = existingSnap.data() as Record<string, unknown>;
+        if (
+          (isSuperAdmin || hasPermission('settings_view')) &&
+          needsSiteSettingsSchemaRepair(existingData)
+        ) {
+          const fullPayload = buildWhitelistedSiteSettingsPayload({
+            ...SEED_SITE_SETTINGS,
+            ...siteSettings,
+            ...aboutContactPayload,
+          } as SiteSettings);
+          for (const key of Object.keys(existingData)) {
+            if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+              fullPayload[key] = deleteField();
+            }
+          }
+          await updateDoc(settingsRef, fullPayload);
+        } else {
+          await updateDoc(settingsRef, aboutContactPayload);
+        }
       }
 
       if (siteSettings.aboutImageUrl && siteSettings.aboutImageUrl !== cleanAboutUrl) {

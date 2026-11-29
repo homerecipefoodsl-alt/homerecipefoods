@@ -127,7 +127,12 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
-const PRIMARY_SUPER_ADMIN_EMAIL = 'mdmahmudulhashan0@gmail.com';
+const PRIMARY_SUPER_ADMIN_EMAIL = 'homerecipefoods.l@gmail.com';
+const LEGACY_PROTECTED_SUPER_ADMIN_EMAIL = 'mdmahmudulhashan0@gmail.com';
+const PROTECTED_SUPER_ADMIN_EMAILS = new Set<string>([
+  PRIMARY_SUPER_ADMIN_EMAIL,
+  LEGACY_PROTECTED_SUPER_ADMIN_EMAIL,
+]);
 const EXPECTED_FIREBASE_PROJECT_ID = 'homerecipefoods';
 const FIREBASE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -1191,8 +1196,11 @@ app.post('/api/auth/session-init', async (req, res) => {
               fields: {
                 uid: { stringValue: decoded.uid },
                 email: { stringValue: decoded.email.trim().toLowerCase() },
-                username: { stringValue: 'mahmud' },
-                display_name: { stringValue: 'Mahmud (Primary Super Admin)' },
+                username: { stringValue: '' },
+                display_name: {
+                  stringValue:
+                    decoded.name || 'Home Recipe Foods (Primary Super Admin)',
+                },
                 role: { stringValue: 'primary_super_admin' },
                 active: { booleanValue: true },
                 isActive: { booleanValue: true },
@@ -1226,9 +1234,15 @@ app.post('/api/auth/session-init', async (req, res) => {
       saCheck.ok &&
       !adminDocExists &&
       authority.status === 'active' &&
-      ['super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'].includes(
-        authority.role
-      )
+      [
+        'primary_super_admin',
+        'super_admin',
+        'admin',
+        'manager',
+        'editor',
+        'moderator',
+        'support_agent',
+      ].includes(authority.role)
     ) {
       try {
         const targetProject = saCheck.config.project_id;
@@ -1468,11 +1482,11 @@ async function handleCreateAdminUser(
       sendError(res, 'INVALID_EMAIL', 'Please enter a valid email address.', 400);
       return;
     }
-    if (cleanEmail === PRIMARY_SUPER_ADMIN_EMAIL) {
+    if (PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail)) {
       sendError(
         res,
         'EMAIL_EXISTS',
-        'এই email দিয়ে ইতিমধ্যে একটি account রয়েছে।',
+        'এই email দিয়ে ইতিমধ্যে একটি সুরক্ষিত Super Admin account রয়েছে।',
         409
       );
       return;
@@ -1915,11 +1929,11 @@ app.post('/api/admin/update-user-status', async (req, res) => {
     const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     const cleanUid = typeof uid === 'string' ? uid.trim() : '';
 
-    if (cleanEmail === PRIMARY_SUPER_ADMIN_EMAIL || (cleanUid && cleanUid === decoded.uid)) {
+    if (PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail) || (cleanUid && cleanUid === decoded.uid)) {
       sendError(
         res,
         'PERMISSION_DENIED',
-        'Primary Super Admin or current session cannot be disabled.',
+        'Protected Super Admin or current session cannot be disabled.',
         403
       );
       return;
@@ -2122,11 +2136,11 @@ app.post('/api/admin/delete-user', async (req, res) => {
     const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     const cleanUid = typeof uid === 'string' ? uid.trim() : '';
 
-    if (cleanEmail === PRIMARY_SUPER_ADMIN_EMAIL || (cleanUid && cleanUid === decoded.uid)) {
+    if (PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail) || (cleanUid && cleanUid === decoded.uid)) {
       sendError(
         res,
         'PERMISSION_DENIED',
-        'Primary Super Admin or current account cannot be deleted.',
+        'Protected Super Admin or current account cannot be deleted.',
         403
       );
       return;

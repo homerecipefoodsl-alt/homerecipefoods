@@ -79,8 +79,17 @@ import {
   type UserRole,
 } from '../types';
 
-export const PRIMARY_SUPER_ADMIN_EMAIL = 'mdmahmudulhashan0@gmail.com';
+export const PRIMARY_SUPER_ADMIN_EMAIL = 'homerecipefoods.l@gmail.com';
+export const LEGACY_PROTECTED_SUPER_ADMIN_EMAIL = 'mdmahmudulhashan0@gmail.com';
 export const PRIMARY_SUPER_ADMIN_USERNAME = 'mahmud';
+
+export function isProtectedSuperAdminEmail(email?: string | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  return (
+    clean === PRIMARY_SUPER_ADMIN_EMAIL ||
+    clean === LEGACY_PROTECTED_SUPER_ADMIN_EMAIL
+  );
+}
 
 const LOGIN_GUARD_STORAGE_KEY = 'hrf_admin_login_guard_v1';
 const MAX_LOGIN_ATTEMPTS = 5;
@@ -138,7 +147,6 @@ async function bootstrapPrimarySuperAdminDocs(
   const now = serverTimestamp();
   const adminRef = doc(activeDb, 'admins', currentUser.uid);
   const rbacRef = doc(activeDb, 'rbac_roles', PRIMARY_SUPER_ADMIN_EMAIL);
-  const usernameRef = doc(activeDb, 'admin_usernames', PRIMARY_SUPER_ADMIN_USERNAME);
 
   try {
     const existingAdmin = await fetchDocFromServer(adminRef);
@@ -146,11 +154,14 @@ async function bootstrapPrimarySuperAdminDocs(
       return existingAdmin.data() as AdminRecord;
     }
 
+    const displayLabel =
+      currentUser.displayName || 'Home Recipe Foods (Primary Super Admin)';
+
     await setDoc(adminRef, {
       uid: currentUser.uid,
       email: PRIMARY_SUPER_ADMIN_EMAIL,
-      username: PRIMARY_SUPER_ADMIN_USERNAME,
-      display_name: currentUser.displayName || 'Mahmud (Primary Super Admin)',
+      username: '',
+      display_name: displayLabel,
       role: 'primary_super_admin',
       active: true,
       isActive: true,
@@ -168,8 +179,8 @@ async function bootstrapPrimarySuperAdminDocs(
         await setDoc(rbacRef, {
           email: PRIMARY_SUPER_ADMIN_EMAIL,
           uid: currentUser.uid,
-          username: PRIMARY_SUPER_ADMIN_USERNAME,
-          displayName: currentUser.displayName || 'Mahmud (Primary Super Admin)',
+          username: '',
+          displayName: displayLabel,
           role: 'primary_super_admin',
           status: 'active',
           permissions: DEFAULT_ROLE_PERMISSIONS.primary_super_admin,
@@ -182,20 +193,6 @@ async function bootstrapPrimarySuperAdminDocs(
       }
     } catch {
       // Non-fatal if rbac_roles already exists
-    }
-
-    try {
-      const existingUsername = await fetchDocFromServer(usernameRef);
-      if (!existingUsername.exists()) {
-        await setDoc(usernameRef, {
-          username: PRIMARY_SUPER_ADMIN_USERNAME,
-          email: PRIMARY_SUPER_ADMIN_EMAIL,
-          active: true,
-          updatedAt: now,
-        });
-      }
-    } catch {
-      // Non-fatal if admin_usernames/mahmud already exists
     }
 
     const createdAdmin = await fetchDocFromServer(adminRef);
@@ -1827,7 +1824,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           }
           resolvedEmail = mapping.email.trim().toLowerCase();
         } else if (cleanId === PRIMARY_SUPER_ADMIN_USERNAME) {
-          resolvedEmail = PRIMARY_SUPER_ADMIN_EMAIL;
+          resolvedEmail = LEGACY_PROTECTED_SUPER_ADMIN_EMAIL;
         } else {
           recordFailedAttempt(guard.attempts);
           throw genericError;
@@ -1844,7 +1841,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           );
         }
         if (cleanId === PRIMARY_SUPER_ADMIN_USERNAME) {
-          resolvedEmail = PRIMARY_SUPER_ADMIN_EMAIL;
+          resolvedEmail = LEGACY_PROTECTED_SUPER_ADMIN_EMAIL;
         } else {
           recordFailedAttempt(guard.attempts);
           throw genericError;
@@ -2027,7 +2024,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           const data = snap.data() as AdminUsernameMapping;
           emailToReset = data.email.trim().toLowerCase();
         } else if (clean === PRIMARY_SUPER_ADMIN_USERNAME) {
-          emailToReset = PRIMARY_SUPER_ADMIN_EMAIL;
+          emailToReset = LEGACY_PROTECTED_SUPER_ADMIN_EMAIL;
         } else {
           // Do not reveal if username exists
           return;

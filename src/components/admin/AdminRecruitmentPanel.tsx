@@ -695,6 +695,82 @@ export function AdminRecruitmentPanel({
     }
   };
 
+  const buildLegacyJobPostingPatch = (
+    job: JobPosting,
+    existingData: Record<string, unknown>,
+    basePatch: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const allowedJobKeys = new Set([
+      'id', 'slug', 'title', 'titleEn', 'department', 'category', 'vacancies', 'salary', 'salaryType',
+      'workplace', 'employmentType', 'workingHours', 'description', 'responsibilities',
+      'requirements', 'educationRequirement', 'experienceRequirement', 'benefits',
+      'startDate', 'deadline', 'status', 'contactInfo', 'instructions',
+      'deleted', 'createdBy', 'createdAt', 'updatedAt',
+    ]);
+    const patch: Record<string, unknown> = {
+      ...basePatch,
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof existingData.id !== 'string' || !isValidFirestoreId(existingData.id)) {
+      patch.id = job.id;
+    }
+    if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
+      patch.createdAt = serverTimestamp();
+    }
+    if (typeof existingData.slug !== 'string' || !/^[a-z0-9-]+$/.test(existingData.slug)) {
+      patch.slug = toJobSlug(job.titleEn || job.title, job.category || 'career');
+    }
+    if (typeof existingData.title !== 'string' || existingData.title.trim().length < 2) {
+      patch.title = (job.title || 'Job Circular').trim().slice(0, 160);
+    }
+    if (typeof existingData.category !== 'string' || existingData.category.trim().length < 1) {
+      patch.category = (job.category || 'Operations').trim().slice(0, 100);
+    }
+    if (
+      typeof existingData.vacancies !== 'number' ||
+      !Number.isInteger(existingData.vacancies) ||
+      existingData.vacancies < 1
+    ) {
+      patch.vacancies = Math.max(1, Math.min(1000, Math.round(Number(job.vacancies) || 1)));
+    }
+    if (typeof existingData.salary !== 'string' || existingData.salary.trim().length < 1) {
+      patch.salary = (job.salary || 'আলোচনা সাপেক্ষে').trim().slice(0, 120);
+    }
+    if (typeof existingData.workplace !== 'string' || existingData.workplace.trim().length < 1) {
+      patch.workplace = (job.workplace || 'Chattogram').trim().slice(0, 160);
+    }
+    if (typeof existingData.employmentType !== 'string' || existingData.employmentType.trim().length < 1) {
+      patch.employmentType = (job.employmentType || 'Full-time').trim().slice(0, 80);
+    }
+    if (typeof existingData.description !== 'string' || existingData.description.trim().length < 5) {
+      patch.description = (job.description || 'Home Recipe Foods career circular').trim().slice(0, 4000);
+    }
+    if (!Array.isArray(existingData.responsibilities)) {
+      patch.responsibilities =
+        Array.isArray(job.responsibilities) && job.responsibilities.length > 0
+          ? job.responsibilities
+          : ['সংশ্লিষ্ট বিভাগের দায়িত্ব পালন'];
+    }
+    if (!Array.isArray(existingData.requirements)) {
+      patch.requirements =
+        Array.isArray(job.requirements) && job.requirements.length > 0
+          ? job.requirements
+          : ['সততা ও দায়িত্বশীলতা'];
+    }
+    if (typeof existingData.startDate !== 'string' || existingData.startDate.length < 8) {
+      patch.startDate = job.startDate || '2026-01-01';
+    }
+    if (typeof existingData.deadline !== 'string' || existingData.deadline.length < 8) {
+      patch.deadline = job.deadline || '2026-12-31';
+    }
+    for (const key of Object.keys(existingData)) {
+      if (!allowedJobKeys.has(key)) {
+        patch[key] = deleteField();
+      }
+    }
+    return patch;
+  };
+
   const changeJobStatus = async (job: JobPosting, status: JobCircularStatus) => {
     setErrorMsg(null);
     setBannerMsg(null);
@@ -716,10 +792,9 @@ export function AdminRecruitmentPanel({
           `নিয়োগ বিজ্ঞপ্তি (jobPostings/${job.id}) ডাটাবেসে পাওয়া যায়নি।`
         );
       }
-      await updateDoc(jobRef, {
-        status,
-        updatedAt: serverTimestamp(),
-      });
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      const statusUpdate = buildLegacyJobPostingPatch(job, existingData, { status });
+      await updateDoc(jobRef, statusUpdate);
       await logAdminActivity(
         'update_status',
         'jobPostings',
@@ -768,11 +843,12 @@ export function AdminRecruitmentPanel({
         await logAdminActivity('delete', 'jobPostings', job.id, job.title);
         setBannerMsg(`"${job.title}" স্থায়ীভাবে ডিলিট করা হয়েছে।`);
       } else {
-        await updateDoc(jobRef, {
+        const existingData = existingSnap.data() as Record<string, unknown>;
+        const archiveUpdate = buildLegacyJobPostingPatch(job, existingData, {
           deleted: true,
           status: 'Closed',
-          updatedAt: serverTimestamp(),
         });
+        await updateDoc(jobRef, archiveUpdate);
         await logAdminActivity('archive', 'jobPostings', job.id, job.title);
         setBannerMsg(`"${job.title}" আর্কাইভ করা হয়েছে।`);
       }

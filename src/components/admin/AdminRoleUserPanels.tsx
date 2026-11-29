@@ -30,7 +30,11 @@ import {
   serverTimestamp,
   writeBatch,
 } from 'firebase/firestore';
-import { PRIMARY_SUPER_ADMIN_EMAIL, useStore } from '../../context/StoreContext';
+import {
+  PRIMARY_SUPER_ADMIN_EMAIL,
+  isProtectedSuperAdminEmail,
+  useStore,
+} from '../../context/StoreContext';
 import {
   AdminAuthError,
   type VerifiedWriteSession,
@@ -566,7 +570,7 @@ export function AdminRoleManagementPanel() {
       return;
     }
     if (
-      cleanEmail === PRIMARY_SUPER_ADMIN_EMAIL ||
+      isProtectedSuperAdminEmail(cleanEmail) ||
       roles.some((r) => (r.email || '').toLowerCase() === cleanEmail)
     ) {
       setFeedback({ type: 'err', text: 'এই email দিয়ে ইতিমধ্যে একটি account রয়েছে।' });
@@ -850,7 +854,7 @@ export function AdminRoleManagementPanel() {
     entry: RbacRoleEntry,
     mode: 'full' | 'role' | 'permissions' = 'full'
   ) => {
-    if (entry.email === PRIMARY_SUPER_ADMIN_EMAIL) return;
+    if (isProtectedSuperAdminEmail(entry.email)) return;
     if (!isSuperAdmin && entry.role !== 'manager') return;
     setEditingEntry(entry);
     setEditMode(mode);
@@ -870,7 +874,7 @@ export function AdminRoleManagementPanel() {
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingEntry || editingEntry.email === PRIMARY_SUPER_ADMIN_EMAIL) return;
+    if (!editingEntry || isProtectedSuperAdminEmail(editingEntry.email)) return;
 
     const cleanName = editName.trim();
     const cleanPhone = editPhone.trim().slice(0, 40);
@@ -1122,7 +1126,7 @@ export function AdminRoleManagementPanel() {
   };
 
   const handleToggleStatus = async (entry: RbacRoleEntry) => {
-    if (entry.email === PRIMARY_SUPER_ADMIN_EMAIL || entry.uid === user?.uid) return;
+    if (isProtectedSuperAdminEmail(entry.email) || entry.uid === user?.uid) return;
     if (!isSuperAdmin && entry.role !== 'manager') return;
     const nextStatus: AccountStatus = entry.status === 'active' ? 'suspended' : 'active';
     setActionBusyEmail(entry.email);
@@ -1290,7 +1294,7 @@ export function AdminRoleManagementPanel() {
     if (
       !deletingEntry ||
       !isSuperAdmin ||
-      deletingEntry.email === PRIMARY_SUPER_ADMIN_EMAIL ||
+      isProtectedSuperAdminEmail(deletingEntry.email) ||
       deletingEntry.uid === user?.uid
     ) {
       return;
@@ -2280,7 +2284,7 @@ export function AdminRoleManagementPanel() {
               ) : (
                 filteredRoles.map((r) => {
                   const isPrimary =
-                    r.email === PRIMARY_SUPER_ADMIN_EMAIL || r.role === 'primary_super_admin';
+                    isProtectedSuperAdminEmail(r.email) || r.role === 'primary_super_admin';
                   const isSelf = r.uid && user?.uid === r.uid;
                   const canEditRow =
                     !isPrimary && (isSuperAdmin || r.role === 'manager');
@@ -2567,7 +2571,7 @@ export function AdminUserManagementPanel() {
       | 'support_agent'
       | 'super_admin'
   ) => {
-    if (target.email === PRIMARY_SUPER_ADMIN_EMAIL || target.uid === user?.uid) return;
+    if (isProtectedSuperAdminEmail(target.email) || target.uid === user?.uid) return;
     if (nextRole === 'super_admin' && !isPrimarySuperAdmin) return;
     setBusyUid(target.uid);
     setFeedback(null);
@@ -2734,7 +2738,7 @@ export function AdminUserManagementPanel() {
   };
 
   const toggleUserStatus = async (target: UserAccount) => {
-    if (target.email === PRIMARY_SUPER_ADMIN_EMAIL || target.uid === user?.uid) return;
+    if (isProtectedSuperAdminEmail(target.email) || target.uid === user?.uid) return;
     const nextStatus: AccountStatus = target.status === 'active' ? 'suspended' : 'active';
     setBusyUid(target.uid);
     setFeedback(null);
@@ -2846,7 +2850,13 @@ export function AdminUserManagementPanel() {
 
   const handleSaveUserPermissions = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingPermsUser || editingPermsUser.role === 'customer') return;
+    if (
+      !editingPermsUser ||
+      editingPermsUser.role === 'customer' ||
+      isProtectedSuperAdminEmail(editingPermsUser.email)
+    ) {
+      return;
+    }
     setBusyUid(editingPermsUser.uid);
     setFeedback(null);
     let authSession: VerifiedWriteSession | null = null;
@@ -2964,7 +2974,7 @@ export function AdminUserManagementPanel() {
   const handleConfirmDelete = async () => {
     if (
       !deletingUser ||
-      deletingUser.email === PRIMARY_SUPER_ADMIN_EMAIL ||
+      isProtectedSuperAdminEmail(deletingUser.email) ||
       deletingUser.uid === user?.uid
     ) {
       return;
@@ -3303,7 +3313,8 @@ export function AdminUserManagementPanel() {
                 </tr>
               ) : (
                 filtered.map((u) => {
-                  const isPrimary = u.email === PRIMARY_SUPER_ADMIN_EMAIL;
+                  const isPrimary =
+                    isProtectedSuperAdminEmail(u.email) || u.role === 'primary_super_admin';
                   const isSelf = u.uid === user?.uid;
                   const busy = busyUid === u.uid;
                   return (

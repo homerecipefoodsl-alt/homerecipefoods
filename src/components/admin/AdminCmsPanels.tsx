@@ -18,6 +18,7 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   limit,
   onSnapshot,
@@ -71,6 +72,44 @@ const ALLOWED_SECTION_KEYS = new Set<HomepageSection['sectionKey']>([
   'promotional_banner',
   'showrooms',
   'complaint_and_support',
+]);
+
+const ALLOWED_HOMEPAGE_SECTION_DOC_KEYS = new Set([
+  'id',
+  'sectionKey',
+  'enabled',
+  'visible',
+  'display_order',
+  'title_bn',
+  'title_en',
+  'subtitle_bn',
+  'subtitle_en',
+  'content_bn',
+  'content_en',
+  'ctaTextBn',
+  'ctaTextEn',
+  'ctaLink',
+  'cta_bn',
+  'cta_en',
+  'cta_link',
+  'backgroundImage',
+  'status',
+  'createdAt',
+  'updatedAt',
+]);
+
+const ALLOWED_SEO_SETTINGS_DOC_KEYS = new Set([
+  'siteTitle',
+  'siteTitleBn',
+  'metaDescription',
+  'metaKeywords',
+  'ogTitle',
+  'ogDescription',
+  'ogImage',
+  'twitterCard',
+  'homepageTitle',
+  'homepageDescription',
+  'updatedAt',
 ]);
 
 export function AdminHomepageSectionsPanel() {
@@ -187,7 +226,15 @@ export function AdminHomepageSectionsPanel() {
         };
 
         if (existingSnap.exists()) {
-          await updateDoc(sectionRef, payload);
+          const updatePayload: Record<string, unknown> = { ...payload };
+          if (existingData) {
+            for (const key of Object.keys(existingData)) {
+              if (!ALLOWED_HOMEPAGE_SECTION_DOC_KEYS.has(key)) {
+                updatePayload[key] = deleteField();
+              }
+            }
+          }
+          await updateDoc(sectionRef, updatePayload);
         } else {
           await setDoc(sectionRef, payload);
         }
@@ -901,7 +948,14 @@ export function AdminSeoPanel() {
       };
 
       if (existingSnap.exists()) {
-        await updateDoc(seoRef, payload);
+        const existingSeoData = existingSnap.data() as Record<string, unknown>;
+        const updatePayload: Record<string, unknown> = { ...payload };
+        for (const key of Object.keys(existingSeoData)) {
+          if (!ALLOWED_SEO_SETTINGS_DOC_KEYS.has(key)) {
+            updatePayload[key] = deleteField();
+          }
+        }
+        await updateDoc(seoRef, updatePayload);
       } else {
         await setDoc(seoRef, payload);
       }
