@@ -154,6 +154,13 @@ const ALLOWED_CATEGORY_KEYS = new Set<string>([
   'createdAt', 'updatedAt',
 ]);
 
+const ALLOWED_OCCASION_KEYS = new Set<string>([
+  'id', 'name', 'nameEn', 'name_bn', 'name_en', 'slug', 'icon',
+  'description', 'descriptionEn', 'description_bn', 'description_en',
+  'order', 'visible', 'deleted', 'archivedAt', 'seoTitle', 'seoDescription',
+  'createdAt', 'updatedAt',
+]);
+
 const REQUIRED_CATEGORY_SCHEMA_KEYS = [
   'id',
   'name',
@@ -1228,8 +1235,16 @@ function buildPartialProductUpdatePayload(params: {
       updatePayload.deleted = fullNormalized.deleted;
       updatePayload.status = fullNormalized.status;
     }
-    const origOrder = Math.min(10000, Math.max(0, Math.round(Number(original.display_order) || 1)));
-    const draftOrder = Math.min(10000, Math.max(0, Math.round(Number(draft.display_order) || 1)));
+    const rawOrigOrder = Number(original.display_order);
+    const origOrder = Math.min(
+      10000,
+      Math.max(0, Math.round(Number.isFinite(rawOrigOrder) ? rawOrigOrder : 1))
+    );
+    const rawDraftOrder = Number(draft.display_order);
+    const draftOrder = Math.min(
+      10000,
+      Math.max(0, Math.round(Number.isFinite(rawDraftOrder) ? rawDraftOrder : 1))
+    );
     if (draftOrder !== origOrder) {
       updatePayload.display_order = fullNormalized.display_order;
     }
@@ -3123,6 +3138,11 @@ export function AdminProductsPanel() {
                 }}
                 className="w-full rounded-lg border border-[#D6D3D1] px-3 py-2 text-sm"
               >
+                {editing.category && !allCategories.some((c) => c.slug === editing.category) && (
+                  <option value={editing.category}>
+                    {editing.categoryNameEn || editing.categoryName || editing.category} ({editing.category})
+                  </option>
+                )}
                 {allCategories.map((c) => (
                   <option key={c.id} value={c.slug}>
                     {c.name} ({c.nameEn})
@@ -4496,6 +4516,12 @@ export function AdminCategoriesPanel() {
       const nextImage = (
         editing.image || '/src/assets/images/hero_bakery_clean_1794746110066.jpg'
       ).trim();
+      if (!nextImage || nextImage.length > 500000 || isForbiddenInlineImageUrl(nextImage)) {
+        throw new CatalogAuthError(
+          'validation/invalid-category-image',
+          'ক্যাটাগরির ছবির URL সঠিক নয় বা সাইজ সীমার বাইরে।'
+        );
+      }
 
       const payload: Record<string, unknown> = {
         id: preservedValidId,
@@ -5263,12 +5289,16 @@ export function AdminOccasionsPanel() {
         });
         await logAdminActivity('create', 'occasions', targetDocId, nameEn);
       } else {
-        await updateDoc(
-          occRef,
-          hasValidTimestamp(existingData?.createdAt)
-            ? payload
-            : { ...payload, createdAt: serverTimestamp() }
-        );
+        const updatePayload: Record<string, unknown> = {
+          ...payload,
+          createdAt: hasValidTimestamp(existingData?.createdAt)
+            ? existingData!.createdAt
+            : serverTimestamp(),
+        };
+        for (const unknownKey of getUnknownKeys(existingData!, ALLOWED_OCCASION_KEYS)) {
+          updatePayload[unknownKey] = deleteField();
+        }
+        await updateDoc(occRef, updatePayload);
         await logAdminActivity('update', 'occasions', targetDocId, nameEn);
       }
       setEditing(null);

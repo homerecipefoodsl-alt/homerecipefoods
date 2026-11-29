@@ -714,6 +714,9 @@ service cloud.firestore {
         && (!('cta_bn' in data) || (data.cta_bn is string && data.cta_bn.size() <= 100))
         && (!('cta_en' in data) || (data.cta_en is string && data.cta_en.size() <= 100))
         && (!('cta_link' in data) || (data.cta_link is string && data.cta_link.size() <= 300))
+        && (!('content_bn' in data) || (data.content_bn is string && data.content_bn.size() <= 1000))
+        && (!('content_en' in data) || (data.content_en is string && data.content_en.size() <= 1000))
+        && (!('backgroundImage' in data) || (data.backgroundImage is string && data.backgroundImage.size() <= 400000))
         && (!('status' in data) || data.status in ['draft', 'published', 'archived'])
         && data.updatedAt is timestamp;
     }
@@ -1485,7 +1488,10 @@ service cloud.firestore {
       allow update: if hasPermission('banners_manage')
         && isValidId(bannerId)
         && isValidHeroBanner(incoming())
-        && incoming().id == existing().id
+        && (
+          ('id' in existing() && isValidId(existing().id) && incoming().id == existing().id)
+          || ((!('id' in existing()) || !isValidId(existing().id)) && incoming().id == bannerId)
+        )
         && incoming().updatedAt == request.time;
       allow delete: if hasPermission('banners_manage') && isValidId(bannerId);
     }
@@ -1501,7 +1507,10 @@ service cloud.firestore {
       allow update: if hasPermission('banners_manage')
         && isValidId(sectionId)
         && isValidHomepageSection(incoming())
-        && incoming().id == existing().id
+        && (
+          ('id' in existing() && isValidId(existing().id) && incoming().id == existing().id)
+          || ((!('id' in existing()) || !isValidId(existing().id)) && incoming().id == sectionId)
+        )
         && incoming().updatedAt == request.time;
       allow delete: if isSuperAdmin() && isValidId(sectionId);
     }
@@ -1513,7 +1522,7 @@ service cloud.firestore {
       allow create: if (
           isSuperAdmin()
           || hasPermission('settings_view')
-          || (settingId == 'main' && (hasPermission('banners_manage') || hasPermission('showrooms_manage')))
+          || (settingId == 'main' && (hasPermission('banners_manage') || hasPermission('showrooms_manage') || hasPermission('chat_manage')))
         )
         && isValidId(settingId)
         && isValidSiteSettings(incoming())

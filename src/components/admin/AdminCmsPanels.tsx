@@ -106,6 +106,10 @@ export function AdminHomepageSectionsPanel() {
 
   const handleSaveAll = async () => {
     if (saving) return;
+    if (sections.length === 0) {
+      setErrorMsg('কোনো হোমপেজ সেকশন পাওয়া যায়নি। পেজ রিফ্রেশ করে আবার চেষ্টা করুন।');
+      return;
+    }
     setSaving(true);
     setSaved(false);
     setErrorMsg(null);
@@ -128,6 +132,12 @@ export function AdminHomepageSectionsPanel() {
             `হোমপেজ সেকশন "${s.id}" এর আইডি বা sectionKey সঠিক নয়।`
           );
         }
+        if (typeof s.backgroundImage === 'string' && isForbiddenInlineImageUrl(s.backgroundImage)) {
+          throw new AdminAuthError(
+            'validation/preflight-failed',
+            `হোমপেজ সেকশন "${s.id}"-এ অবৈধ ইনলাইন (base64) ছবি রয়েছে। অনুগ্রহ করে R2/HTTPS ছবির লিংক দিন।`
+          );
+        }
 
         const sectionRef = doc(firestore, 'homepage_sections', s.id);
         const existingSnap = await fetchDocFromServer(sectionRef);
@@ -135,11 +145,18 @@ export function AdminHomepageSectionsPanel() {
         const ctaBn = (s.ctaTextBn ?? s.cta_bn ?? '').trim().slice(0, 100);
         const ctaEn = (s.ctaTextEn ?? s.cta_en ?? '').trim().slice(0, 100);
         const ctaLink = (s.ctaLink ?? s.cta_link ?? '').trim().slice(0, 300);
+        const existingData = existingSnap.exists()
+          ? (existingSnap.data() as Record<string, unknown>)
+          : undefined;
+        const resolvedId =
+          existingData &&
+          typeof existingData.id === 'string' &&
+          isValidFirestoreId(existingData.id)
+            ? existingData.id
+            : s.id;
 
         const payload: Record<string, unknown> = {
-          id: existingSnap.exists()
-            ? String((existingSnap.data() as Record<string, unknown>).id || s.id)
-            : s.id,
+          id: resolvedId,
           sectionKey: s.sectionKey,
           enabled: s.enabled !== false,
           visible: s.enabled !== false,
@@ -838,6 +855,10 @@ export function AdminSeoPanel() {
     const cleanTitle = (form.siteTitle || '').trim().slice(0, 160);
     if (!cleanTitle) {
       setErrorMsg('Site Title কমপক্ষে ১ অক্ষরের হতে হবে।');
+      return;
+    }
+    if (typeof form.ogImage === 'string' && isForbiddenInlineImageUrl(form.ogImage)) {
+      setErrorMsg('OG Image-এ অবৈধ ইনলাইন (base64) ছবি রয়েছে। অনুগ্রহ করে R2 অথবা HTTPS ছবির লিংক দিন।');
       return;
     }
 

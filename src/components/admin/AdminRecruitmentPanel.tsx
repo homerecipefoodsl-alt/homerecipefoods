@@ -26,6 +26,7 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   onSnapshot,
   orderBy,
@@ -553,6 +554,10 @@ export function AdminRecruitmentPanel({
       setErrorMsg('চাকরির ক্যাটাগরি নির্বাচন বা লিখুন।');
       return;
     }
+    if (!jobForm.workplace.trim()) {
+      setErrorMsg('কর্মস্থলের নাম লিখুন।');
+      return;
+    }
     if (jobForm.description.trim().length < 5) {
       setErrorMsg('কাজের বিবরণ কমপক্ষে ৫ অক্ষরের হতে হবে।');
       return;
@@ -630,7 +635,26 @@ export function AdminRecruitmentPanel({
             `নিয়োগ বিজ্ঞপ্তি (jobPostings/${id}) ডাটাবেসে পাওয়া যায়নি। রিফ্রেশ করে আবার চেষ্টা করুন।`
           );
         }
-        await updateDoc(jobRef, payload);
+        const existingData = existingSnap.data() as Record<string, unknown>;
+        const allowedJobKeys = new Set([
+          'id', 'slug', 'title', 'titleEn', 'department', 'category', 'vacancies', 'salary', 'salaryType',
+          'workplace', 'employmentType', 'workingHours', 'description', 'responsibilities',
+          'requirements', 'educationRequirement', 'experienceRequirement', 'benefits',
+          'startDate', 'deadline', 'status', 'contactInfo', 'instructions',
+          'deleted', 'createdBy', 'createdAt', 'updatedAt',
+        ]);
+        const editPayload: Record<string, unknown> = {
+          ...payload,
+          createdAt: hasValidFirestoreTimestamp(existingData.createdAt)
+            ? existingData.createdAt
+            : serverTimestamp(),
+        };
+        for (const key of Object.keys(existingData)) {
+          if (!allowedJobKeys.has(key)) {
+            editPayload[key] = deleteField();
+          }
+        }
+        await updateDoc(jobRef, editPayload);
         await logAdminActivity(
           'update',
           'jobPostings',

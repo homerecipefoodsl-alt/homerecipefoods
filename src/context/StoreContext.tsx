@@ -2539,17 +2539,88 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           continue;
         }
 
+        const validAvailabilities = new Set([
+          'In Showroom',
+          'Pre-Order at Showroom',
+          'Seasonal',
+          'Out of Stock',
+        ]);
+        const validStatuses = new Set(['draft', 'published', 'archived']);
         const hasValidCreated = Boolean(
           data.createdAt &&
             typeof data.createdAt === 'object' &&
             'toMillis' in data.createdAt
         );
+        const isInlineDataOrBlob = (v: unknown) =>
+          typeof v === 'string' && /^(data:|blob:)/i.test(v.trim());
         const docRuleReady =
           hasValidCreated &&
           typeof data.id === 'string' &&
+          /^[a-zA-Z0-9_-]{1,128}$/.test(data.id) &&
           data.id === d.id &&
           REQUIRED_KEYS.every((k) => k in data) &&
-          Object.keys(data).every((k) => ALLOWED_KEYS.has(k));
+          Object.keys(data).every((k) => ALLOWED_KEYS.has(k)) &&
+          typeof data.name === 'string' &&
+          data.name.length >= 1 &&
+          data.name.length <= 160 &&
+          typeof data.nameEn === 'string' &&
+          data.nameEn.length >= 1 &&
+          data.nameEn.length <= 160 &&
+          typeof data.slug === 'string' &&
+          /^[a-z0-9-]{1,160}$/.test(data.slug) &&
+          typeof data.category === 'string' &&
+          /^[a-z0-9-]{1,160}$/.test(data.category) &&
+          typeof data.categoryName === 'string' &&
+          data.categoryName.length >= 1 &&
+          data.categoryName.length <= 120 &&
+          typeof data.productType === 'string' &&
+          data.productType.length >= 1 &&
+          data.productType.length <= 120 &&
+          typeof data.price === 'number' &&
+          Number.isFinite(data.price) &&
+          data.price >= 0 &&
+          data.price <= 1000000 &&
+          typeof data.priceUnit === 'string' &&
+          data.priceUnit.length >= 1 &&
+          data.priceUnit.length <= 60 &&
+          typeof data.shortDescription === 'string' &&
+          data.shortDescription.length >= 1 &&
+          data.shortDescription.length <= 300 &&
+          typeof data.description === 'string' &&
+          data.description.length >= 1 &&
+          data.description.length <= 4000 &&
+          typeof data.weight === 'string' &&
+          data.weight.length <= 80 &&
+          typeof data.importantNotes === 'string' &&
+          data.importantNotes.length <= 800 &&
+          typeof data.availability === 'string' &&
+          validAvailabilities.has(data.availability) &&
+          typeof data.featured === 'boolean' &&
+          typeof data.popular === 'boolean' &&
+          Array.isArray(data.images) &&
+          data.images.length <= 6 &&
+          data.images.every(
+            (u) => typeof u === 'string' && u.length <= 400000 && !isInlineDataOrBlob(u)
+          ) &&
+          Array.isArray(data.ingredients) &&
+          data.ingredients.length <= 25 &&
+          Array.isArray(data.sizes) &&
+          data.sizes.length <= 10 &&
+          Array.isArray(data.occasions) &&
+          data.occasions.length <= 15 &&
+          Array.isArray(data.showrooms) &&
+          data.showrooms.length <= 20 &&
+          (!('seoImage' in data) ||
+            (typeof data.seoImage === 'string' &&
+              data.seoImage.length <= 400000 &&
+              !isInlineDataOrBlob(data.seoImage))) &&
+          (!('display_order' in data) ||
+            (typeof data.display_order === 'number' &&
+              Number.isInteger(data.display_order) &&
+              data.display_order >= 0 &&
+              data.display_order <= 10000)) &&
+          (!('status' in data) ||
+            (typeof data.status === 'string' && validStatuses.has(data.status)));
 
         if (!docRuleReady) {
           skippedCount += 1;

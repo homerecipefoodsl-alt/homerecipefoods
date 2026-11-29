@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   collection,
+  deleteField,
   doc,
   onSnapshot,
   orderBy,
@@ -37,6 +38,7 @@ import {
   fetchCollectionFromServer,
   fetchDocFromServer,
   formatAdminFirestoreError,
+  hasValidFirestoreTimestamp,
   isValidFirestoreId,
 } from '../../lib/adminDb';
 import {
@@ -68,6 +70,102 @@ const ROLE_LABEL: Record<UserRole, string> = {
   support_agent: 'Staff / Support Agent',
   customer: 'Customer',
 };
+
+const ALLOWED_ADMIN_RECORD_KEYS = new Set<string>([
+  'uid',
+  'email',
+  'username',
+  'name',
+  'display_name',
+  'phone',
+  'manager_id',
+  'manager_title',
+  'permissions',
+  'role',
+  'active',
+  'isActive',
+  'status',
+  'created_by',
+  'created_at',
+  'updated_at',
+  'last_login_at',
+]);
+
+function buildNormalizedAdminUpdatePayload(params: {
+  existingData: Record<string, unknown>;
+  uid: string;
+  email: string;
+  fallbackDisplayName: string;
+  fallbackCreatorEmail: string;
+  now: ReturnType<typeof serverTimestamp>;
+  patch: Record<string, unknown>;
+}): Record<string, unknown> {
+  const { existingData, uid, email, fallbackDisplayName, fallbackCreatorEmail, now, patch } = params;
+  const hasLegacyFields =
+    'displayName' in existingData ||
+    'isOnline' in existingData ||
+    'createdAt' in existingData ||
+    'updatedAt' in existingData ||
+    !('username' in existingData) ||
+    !('display_name' in existingData) ||
+    !('active' in existingData) ||
+    !('created_at' in existingData);
+
+  if (!hasLegacyFields) {
+    const out: Record<string, unknown> = { ...patch, updated_at: now };
+    for (const key of Object.keys(existingData)) {
+      if (!ALLOWED_ADMIN_RECORD_KEYS.has(key) && !(key in out)) {
+        out[key] = deleteField();
+      }
+    }
+    return out;
+  }
+
+  const existingDisplayName =
+    (typeof existingData.display_name === 'string' && existingData.display_name.trim()) ||
+    (typeof existingData.displayName === 'string' && existingData.displayName.trim()) ||
+    fallbackDisplayName;
+  const cleanDisplay = String(existingDisplayName || email.split('@')[0] || 'Staff')
+    .trim()
+    .slice(0, 120);
+  const resolvedCreatedAt = hasValidFirestoreTimestamp(existingData.created_at)
+    ? existingData.created_at
+    : hasValidFirestoreTimestamp(existingData.createdAt)
+    ? existingData.createdAt
+    : now;
+
+  const out: Record<string, unknown> = {
+    uid: typeof existingData.uid === 'string' && existingData.uid ? existingData.uid : uid,
+    email: email.trim().toLowerCase(),
+    username: typeof existingData.username === 'string' ? existingData.username.slice(0, 64) : '',
+    name:
+      typeof existingData.name === 'string' && existingData.name.trim()
+        ? existingData.name.trim().slice(0, 120)
+        : cleanDisplay,
+    display_name: cleanDisplay,
+    role: typeof existingData.role === 'string' ? existingData.role : 'support_agent',
+    active:
+      typeof existingData.active === 'boolean'
+        ? existingData.active
+        : typeof existingData.isActive === 'boolean'
+        ? existingData.isActive
+        : existingData.status !== 'disabled' && existingData.status !== 'suspended',
+    created_by:
+      typeof existingData.created_by === 'string' && existingData.created_by.trim()
+        ? existingData.created_by.trim().slice(0, 254)
+        : fallbackCreatorEmail,
+    created_at: resolvedCreatedAt,
+    updated_at: now,
+    ...patch,
+  };
+
+  for (const key of Object.keys(existingData)) {
+    if (!ALLOWED_ADMIN_RECORD_KEYS.has(key) && !(key in out)) {
+      out[key] = deleteField();
+    }
+  }
+  return out;
+}
 
 const PERMISSION_PRESETS: ReadonlyArray<{
   label: string;
@@ -673,7 +771,22 @@ export function AdminRoleManagementPanel() {
         batch.set(rbacRef, rbacPayload);
 
         if (cleanUsername) {
-          batch.set(doc(firestore, 'admin_usernames', cleanUsername), {
+          const usernameRef = doc(firestore, 'admin_usernames', cleanUsername);
+          const existingUsernameSnap = await fetchDocFromServer(usernameRef);
+          if (existingUsernameSnap.exists()) {
+            const ownerEmail = String(
+              (existingUsernameSnap.data() as Record<string, unknown>).email || ''
+            )
+              .trim()
+              .toLowerCase();
+            if (ownerEmail && ownerEmail !== cleanEmail) {
+              throw new AdminAuthError(
+                'already-exists',
+                `Username "@${cleanUsername}" ইতিমধ্যে অন্য অ্যাডমিন (${ownerEmail}) ব্যবহার করছেন।`
+              );
+            }
+          }
+          batch.set(usernameRef, {
             username: cleanUsername,
             email: cleanEmail,
             active: isActive,
@@ -873,7 +986,24 @@ export function AdminRoleManagementPanel() {
           adminUpdate.manager_title = cleanManagerTitle || 'Store Manager';
         }
         if (adminSnap.exists()) {
-          batch.update(adminRef, adminUpdate);
+          const existingAdminData = adminSnap.data() as Record<string, unknown>;
+          batch.update(
+            adminRef,
+            buildNormalizedAdminUpdatePayload({
+              existingData: existingAdminData,
+              uid: editingEntry.uid,
+              email: editingEntry.email,
+              fallbackDisplayName: cleanName,
+              fallbackCreatorEmail:
+                editingEntry.createdBy ||
+                editingEntry.addedByEmail ||
+                authSession.email ||
+                user?.email?.toLowerCase() ||
+                PRIMARY_SUPER_ADMIN_EMAIL,
+              now,
+              patch: adminUpdate,
+            })
+          );
         } else {
           batch.set(adminRef, {
             ...adminUpdate,
@@ -912,11 +1042,26 @@ export function AdminRoleManagementPanel() {
         batch.delete(doc(firestore, 'admin_usernames', oldUsername));
       }
       if (cleanUsername) {
+        const usernameRef = doc(firestore, 'admin_usernames', cleanUsername);
+        const existingUsernameSnap = await fetchDocFromServer(usernameRef);
+        if (existingUsernameSnap.exists()) {
+          const ownerEmail = String(
+            (existingUsernameSnap.data() as Record<string, unknown>).email || ''
+          )
+            .trim()
+            .toLowerCase();
+          if (ownerEmail && ownerEmail !== editingEntry.email.toLowerCase()) {
+            throw new AdminAuthError(
+              'already-exists',
+              `Username "@${cleanUsername}" ইতিমধ্যে অন্য অ্যাডমিন (${ownerEmail}) ব্যবহার করছেন।`
+            );
+          }
+        }
         batch.set(
-          doc(firestore, 'admin_usernames', cleanUsername),
+          usernameRef,
           {
             username: cleanUsername,
-            email: editingEntry.email,
+            email: editingEntry.email.toLowerCase(),
             active: isActive,
             updatedAt: now,
           },
@@ -1021,12 +1166,24 @@ export function AdminRoleManagementPanel() {
         const adminRef = doc(firestore, 'admins', entry.uid);
         const adminSnap = await fetchDocFromServer(adminRef);
         if (adminSnap.exists()) {
-          batch.update(adminRef, {
-            active: isActive,
-            isActive,
-            status: nextStatus,
-            updated_at: serverTimestamp(),
-          });
+          const existingAdminData = adminSnap.data() as Record<string, unknown>;
+          batch.update(
+            adminRef,
+            buildNormalizedAdminUpdatePayload({
+              existingData: existingAdminData,
+              uid: entry.uid,
+              email: entry.email,
+              fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
+              fallbackCreatorEmail:
+                authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL,
+              now: serverTimestamp(),
+              patch: {
+                active: isActive,
+                isActive,
+                status: nextStatus,
+              },
+            })
+          );
         }
         if (isSuperAdmin) {
           const userRef = doc(firestore, 'users', entry.uid);
@@ -2454,9 +2611,23 @@ export function AdminUserManagementPanel() {
         const cleanDisplayName = (target.displayName || cleanEmail.split('@')[0] || 'Staff').slice(0, 120);
         const creatorEmail =
           authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL;
-        batch.set(
-          doc(firestore, 'rbac_roles', cleanEmail),
-          {
+        const rbacRef = doc(firestore, 'rbac_roles', cleanEmail);
+        const existingRbacSnap = await fetchDocFromServer(rbacRef);
+        if (existingRbacSnap.exists()) {
+          const rbacPatch: Record<string, unknown> = {
+            uid: target.uid,
+            displayName: cleanDisplayName,
+            permissions: nextPermissions,
+            role: nextRole as StaffRole,
+            status: target.status,
+            updatedAt: now,
+          };
+          if (target.phone) {
+            rbacPatch.phone = target.phone;
+          }
+          batch.update(rbacRef, rbacPatch);
+        } else {
+          batch.set(rbacRef, {
             email: cleanEmail,
             uid: target.uid,
             displayName: cleanDisplayName,
@@ -2468,21 +2639,31 @@ export function AdminUserManagementPanel() {
             createdBy: creatorEmail,
             createdAt: now,
             updatedAt: now,
-          },
-          { merge: true }
-        );
+          });
+        }
 
         const adminRef = doc(firestore, 'admins', target.uid);
         const adminSnap = await fetchDocFromServer(adminRef);
         if (adminSnap.exists()) {
-          batch.update(adminRef, {
-            role: nextRole as StaffRole,
-            permissions: nextPermissions,
-            active: isActive,
-            isActive,
-            status: target.status,
-            updated_at: now,
-          });
+          const existingAdminData = adminSnap.data() as Record<string, unknown>;
+          batch.update(
+            adminRef,
+            buildNormalizedAdminUpdatePayload({
+              existingData: existingAdminData,
+              uid: target.uid,
+              email: cleanEmail,
+              fallbackDisplayName: cleanDisplayName,
+              fallbackCreatorEmail: creatorEmail,
+              now,
+              patch: {
+                role: nextRole as StaffRole,
+                permissions: nextPermissions,
+                active: isActive,
+                isActive,
+                status: target.status,
+              },
+            })
+          );
         } else {
           batch.set(adminRef, {
             uid: target.uid,
@@ -2599,12 +2780,24 @@ export function AdminUserManagementPanel() {
       const adminRef = doc(firestore, 'admins', target.uid);
       const adminSnap = await fetchDocFromServer(adminRef);
       if (adminSnap.exists()) {
-        batch.update(adminRef, {
-          active: isActive,
-          isActive,
-          status: nextStatus,
-          updated_at: now,
-        });
+        const existingAdminData = adminSnap.data() as Record<string, unknown>;
+        batch.update(
+          adminRef,
+          buildNormalizedAdminUpdatePayload({
+            existingData: existingAdminData,
+            uid: target.uid,
+            email: cleanEmail,
+            fallbackDisplayName: target.displayName || cleanEmail.split('@')[0] || 'Staff',
+            fallbackCreatorEmail:
+              authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL,
+            now,
+            patch: {
+              active: isActive,
+              isActive,
+              status: nextStatus,
+            },
+          })
+        );
       }
 
       await batch.commit();
@@ -2697,10 +2890,23 @@ export function AdminUserManagementPanel() {
       const adminRef = doc(firestore, 'admins', editingPermsUser.uid);
       const adminSnap = await fetchDocFromServer(adminRef);
       if (adminSnap.exists()) {
-        batch.update(adminRef, {
-          permissions: editPerms,
-          updated_at: now,
-        });
+        const existingAdminData = adminSnap.data() as Record<string, unknown>;
+        batch.update(
+          adminRef,
+          buildNormalizedAdminUpdatePayload({
+            existingData: existingAdminData,
+            uid: editingPermsUser.uid,
+            email: cleanEmail,
+            fallbackDisplayName:
+              editingPermsUser.displayName || cleanEmail.split('@')[0] || 'Staff',
+            fallbackCreatorEmail:
+              authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL,
+            now,
+            patch: {
+              permissions: editPerms,
+            },
+          })
+        );
       }
 
       await batch.commit();
@@ -2796,10 +3002,20 @@ export function AdminUserManagementPanel() {
       }
 
       const firestore = requireDb();
+      const cleanEmail = deletingUser.email.toLowerCase();
+      const rbacRef = doc(firestore, 'rbac_roles', cleanEmail);
+      const rbacSnap = await fetchDocFromServer(rbacRef).catch(() => null);
+      const rbacUsername =
+        rbacSnap && rbacSnap.exists() && typeof rbacSnap.data().username === 'string'
+          ? rbacSnap.data().username.trim().toLowerCase()
+          : '';
       const batch = writeBatch(firestore);
       batch.delete(doc(firestore, 'users', deletingUser.uid));
-      batch.delete(doc(firestore, 'rbac_roles', deletingUser.email.toLowerCase()));
+      batch.delete(rbacRef);
       batch.delete(doc(firestore, 'admins', deletingUser.uid));
+      if (rbacUsername && rbacUsername !== 'mahmud' && isValidFirestoreId(rbacUsername)) {
+        batch.delete(doc(firestore, 'admin_usernames', rbacUsername));
+      }
       await batch.commit();
 
       await logAdminActivity('delete_user', 'users', deletingUser.email, deletingUser.displayName);

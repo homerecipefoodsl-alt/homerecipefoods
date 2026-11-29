@@ -139,12 +139,47 @@ function buildWhitelistedSiteSettingsPayload(merged: SiteSettings): Record<strin
       out[key] = src[key];
     }
   }
-  out.brandName = String(merged.brandName || SEED_SITE_SETTINGS.brandName)
-    .trim()
-    .slice(0, 100);
-  out.tagline = String(merged.tagline || SEED_SITE_SETTINGS.tagline)
-    .trim()
-    .slice(0, 200);
+
+  const clampStr = (key: string, maxLen: number) => {
+    if (typeof out[key] === 'string') {
+      out[key] = (out[key] as string).trim().slice(0, maxLen);
+    } else if (out[key] !== undefined) {
+      delete out[key];
+    }
+  };
+  const clampList = (key: string, maxLen: number, maxItemLen: number) => {
+    if (Array.isArray(out[key])) {
+      out[key] = (out[key] as unknown[])
+        .map((item) => String(item ?? '').trim().slice(0, maxItemLen))
+        .filter(Boolean)
+        .slice(0, maxLen);
+    } else if (out[key] !== undefined) {
+      delete out[key];
+    }
+  };
+  const validateImgField = (key: 'logoUrl' | 'faviconUrl' | 'aboutImageUrl') => {
+    if (typeof out[key] === 'string') {
+      const cleaned = (out[key] as string).trim();
+      if (isForbiddenInlineImageUrl(cleaned)) {
+        throw new AdminAuthError(
+          'validation/preflight-failed',
+          `${key}-এ অবৈধ ইনলাইন (base64) ছবি রয়েছে। অনুগ্রহ করে R2/HTTPS ছবির লিংক দিন।`
+        );
+      }
+      out[key] = cleaned.slice(0, 400000);
+    } else if (out[key] !== undefined) {
+      delete out[key];
+    }
+  };
+
+  out.brandName =
+    String(merged.brandName || SEED_SITE_SETTINGS.brandName)
+      .trim()
+      .slice(0, 100) || SEED_SITE_SETTINGS.brandName;
+  out.tagline =
+    String(merged.tagline || SEED_SITE_SETTINGS.tagline)
+      .trim()
+      .slice(0, 200) || SEED_SITE_SETTINGS.tagline;
   out.supportOnline = Boolean(merged.supportOnline);
   const cleanPhone = String(merged.supportPhone || SEED_SITE_SETTINGS.supportPhone).trim();
   out.supportPhone = (cleanPhone.length >= 5 ? cleanPhone : SEED_SITE_SETTINGS.supportPhone).slice(
@@ -155,6 +190,55 @@ function buildWhitelistedSiteSettingsPayload(merged: SiteSettings): Record<strin
   out.facebookUrl = String(merged.facebookUrl || '').trim().slice(0, 300);
   out.instagramUrl = String(merged.instagramUrl || '').trim().slice(0, 300);
   out.youtubeUrl = String(merged.youtubeUrl || '').trim().slice(0, 300);
+
+  clampStr('brandNameBn', 100);
+  clampStr('brandNameEn', 100);
+  validateImgField('logoUrl');
+  validateImgField('faviconUrl');
+  clampStr('taglineBn', 200);
+  clampStr('taglineEn', 200);
+  clampStr('shortDescriptionBn', 600);
+  clampStr('shortDescriptionEn', 600);
+  clampStr('longDescriptionBn', 2000);
+  clampStr('longDescriptionEn', 2000);
+  clampStr('brandEmail', 254);
+  clampStr('brandAddressBn', 300);
+  clampStr('brandAddressEn', 300);
+  clampStr('whatsappUrl', 300);
+  clampStr('footerTextBn', 600);
+  clampStr('footerTextEn', 600);
+  clampStr('announcementBn', 300);
+  clampStr('announcementEn', 300);
+  clampStr('announcementLink', 300);
+  clampStr('primaryColor', 32);
+  clampStr('accentColor', 32);
+  clampStr('aiCustomInstructions', 1000);
+  clampStr('chatSupportHours', 160);
+  clampStr('chatOfflineMessage', 400);
+  clampStr('chatWelcomeMessage', 500);
+  clampStr('complaintRefPrefix', 12);
+  clampStr('aboutHeadingEn', 200);
+  clampStr('aboutHeadingBn', 200);
+  clampStr('aboutSubtitleEn', 200);
+  clampStr('aboutSubtitleBn', 200);
+  clampStr('aboutStoryEn', 3000);
+  clampStr('aboutStoryBn', 3000);
+  clampStr('aboutMissionEn', 1500);
+  clampStr('aboutMissionBn', 1500);
+  validateImgField('aboutImageUrl');
+  clampStr('contactHeadingEn', 240);
+  clampStr('contactHeadingBn', 240);
+  clampStr('contactSubtitleEn', 240);
+  clampStr('contactSubtitleBn', 240);
+  clampStr('supportHoursEn', 160);
+  clampStr('supportHoursBn', 160);
+  clampStr('secondaryPhone', 40);
+  clampStr('officeMapUrl', 600);
+
+  clampList('chatCategories', 12, 80);
+  clampList('complaintCategories', 15, 80);
+  clampList('complaintTemplates', 15, 400);
+
   if (typeof merged.aiAssistantName === 'string') {
     out.aiAssistantName =
       merged.aiAssistantName.trim().slice(0, 80) || 'Home Recipe AI Assistant';
@@ -1323,7 +1407,12 @@ export function AdminSettingsPanel() {
     const entityId = targetSlide?.id || `slide-${idx + 1}`;
     setUploadingTarget(`slide-${idx}`);
     setFeedback(null);
+    let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
     try {
+      authSession = await ensureVerifiedAdminWriteSession({
+        hasPermission,
+        requiredPermission: 'banners_manage',
+      });
       const res = await uploadCatalogImageToStorage({
         folder: 'banners',
         entityId,
@@ -1342,7 +1431,13 @@ export function AdminSettingsPanel() {
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'স্লাইড ছবি আপলোড করা যায়নি।',
+        text: formatAdminFirestoreError(err, 'settings_slide_upload', {
+          collection: 'site_settings',
+          documentId: 'main',
+          path: 'site_settings/main',
+          operation: 'UPDATE',
+          authSession,
+        }),
       });
     } finally {
       setUploadingTarget(null);
@@ -1357,7 +1452,13 @@ export function AdminSettingsPanel() {
     }
     setUploadingTarget(field);
     setFeedback(null);
+    let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
     try {
+      authSession = await ensureVerifiedAdminWriteSession({
+        hasPermission,
+        requiredPermission: 'settings_view',
+        superAdminOnly: false,
+      });
       const res = await uploadCatalogImageToStorage({
         folder: 'media',
         entityId: field === 'logoUrl' ? 'brand-logo' : 'brand-favicon',
@@ -1371,7 +1472,13 @@ export function AdminSettingsPanel() {
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'ছবি আপলোড করা যায়নি।',
+        text: formatAdminFirestoreError(err, 'settings_brand_upload', {
+          collection: 'site_settings',
+          documentId: 'main',
+          path: 'site_settings/main',
+          operation: 'UPDATE',
+          authSession,
+        }),
       });
     } finally {
       setUploadingTarget(null);
@@ -2113,7 +2220,12 @@ export function AdminBannersPanel() {
     const entityId = slides[idx]?.id || `slide-${idx + 1}`;
     setUploadingIdx(idx);
     setFeedback(null);
+    let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
     try {
+      authSession = await ensureVerifiedAdminWriteSession({
+        hasPermission,
+        requiredPermission: 'banners_manage',
+      });
       const res = await uploadCatalogImageToStorage({
         folder: 'banners',
         entityId,
@@ -2129,7 +2241,13 @@ export function AdminBannersPanel() {
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'ব্যানার ছবি আপলোড করা যায়নি।',
+        text: formatAdminFirestoreError(err, 'hero_banner_upload', {
+          collection: 'hero_banners',
+          documentId: entityId,
+          path: `hero_banners/${entityId}`,
+          operation: 'UPDATE',
+          authSession,
+        }),
       });
     } finally {
       setUploadingIdx(null);
@@ -2652,17 +2770,22 @@ export function AdminLiveChatPanel({
       const firestore = requireDb();
       const settingsRef = doc(firestore, 'site_settings', 'main');
       const existingSnap = await fetchDocFromServer(settingsRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          'site_settings/main ডকুমেন্ট এখনো তৈরি হয়নি। একজন Super Admin বা Settings অ্যাডমিনকে সাইট সেটিংস একবার সেভ করতে বলুন।'
-        );
-      }
       const nextOnline = !siteSettings.supportOnline;
-      await updateDoc(settingsRef, {
-        supportOnline: nextOnline,
-        updatedAt: serverTimestamp(),
-      });
+      if (!existingSnap.exists()) {
+        await setDoc(
+          settingsRef,
+          buildWhitelistedSiteSettingsPayload({
+            ...SEED_SITE_SETTINGS,
+            ...siteSettings,
+            supportOnline: nextOnline,
+          })
+        );
+      } else {
+        await updateDoc(settingsRef, {
+          supportOnline: nextOnline,
+          updatedAt: serverTimestamp(),
+        });
+      }
       await logAdminActivity(
         'toggle_chat_status',
         'site_settings',
@@ -3442,7 +3565,12 @@ export function AdminAboutContactPanel() {
     }
     setUploadingImage(true);
     setFeedback(null);
+    let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
     try {
+      authSession = await ensureVerifiedAdminWriteSession({
+        hasPermission,
+        requiredPermission: hasPermission('settings_view') ? 'settings_view' : 'showrooms_manage',
+      });
       const res = await uploadCatalogImageToStorage({
         folder: 'media',
         entityId: 'about-brand-story',
@@ -3453,7 +3581,13 @@ export function AdminAboutContactPanel() {
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to upload photograph.',
+        text: formatAdminFirestoreError(err, 'about_image_upload', {
+          collection: 'site_settings',
+          documentId: 'main',
+          path: 'site_settings/main',
+          operation: 'UPDATE',
+          authSession,
+        }),
       });
     } finally {
       setUploadingImage(false);
