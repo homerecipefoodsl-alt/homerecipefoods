@@ -1505,9 +1505,9 @@ export function AdminGreetingPanel() {
 // ========================
 function normalizeSlidesForSave(slides: HeroSlide[]): HeroSlide[] {
   return slides.map((s) => {
-    const titleEn = (s.title_en ?? s.title ?? '').trim();
+    const titleEn = (s.title_en?.trim() || s.title?.trim() || '');
     const titleBn = (s.title_bn ?? '').trim();
-    const subtitleBn = (s.subtitle_bn ?? s.subtitle ?? '').trim();
+    const subtitleBn = (s.subtitle_bn?.trim() || s.subtitle?.trim() || '');
     const subtitleEn = (s.subtitle_en ?? '').trim();
     return {
       ...s,

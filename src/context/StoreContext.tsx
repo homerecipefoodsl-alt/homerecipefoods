@@ -1187,6 +1187,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const [languageOverride, setLanguageOverride] = useState<DisplayLanguage | null>(null);
   const [masterImportRunning, setMasterImportRunning] = useState(false);
+  const masterSyncInFlightRef = useRef(false);
   const [lastMasterImportSummary, setLastMasterImportSummary] =
     useState<MasterImportSummary | null>(null);
 
@@ -2215,6 +2216,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!activeAuthUser || !activeAuthUser.emailVerified) {
       throw new Error('Verified admin session required to import product master list.');
     }
+    if (masterSyncInFlightRef.current) {
+      throw new Error('Product sync is already in progress. Please wait a moment.');
+    }
+    masterSyncInFlightRef.current = true;
     await activeAuthUser.getIdToken().catch(() => undefined);
 
     setMasterImportRunning(true);
@@ -2477,6 +2482,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       handleFirestoreError(err, OperationType.WRITE, 'products/master_import');
       throw err;
     } finally {
+      masterSyncInFlightRef.current = false;
       setMasterImportRunning(false);
     }
   }, [hasPermission, isAdmin, logAdminActivity]);
@@ -2494,6 +2500,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!activeAuthUser || !activeAuthUser.emailVerified) {
       throw new Error('Verified admin session required to sync studio product photos.');
     }
+    if (masterSyncInFlightRef.current) {
+      throw new Error('Studio photo sync is already in progress. Please wait a moment.');
+    }
+    masterSyncInFlightRef.current = true;
     await activeAuthUser.getIdToken().catch(() => undefined);
 
     setMasterImportRunning(true);
@@ -2672,6 +2682,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       handleFirestoreError(err, OperationType.WRITE, 'products/studio_photo_sync');
       throw err;
     } finally {
+      masterSyncInFlightRef.current = false;
       setMasterImportRunning(false);
     }
   }, [hasPermission, isAdmin, logAdminActivity]);

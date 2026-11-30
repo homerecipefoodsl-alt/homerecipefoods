@@ -1289,7 +1289,13 @@ service cloud.firestore {
           ('createdAt' in existing()
             && existing().createdAt is timestamp
             && incoming().createdAt == existing().createdAt
-            && incoming().diff(existing()).affectedKeys().hasOnly([
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'id', 'name', 'nameEn', 'name_bn', 'name_en', 'slug', 'icon',
+              'description', 'descriptionEn', 'description_bn', 'description_en',
+              'image', 'order', 'visible', 'active', 'deleted', 'archivedAt', 'seoTitle', 'seoDescription',
+              'updatedAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
               'id', 'name', 'nameEn', 'name_bn', 'name_en', 'slug', 'icon',
               'description', 'descriptionEn', 'description_bn', 'description_en',
               'image', 'order', 'visible', 'active', 'deleted', 'archivedAt', 'seoTitle', 'seoDescription',
@@ -1298,7 +1304,13 @@ service cloud.firestore {
           ||
           ((!('createdAt' in existing()) || !(existing().createdAt is timestamp))
             && incoming().createdAt == request.time
-            && incoming().diff(existing()).affectedKeys().hasOnly([
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'id', 'name', 'nameEn', 'name_bn', 'name_en', 'slug', 'icon',
+              'description', 'descriptionEn', 'description_bn', 'description_en',
+              'image', 'order', 'visible', 'active', 'deleted', 'archivedAt', 'seoTitle', 'seoDescription',
+              'createdAt', 'updatedAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
               'id', 'name', 'nameEn', 'name_bn', 'name_en', 'slug', 'icon',
               'description', 'descriptionEn', 'description_bn', 'description_en',
               'image', 'order', 'visible', 'active', 'deleted', 'archivedAt', 'seoTitle', 'seoDescription',

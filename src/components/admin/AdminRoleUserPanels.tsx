@@ -635,8 +635,8 @@ export function AdminRoleManagementPanel() {
     }
 
     const sanitizedPermissions =
-      effectiveRole === 'super_admin'
-        ? DEFAULT_ROLE_PERMISSIONS.super_admin
+      isSuperAdminRole(effectiveRole)
+        ? DEFAULT_ROLE_PERMISSIONS.primary_super_admin
         : selectedPermissions.filter((p) => isSuperAdmin || p !== 'admin_manage');
 
     setSaving(true);
@@ -927,8 +927,8 @@ export function AdminRoleManagementPanel() {
     }
 
     const sanitizedPerms =
-      targetRole === 'super_admin'
-        ? DEFAULT_ROLE_PERMISSIONS.super_admin
+      isSuperAdminRole(targetRole)
+        ? DEFAULT_ROLE_PERMISSIONS.primary_super_admin
         : editPermissions.filter((p) => isSuperAdmin || p !== 'admin_manage');
 
     setEditSaving(true);
@@ -1757,7 +1757,7 @@ export function AdminRoleManagementPanel() {
                 Enforced dynamically across both Admin Dashboard navigation and Firestore Security Rules.
               </p>
             </div>
-            {roleInput !== 'super_admin' && (
+            {!isSuperAdminRole(roleInput) && (
               <div className="flex flex-wrap gap-1.5">
                 {PERMISSION_PRESETS.map((preset) => (
                   <button
@@ -1789,9 +1789,9 @@ export function AdminRoleManagementPanel() {
           <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {ALL_PERMISSION_DEFINITIONS.map((perm) => {
               const locked =
-                roleInput === 'super_admin' || (!isSuperAdmin && perm.key === 'admin_manage');
+                isSuperAdminRole(roleInput) || (!isSuperAdmin && perm.key === 'admin_manage');
               const checked =
-                roleInput === 'super_admin' || selectedPermissions.includes(perm.key);
+                isSuperAdminRole(roleInput) || selectedPermissions.includes(perm.key);
               return (
                 <label
                   key={perm.key}
@@ -2092,9 +2092,9 @@ export function AdminRoleManagementPanel() {
             <div className="mt-4 rounded-xl border border-[#E7E5E4] bg-[#FAFAF8] p-3.5">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs font-bold text-[#1C1917]">
-                  Permissions ({editRole === 'super_admin' ? ALL_PERMISSION_DEFINITIONS.length : editPermissions.length})
+                  Permissions ({isSuperAdminRole(editRole) ? ALL_PERMISSION_DEFINITIONS.length : editPermissions.length})
                 </p>
-                {editRole !== 'super_admin' && (
+                {!isSuperAdminRole(editRole) && (
                   <div className="flex flex-wrap gap-1.5">
                     {PERMISSION_PRESETS.map((preset) => (
                       <button
@@ -2116,9 +2116,9 @@ export function AdminRoleManagementPanel() {
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {ALL_PERMISSION_DEFINITIONS.map((perm) => {
                   const locked =
-                    editRole === 'super_admin' || (!isSuperAdmin && perm.key === 'admin_manage');
+                    isSuperAdminRole(editRole) || (!isSuperAdmin && perm.key === 'admin_manage');
                   const checked =
-                    editRole === 'super_admin' || editPermissions.includes(perm.key);
+                    isSuperAdminRole(editRole) || editPermissions.includes(perm.key);
                   return (
                     <label
                       key={perm.key}
