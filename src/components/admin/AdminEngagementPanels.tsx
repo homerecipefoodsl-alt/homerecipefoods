@@ -32,6 +32,7 @@ import {
   ensureVerifiedAdminWriteSession,
   fetchDocFromServer,
   formatAdminFirestoreError,
+  hasValidFirestoreTimestamp,
   isValidFirestoreId,
   safeDeleteUnreferencedR2Urls,
 } from '../../lib/adminDb';
@@ -228,7 +229,36 @@ const ALLOWED_AI_KNOWLEDGE_KEYS = new Set<string>([
   'updatedAt',
 ]);
 
+const ALLOWED_COMPLAINT_KEYS = new Set<string>([
+  'id',
+  'referenceCode',
+  'submittedByUid',
+  'customerName',
+  'phone',
+  'email',
+  'category',
+  'showroomId',
+  'showroomName',
+  'message',
+  'attachmentImage',
+  'status',
+  'priority',
+  'adminNote',
+  'deleted',
+  'createdAt',
+  'updatedAt',
+]);
+
 function needsSiteSettingsSchemaRepair(data: Record<string, unknown>): boolean {
+  if (typeof data.brandName !== 'string' || data.brandName.trim().length < 1) return true;
+  if (typeof data.tagline !== 'string' || data.tagline.trim().length < 1) return true;
+  if (typeof data.supportOnline !== 'boolean') return true;
+  if (typeof data.supportPhone !== 'string' || data.supportPhone.trim().length < 5) return true;
+  if (typeof data.messengerUrl !== 'string') return true;
+  if (typeof data.facebookUrl !== 'string') return true;
+  if (typeof data.instagramUrl !== 'string') return true;
+  if (typeof data.youtubeUrl !== 'string') return true;
+  if (!Array.isArray(data.heroSlides) || data.heroSlides.length > 6) return true;
   for (const reqKey of REQUIRED_SITE_SETTINGS_KEYS) {
     if (!(reqKey in data)) return true;
   }
@@ -236,6 +266,66 @@ function needsSiteSettingsSchemaRepair(data: Record<string, unknown>): boolean {
     if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) return true;
   }
   return false;
+}
+
+function buildScopedSiteSettingsRepairPatch(
+  existingData: Record<string, unknown>,
+  scopedPatch: Record<string, unknown>,
+  fallbackSettings: SiteSettings
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...scopedPatch };
+  if (
+    !('brandName' in out) &&
+    (typeof existingData.brandName !== 'string' || existingData.brandName.trim().length < 1)
+  ) {
+    out.brandName = (fallbackSettings.brandName || SEED_SITE_SETTINGS.brandName).slice(0, 100);
+  }
+  if (
+    !('tagline' in out) &&
+    (typeof existingData.tagline !== 'string' || existingData.tagline.trim().length < 1)
+  ) {
+    out.tagline = (fallbackSettings.tagline || SEED_SITE_SETTINGS.tagline).slice(0, 200);
+  }
+  if (!('supportOnline' in out) && typeof existingData.supportOnline !== 'boolean') {
+    out.supportOnline = Boolean(fallbackSettings.supportOnline);
+  }
+  if (
+    !('supportPhone' in out) &&
+    (typeof existingData.supportPhone !== 'string' || existingData.supportPhone.trim().length < 5)
+  ) {
+    const fallbackPhone = String(
+      fallbackSettings.supportPhone || SEED_SITE_SETTINGS.supportPhone
+    ).trim();
+    out.supportPhone = (
+      fallbackPhone.length >= 5 ? fallbackPhone : SEED_SITE_SETTINGS.supportPhone
+    ).slice(0, 40);
+  }
+  if (!('messengerUrl' in out) && typeof existingData.messengerUrl !== 'string') {
+    out.messengerUrl = String(fallbackSettings.messengerUrl || '').slice(0, 300);
+  }
+  if (!('facebookUrl' in out) && typeof existingData.facebookUrl !== 'string') {
+    out.facebookUrl = String(fallbackSettings.facebookUrl || '').slice(0, 300);
+  }
+  if (!('instagramUrl' in out) && typeof existingData.instagramUrl !== 'string') {
+    out.instagramUrl = String(fallbackSettings.instagramUrl || '').slice(0, 300);
+  }
+  if (!('youtubeUrl' in out) && typeof existingData.youtubeUrl !== 'string') {
+    out.youtubeUrl = String(fallbackSettings.youtubeUrl || '').slice(0, 300);
+  }
+  if (
+    !('heroSlides' in out) &&
+    (!Array.isArray(existingData.heroSlides) || existingData.heroSlides.length > 6)
+  ) {
+    out.heroSlides = Array.isArray(fallbackSettings.heroSlides)
+      ? fallbackSettings.heroSlides.slice(0, 6)
+      : [];
+  }
+  for (const key of Object.keys(existingData)) {
+    if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key) && !(key in out)) {
+      out[key] = deleteField();
+    }
+  }
+  return out;
 }
 
 function buildWhitelistedSiteSettingsPayload(merged: SiteSettings): Record<string, unknown> {
@@ -440,7 +530,7 @@ export function AdminComplaintsPanel({
           'সংশ্লিষ্ট অভিযোগ ডকুমেন্টটি Firestore-এ আর পাওয়া যায়নি। রিফ্রেশ করে আবার চেষ্টা করুন।'
         );
       }
-      const existingData = existingSnap.data() as Complaint;
+      const existingData = existingSnap.data() as Record<string, unknown>;
       if (existingData.status === 'Closed' && !isSuperAdmin) {
         throw new AdminAuthError(
           'rbac/missing-permission',
@@ -448,12 +538,49 @@ export function AdminComplaintsPanel({
         );
       }
       const trimmedNote = adminNote.trim().slice(0, 2000);
-      await updateDoc(complaintRef, {
+      const updatePayload: Record<string, unknown> = {
         status: statusVal,
         priority: priorityVal,
         adminNote: trimmedNote,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (typeof existingData.id !== 'string' || !isValidFirestoreId(existingData.id)) {
+        updatePayload.id = selected.id;
+      }
+      if (
+        typeof existingData.referenceCode !== 'string' ||
+        !/^[A-Z0-9]{2,10}-[A-Z0-9-]+$/.test(existingData.referenceCode)
+      ) {
+        updatePayload.referenceCode = (
+          selected.referenceCode && /^[A-Z0-9]{2,10}-[A-Z0-9-]+$/.test(selected.referenceCode)
+            ? selected.referenceCode
+            : `HRF-${selected.id.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16) || 'CMP'}`
+        ).slice(0, 32);
+      }
+      if (typeof existingData.email !== 'string') {
+        updatePayload.email = String(selected.email || '').slice(0, 254);
+      }
+      if (typeof existingData.showroomId !== 'string' || existingData.showroomId.trim().length < 1) {
+        updatePayload.showroomId = (selected.showroomId || 'general').slice(0, 128);
+      }
+      if (
+        typeof existingData.showroomName !== 'string' ||
+        existingData.showroomName.trim().length < 1
+      ) {
+        updatePayload.showroomName = (selected.showroomName || 'General').slice(0, 140);
+      }
+      if (typeof existingData.attachmentImage !== 'string') {
+        updatePayload.attachmentImage = '';
+      }
+      if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
+        updatePayload.createdAt = serverTimestamp();
+      }
+      for (const key of Object.keys(existingData)) {
+        if (!ALLOWED_COMPLAINT_KEYS.has(key)) {
+          updatePayload[key] = deleteField();
+        }
+      }
+      await updateDoc(complaintRef, updatePayload);
       await logAdminActivity(
         'update_complaint',
         'complaints',
@@ -1060,6 +1187,9 @@ export function AdminGreetingPanel() {
           1000,
           Math.max(0, Math.round(Number(item.display_order) || 1))
         );
+      }
+      if ('createdAt' in existingData && !hasValidFirestoreTimestamp(existingData.createdAt)) {
+        itemUpdatePayload.createdAt = serverTimestamp();
       }
       for (const key of Object.keys(existingData)) {
         if (!ALLOWED_GREETING_ITEM_KEYS.has(key)) {
@@ -2472,21 +2602,29 @@ export function AdminBannersPanel() {
       if (existingSettingsSnap.exists()) {
         currentOp = 'UPDATE';
         const existingSettingsData = existingSettingsSnap.data() as Record<string, unknown>;
-        if (
-          (isSuperAdmin || hasPermission('settings_view')) &&
-          needsSiteSettingsSchemaRepair(existingSettingsData)
-        ) {
-          const fullPayload = buildWhitelistedSiteSettingsPayload({
-            ...SEED_SITE_SETTINGS,
-            ...siteSettings,
-            heroSlides: normalized,
-          });
-          for (const key of Object.keys(existingSettingsData)) {
-            if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
-              fullPayload[key] = deleteField();
+        if (needsSiteSettingsSchemaRepair(existingSettingsData)) {
+          if (isSuperAdmin || hasPermission('settings_view')) {
+            const fullPayload = buildWhitelistedSiteSettingsPayload({
+              ...SEED_SITE_SETTINGS,
+              ...siteSettings,
+              heroSlides: normalized,
+            });
+            for (const key of Object.keys(existingSettingsData)) {
+              if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+                fullPayload[key] = deleteField();
+              }
             }
+            await updateDoc(settingsRef, fullPayload);
+          } else {
+            await updateDoc(
+              settingsRef,
+              buildScopedSiteSettingsRepairPatch(
+                existingSettingsData,
+                { heroSlides: normalized, updatedAt: serverTimestamp() },
+                { ...SEED_SITE_SETTINGS, ...siteSettings }
+              )
+            );
           }
-          await updateDoc(settingsRef, fullPayload);
         } else {
           await updateDoc(settingsRef, {
             heroSlides: normalized,
@@ -2978,21 +3116,29 @@ export function AdminLiveChatPanel({
         );
       } else {
         const existingSettingsData = existingSnap.data() as Record<string, unknown>;
-        if (
-          (isSuperAdmin || hasPermission('settings_view')) &&
-          needsSiteSettingsSchemaRepair(existingSettingsData)
-        ) {
-          const fullPayload = buildWhitelistedSiteSettingsPayload({
-            ...SEED_SITE_SETTINGS,
-            ...siteSettings,
-            supportOnline: nextOnline,
-          });
-          for (const key of Object.keys(existingSettingsData)) {
-            if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
-              fullPayload[key] = deleteField();
+        if (needsSiteSettingsSchemaRepair(existingSettingsData)) {
+          if (isSuperAdmin || hasPermission('settings_view')) {
+            const fullPayload = buildWhitelistedSiteSettingsPayload({
+              ...SEED_SITE_SETTINGS,
+              ...siteSettings,
+              supportOnline: nextOnline,
+            });
+            for (const key of Object.keys(existingSettingsData)) {
+              if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+                fullPayload[key] = deleteField();
+              }
             }
+            await updateDoc(settingsRef, fullPayload);
+          } else {
+            await updateDoc(
+              settingsRef,
+              buildScopedSiteSettingsRepairPatch(
+                existingSettingsData,
+                { supportOnline: nextOnline, updatedAt: serverTimestamp() },
+                { ...SEED_SITE_SETTINGS, ...siteSettings }
+              )
+            );
           }
-          await updateDoc(settingsRef, fullPayload);
         } else {
           await updateDoc(settingsRef, {
             supportOnline: nextOnline,
@@ -3916,21 +4062,29 @@ export function AdminAboutContactPanel() {
       } else {
         operation = 'UPDATE';
         const existingData = existingSnap.data() as Record<string, unknown>;
-        if (
-          (isSuperAdmin || hasPermission('settings_view')) &&
-          needsSiteSettingsSchemaRepair(existingData)
-        ) {
-          const fullPayload = buildWhitelistedSiteSettingsPayload({
-            ...SEED_SITE_SETTINGS,
-            ...siteSettings,
-            ...aboutContactPayload,
-          } as SiteSettings);
-          for (const key of Object.keys(existingData)) {
-            if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
-              fullPayload[key] = deleteField();
+        if (needsSiteSettingsSchemaRepair(existingData)) {
+          if (isSuperAdmin || hasPermission('settings_view')) {
+            const fullPayload = buildWhitelistedSiteSettingsPayload({
+              ...SEED_SITE_SETTINGS,
+              ...siteSettings,
+              ...aboutContactPayload,
+            } as SiteSettings);
+            for (const key of Object.keys(existingData)) {
+              if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+                fullPayload[key] = deleteField();
+              }
             }
+            await updateDoc(settingsRef, fullPayload);
+          } else {
+            await updateDoc(
+              settingsRef,
+              buildScopedSiteSettingsRepairPatch(
+                existingData,
+                aboutContactPayload,
+                { ...SEED_SITE_SETTINGS, ...siteSettings } as SiteSettings
+              )
+            );
           }
-          await updateDoc(settingsRef, fullPayload);
         } else {
           await updateDoc(settingsRef, aboutContactPayload);
         }

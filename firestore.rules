@@ -215,6 +215,19 @@ service cloud.firestore {
         && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= maxItemLen));
     }
 
+    function hasPreservedId(existingData, incomingData, docId) {
+      return ('id' in existingData && isValidId(existingData.id) && incomingData.id == existingData.id)
+        || ((!('id' in existingData) || !isValidId(existingData.id)) && incomingData.id == docId);
+    }
+
+    function hasPreservedOrRepairedCreatedAt(existingData, incomingData) {
+      return ('createdAt' in existingData
+          && existingData.createdAt is timestamp
+          && incomingData.createdAt == existingData.createdAt)
+        || ((!('createdAt' in existingData) || !(existingData.createdAt is timestamp))
+          && incomingData.createdAt == request.time);
+    }
+
     // Entity Validators
     function isValidRbacRole(data) {
       return data.keys().hasAll(['email', 'uid', 'displayName', 'role', 'status', 'addedByEmail', 'createdAt', 'updatedAt'])
@@ -1071,14 +1084,21 @@ service cloud.firestore {
         );
       allow update: if isValidEmailId(emailKey)
         && isValidRbacRole(incoming())
-        && incoming().email == existing().email
-        && incoming().createdAt == existing().createdAt
+        && (
+          ('email' in existing() && isValidEmailId(existing().email) && incoming().email == existing().email)
+          || ((!('email' in existing()) || !isValidEmailId(existing().email)) && incoming().email == emailKey)
+        )
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time
         && (
           (isSuperAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'uid', 'username', 'name', 'displayName', 'phone', 'managerId', 'managerTitle',
-              'permissions', 'role', 'status', 'addedByEmail', 'createdBy', 'updatedAt', 'lastLoginAt'
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'email', 'uid', 'username', 'name', 'displayName', 'phone', 'managerId', 'managerTitle',
+              'permissions', 'role', 'status', 'addedByEmail', 'createdBy', 'createdAt', 'updatedAt', 'lastLoginAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'email', 'uid', 'username', 'name', 'displayName', 'phone', 'managerId', 'managerTitle',
+              'permissions', 'role', 'status', 'addedByEmail', 'createdBy', 'createdAt', 'updatedAt', 'lastLoginAt'
             ])
             && (
               (isPrimarySuperAdmin()
@@ -1099,15 +1119,19 @@ service cloud.firestore {
             && !isProtectedSuperAdminEmail(emailKey)
             && existing().role == 'manager'
             && incoming().role == 'manager'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'uid', 'username', 'displayName', 'phone', 'managerId', 'managerTitle',
-              'permissions', 'status', 'updatedAt'
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'email', 'uid', 'username', 'displayName', 'phone', 'managerId', 'managerTitle',
+              'permissions', 'status', 'addedByEmail', 'createdAt', 'updatedAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'email', 'uid', 'username', 'displayName', 'phone', 'managerId', 'managerTitle',
+              'permissions', 'status', 'addedByEmail', 'createdAt', 'updatedAt'
             ]))
           ||
           (hasVerifiedEmail()
             && authEmail() == emailKey
             && existing().status == 'active'
-            && existing().uid == ''
+            && (!('uid' in existing()) || existing().uid == '')
             && incoming().uid == request.auth.uid
             && incoming().role == existing().role
             && incoming().status == existing().status
@@ -1169,15 +1193,26 @@ service cloud.firestore {
         );
       allow update: if isValidId(userId)
         && isValidUserAccount(incoming())
-        && incoming().uid == existing().uid
-        && incoming().email == existing().email
-        && incoming().createdAt == existing().createdAt
+        && (
+          ('uid' in existing() && isValidId(existing().uid) && incoming().uid == existing().uid)
+          || ((!('uid' in existing()) || !isValidId(existing().uid)) && incoming().uid == userId)
+        )
+        && (
+          !('email' in existing())
+          || !isValidEmailId(existing().email)
+          || incoming().email == existing().email
+        )
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time
         && (
           (isSuperAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'displayName', 'photoUrl', 'phone', 'managerId', 'permissions',
-              'role', 'status', 'createdBy', 'updatedAt', 'lastLoginAt'
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'uid', 'email', 'name', 'displayName', 'photoUrl', 'phone', 'managerId', 'permissions',
+              'role', 'status', 'createdBy', 'createdAt', 'updatedAt', 'lastLoginAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'uid', 'email', 'name', 'displayName', 'photoUrl', 'phone', 'managerId', 'permissions',
+              'role', 'status', 'createdBy', 'createdAt', 'updatedAt', 'lastLoginAt'
             ])
             && (
               (isProtectedSuperAdminEmail(existing().email)
@@ -1196,7 +1231,8 @@ service cloud.firestore {
           (hasVerifiedEmail()
             && request.auth.uid == userId
             && incoming().status == existing().status
-            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'role', 'updatedAt', 'lastLoginAt'])
+            && incoming().diff(existing()).addedKeys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'role', 'createdAt', 'updatedAt', 'lastLoginAt'])
+            && incoming().diff(existing()).changedKeys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'role', 'createdAt', 'updatedAt', 'lastLoginAt'])
             && (
               (isPrimarySuperAdmin() && incoming().role in ['primary_super_admin', 'super_admin'])
               || (!isPrimarySuperAdmin() && hasAnyActiveStaffDoc() && incoming().role == currentStaffRole())
@@ -1559,23 +1595,51 @@ service cloud.firestore {
         && (
           (isSuperAdmin() || hasPermission('settings_view'))
           ||
-          (hasPermission('showrooms_manage') && settingId == 'main' && incoming().diff(existing()).affectedKeys().hasOnly([
-            'aboutHeadingEn', 'aboutHeadingBn', 'aboutSubtitleEn', 'aboutSubtitleBn',
-            'aboutStoryEn', 'aboutStoryBn', 'aboutMissionEn', 'aboutMissionBn', 'aboutImageUrl',
-            'contactHeadingEn', 'contactHeadingBn', 'contactSubtitleEn', 'contactSubtitleBn',
-            'supportHoursEn', 'supportHoursBn', 'supportPhone', 'secondaryPhone', 'brandEmail',
-            'brandAddressBn', 'brandAddressEn', 'officeMapUrl',
-            'messengerUrl', 'facebookUrl', 'instagramUrl', 'youtubeUrl', 'whatsappUrl',
-            'updatedAt'
-          ]))
+          (hasPermission('showrooms_manage') && settingId == 'main'
+            && incoming().diff(existing()).changedKeys().hasOnly(
+              !isValidSiteSettings(existing())
+                ? [
+                    'brandName', 'tagline', 'supportOnline', 'supportPhone',
+                    'messengerUrl', 'facebookUrl', 'instagramUrl', 'youtubeUrl', 'heroSlides',
+                    'aboutHeadingEn', 'aboutHeadingBn', 'aboutSubtitleEn', 'aboutSubtitleBn',
+                    'aboutStoryEn', 'aboutStoryBn', 'aboutMissionEn', 'aboutMissionBn', 'aboutImageUrl',
+                    'contactHeadingEn', 'contactHeadingBn', 'contactSubtitleEn', 'contactSubtitleBn',
+                    'supportHoursEn', 'supportHoursBn', 'secondaryPhone', 'brandEmail',
+                    'brandAddressBn', 'brandAddressEn', 'officeMapUrl',
+                    'whatsappUrl', 'updatedAt'
+                  ]
+                : [
+                    'aboutHeadingEn', 'aboutHeadingBn', 'aboutSubtitleEn', 'aboutSubtitleBn',
+                    'aboutStoryEn', 'aboutStoryBn', 'aboutMissionEn', 'aboutMissionBn', 'aboutImageUrl',
+                    'contactHeadingEn', 'contactHeadingBn', 'contactSubtitleEn', 'contactSubtitleBn',
+                    'supportHoursEn', 'supportHoursBn', 'supportPhone', 'secondaryPhone', 'brandEmail',
+                    'brandAddressBn', 'brandAddressEn', 'officeMapUrl',
+                    'messengerUrl', 'facebookUrl', 'instagramUrl', 'youtubeUrl', 'whatsappUrl',
+                    'updatedAt'
+                  ]
+            ))
           ||
-          (hasPermission('banners_manage') && settingId == 'main' && incoming().diff(existing()).affectedKeys().hasOnly([
-            'heroSlides', 'updatedAt'
-          ]))
+          (hasPermission('banners_manage') && settingId == 'main'
+            && incoming().diff(existing()).changedKeys().hasOnly(
+              !isValidSiteSettings(existing())
+                ? [
+                    'brandName', 'tagline', 'supportOnline', 'supportPhone',
+                    'messengerUrl', 'facebookUrl', 'instagramUrl', 'youtubeUrl',
+                    'heroSlides', 'updatedAt'
+                  ]
+                : ['heroSlides', 'updatedAt']
+            ))
           ||
-          (hasPermission('chat_manage') && settingId == 'main' && incoming().diff(existing()).affectedKeys().hasOnly([
-            'supportOnline', 'updatedAt'
-          ]))
+          (hasPermission('chat_manage') && settingId == 'main'
+            && incoming().diff(existing()).changedKeys().hasOnly(
+              !isValidSiteSettings(existing())
+                ? [
+                    'brandName', 'tagline', 'supportOnline', 'supportPhone',
+                    'messengerUrl', 'facebookUrl', 'instagramUrl', 'youtubeUrl', 'heroSlides',
+                    'updatedAt'
+                  ]
+                : ['supportOnline', 'updatedAt']
+            ))
         );
       allow delete: if isSuperAdmin() && isValidId(settingId);
     }
@@ -1601,9 +1665,24 @@ service cloud.firestore {
       allow update: if hasPermission('banners_manage')
         && isValidId(mediaId)
         && isValidMediaItem(incoming())
-        && incoming().id == existing().id
-        && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'folder', 'deleted', 'updatedAt']);
+        && hasPreservedId(existing(), incoming(), mediaId)
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
+        && (!('url' in existing()) || !(existing().url is string) || existing().url.size() == 0 || incoming().url == existing().url)
+        && (
+          (isValidMediaItem(existing())
+            && incoming().diff(existing()).addedKeys().hasOnly(['name', 'folder', 'deleted', 'updatedAt'])
+            && incoming().diff(existing()).changedKeys().hasOnly(['name', 'folder', 'deleted', 'updatedAt']))
+          ||
+          (!isValidMediaItem(existing())
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'id', 'name', 'folder', 'url', 'storagePath', 'mimeType', 'sizeBytes',
+              'uploadedByEmail', 'uploadedBy', 'deleted', 'createdAt', 'updatedAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'id', 'name', 'folder', 'url', 'storagePath', 'mimeType', 'sizeBytes',
+              'uploadedByEmail', 'uploadedBy', 'deleted', 'createdAt', 'updatedAt'
+            ]))
+        );
       allow delete: if isSuperAdmin() && isValidId(mediaId);
     }
 
@@ -1618,7 +1697,7 @@ service cloud.firestore {
       allow update: if (hasPermission('banners_manage') || hasPermission('chat_manage'))
         && isValidId(entryId)
         && isValidAiKnowledge(incoming())
-        && incoming().id == existing().id
+        && hasPreservedId(existing(), incoming(), entryId)
         && incoming().updatedAt == request.time;
       allow delete: if (hasPermission('banners_manage') || hasPermission('chat_manage')) && isValidId(entryId);
     }
@@ -1646,11 +1725,28 @@ service cloud.firestore {
         && isValidId(complaintId)
         && isValidComplaint(incoming())
         && (existing().status != 'Closed' || isSuperAdmin())
-        && incoming().id == existing().id
-        && incoming().referenceCode == existing().referenceCode
-        && incoming().createdAt == existing().createdAt
+        && hasPreservedId(existing(), incoming(), complaintId)
+        && (!('referenceCode' in existing()) || !(existing().referenceCode is string) || existing().referenceCode.size() < 4 || incoming().referenceCode == existing().referenceCode)
+        && (!('customerName' in existing()) || !(existing().customerName is string) || existing().customerName.size() == 0 || incoming().customerName == existing().customerName)
+        && (!('phone' in existing()) || !(existing().phone is string) || existing().phone.size() < 6 || incoming().phone == existing().phone)
+        && (!('message' in existing()) || !(existing().message is string) || existing().message.size() < 5 || incoming().message == existing().message)
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'adminNote', 'updatedAt']);
+        && (
+          (isValidComplaint(existing())
+            && incoming().diff(existing()).addedKeys().hasOnly(['status', 'priority', 'adminNote', 'deleted', 'updatedAt'])
+            && incoming().diff(existing()).changedKeys().hasOnly(['status', 'priority', 'adminNote', 'deleted', 'updatedAt']))
+          ||
+          (!isValidComplaint(existing())
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'id', 'referenceCode', 'email', 'showroomId', 'showroomName',
+              'attachmentImage', 'status', 'priority', 'adminNote', 'deleted', 'createdAt', 'updatedAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'id', 'referenceCode', 'email', 'showroomId', 'showroomName',
+              'attachmentImage', 'status', 'priority', 'adminNote', 'deleted', 'createdAt', 'updatedAt'
+            ]))
+        );
       allow delete: if isSuperAdmin() && isValidId(complaintId);
     }
 
@@ -1750,8 +1846,8 @@ service cloud.firestore {
       allow update: if isRecruitmentStaff()
         && isValidId(jobId)
         && isValidJobPosting(incoming())
-        && incoming().id == existing().id
-        && incoming().createdAt == existing().createdAt
+        && hasPreservedId(existing(), incoming(), jobId)
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time;
       allow delete: if isSuperAdmin() && isValidId(jobId);
     }
@@ -1777,15 +1873,40 @@ service cloud.firestore {
       allow update: if isRecruitmentStaff()
         && isValidId(applicationId)
         && isValidJobApplication(incoming())
-        && incoming().id == existing().id
-        && incoming().applicationCode == existing().applicationCode
-        && incoming().jobId == existing().jobId
-        && incoming().createdAt == existing().createdAt
+        && hasPreservedId(existing(), incoming(), applicationId)
+        && (!('applicationCode' in existing()) || !(existing().applicationCode is string) || existing().applicationCode.size() < 6 || incoming().applicationCode == existing().applicationCode)
+        && (!('jobId' in existing()) || !isValidId(existing().jobId) || incoming().jobId == existing().jobId)
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
-          'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted', 'updatedAt'
-        ]);
+        && (
+          (isValidJobApplication(existing())
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
+              'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted', 'updatedAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
+              'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted', 'updatedAt'
+            ]))
+          ||
+          (!isValidJobApplication(existing())
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'id', 'applicationCode', 'jobId', 'jobSlug', 'jobTitle', 'jobCategory',
+              'fullName', 'dateOfBirth', 'gender', 'mobile', 'email', 'presentAddress',
+              'educationLevel', 'hasPreviousExperience', 'appliedPosition', 'photoDataUrl',
+              'cvUrlOrNote', 'submittedDateText', 'createdAt',
+              'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
+              'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted', 'updatedAt'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'id', 'applicationCode', 'jobId', 'jobSlug', 'jobTitle', 'jobCategory',
+              'fullName', 'dateOfBirth', 'gender', 'mobile', 'email', 'presentAddress',
+              'educationLevel', 'hasPreviousExperience', 'appliedPosition', 'photoDataUrl',
+              'cvUrlOrNote', 'submittedDateText', 'createdAt',
+              'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
+              'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted', 'updatedAt'
+            ]))
+        );
       allow delete: if isSuperAdmin() && isValidId(applicationId);
     }
 
@@ -1832,8 +1953,8 @@ service cloud.firestore {
       allow update: if isRecruitmentStaff()
         && isValidId(examId)
         && isValidJobExam(incoming())
-        && incoming().id == existing().id
-        && incoming().createdAt == existing().createdAt
+        && hasPreservedId(existing(), incoming(), examId)
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time;
       allow delete: if isSuperAdmin() && isValidId(examId);
     }
@@ -1858,9 +1979,9 @@ service cloud.firestore {
       allow update: if isRecruitmentStaff()
         && isValidId(statusId)
         && isValidJobApplicationStatus(incoming())
-        && incoming().id == existing().id
-        && incoming().jobId == existing().jobId
-        && incoming().createdAt == existing().createdAt
+        && hasPreservedId(existing(), incoming(), statusId)
+        && (!('jobId' in existing()) || !isValidId(existing().jobId) || incoming().jobId == existing().jobId)
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time;
       allow delete: if isSuperAdmin() && isValidId(statusId);
     }

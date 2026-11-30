@@ -2679,7 +2679,7 @@ export function AdminProductsPanel() {
 
           <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#F5F4F0] pt-4">
             <div>
-              {!isNew && editing.deleted && canDelete && (
+              {!isNew && canDelete && (
                 <button
                   type="button"
                   disabled={saving || editorUploadProgress !== null}
@@ -2947,12 +2947,13 @@ export function AdminProductsPanel() {
                               </button>
                             </>
                           )}
-                          {p.deleted && canDelete && (
+                          {canDelete && (
                             <button
                               type="button"
+                              disabled={busyProductId === p.id}
                               title="Delete Permanently"
                               onClick={() => setPendingDeleteProduct(p)}
-                              className="cursor-pointer rounded-md border border-[#E7E5E4] p-1.5 text-red-700 hover:bg-red-50"
+                              className="cursor-pointer rounded-md border border-[#E7E5E4] p-1.5 text-red-700 hover:bg-red-50 disabled:opacity-50"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>

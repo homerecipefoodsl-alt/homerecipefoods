@@ -327,3 +327,36 @@ describe('Product Master List Uniqueness & Sync Determinism', () => {
     expect(ids.size).toBe(PRODUCT_MASTER_LIST.length);
   });
 });
+
+describe('Firestore Security Rules & Legacy-Safe Admin CRUD Regression Checks', () => {
+  it('enforces strict RBAC without wildcard authenticated or public write shortcuts', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+    expect(/allow\s+(read,\s*)?write:\s*if\s+true/.test(rules)).toBe(false);
+    expect(/allow\s+(read,\s*)?write:\s*if\s+request\.auth\s*!=\s*null\s*;/.test(rules)).toBe(
+      false
+    );
+    expect(rules).toContain("authEmail() == 'homerecipefoods.l@gmail.com'");
+    expect(rules).toContain('isProtectedSuperAdminEmail');
+    expect(rules).toContain('function hasPreservedOrRepairedCreatedAt(existingData, incomingData)');
+    expect(rules).toContain('function hasPreservedId(existingData, incomingData, docId)');
+    expect(rules).toContain('hasPreservedOrRepairedCreatedAt(existing(), incoming())');
+  });
+
+  it('exposes Delete Permanently in product rows and edit modal for authorized staff without requiring prior archive', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const catalogPanel = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/admin/AdminCatalogPanels.tsx'),
+      'utf8'
+    );
+
+    expect(catalogPanel).toContain('{!isNew && canDelete && (');
+    expect(catalogPanel).toContain('{canDelete && (');
+    expect(catalogPanel.includes('{!isNew && editing.deleted && canDelete && (')).toBe(false);
+    expect(catalogPanel.includes('{p.deleted && canDelete && (')).toBe(false);
+  });
+});
+

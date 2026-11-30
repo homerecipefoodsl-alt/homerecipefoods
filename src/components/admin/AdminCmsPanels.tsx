@@ -11,6 +11,7 @@ import {
   Globe,
   HardDrive,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   Upload,
@@ -35,6 +36,7 @@ import {
   fetchCollectionFromServer,
   fetchDocFromServer,
   formatAdminFirestoreError,
+  hasValidFirestoreTimestamp,
   isValidFirestoreId,
   safeDeleteUnreferencedR2Urls,
 } from '../../lib/adminDb';
@@ -109,6 +111,21 @@ const ALLOWED_SEO_SETTINGS_DOC_KEYS = new Set([
   'twitterCard',
   'homepageTitle',
   'homepageDescription',
+  'updatedAt',
+]);
+
+const ALLOWED_MEDIA_DOC_KEYS = new Set([
+  'id',
+  'name',
+  'folder',
+  'url',
+  'storagePath',
+  'mimeType',
+  'sizeBytes',
+  'uploadedByEmail',
+  'uploadedBy',
+  'deleted',
+  'createdAt',
   'updatedAt',
 ]);
 
@@ -228,6 +245,9 @@ export function AdminHomepageSectionsPanel() {
         if (existingSnap.exists()) {
           const updatePayload: Record<string, unknown> = { ...payload };
           if (existingData) {
+            if ('createdAt' in existingData && !hasValidFirestoreTimestamp(existingData.createdAt)) {
+              updatePayload.createdAt = serverTimestamp();
+            }
             for (const key of Object.keys(existingData)) {
               if (!ALLOWED_HOMEPAGE_SECTION_DOC_KEYS.has(key)) {
                 updatePayload[key] = deleteField();
@@ -236,7 +256,7 @@ export function AdminHomepageSectionsPanel() {
           }
           await updateDoc(sectionRef, updatePayload);
         } else {
-          await setDoc(sectionRef, payload);
+          await setDoc(sectionRef, { ...payload, createdAt: serverTimestamp() });
         }
       }
 
@@ -462,6 +482,7 @@ const MEDIA_FOLDERS: MediaFolder[] = [
 
 export function AdminMediaLibraryPanel() {
   const {
+    allMediaItems,
     mediaItems,
     allProducts,
     allCategories,
@@ -578,7 +599,7 @@ export function AdminMediaLibraryPanel() {
     }
   };
 
-  const archiveMedia = async (item: MediaItem) => {
+  const archiveOrRestoreMedia = async (item: MediaItem, nextDeleted: boolean) => {
     setBusyMediaId(item.id);
     setFeedback(null);
     let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
@@ -587,22 +608,70 @@ export function AdminMediaLibraryPanel() {
         hasPermission,
         requiredPermission: 'banners_manage',
       });
+      if (!isValidFirestoreId(item.id)) {
+        throw new AdminAuthError('validation/preflight-failed', 'অবৈধ মিডিয়া আইডি।');
+      }
       const mediaRef = doc(requireDb(), 'media', item.id);
       const snap = await fetchDocFromServer(mediaRef);
       if (!snap.exists()) {
         throw new AdminAuthError('not-found', 'সংশ্লিষ্ট মিডিয়া আইটেমটি ডাটাবেসে পাওয়া যায়নি।');
       }
-      await updateDoc(mediaRef, {
-        deleted: true,
+      const existingData = snap.data() as Record<string, unknown>;
+      const validFolders = new Set<string>([
+        'Products',
+        'Categories',
+        'Hero',
+        'Showrooms',
+        'General',
+        'Branding',
+      ]);
+      const updatePayload: Record<string, unknown> = {
+        deleted: nextDeleted,
         updatedAt: serverTimestamp(),
-      });
-      await logAdminActivity('archive', 'media', item.id, item.name);
+      };
+      if (typeof existingData.id !== 'string' || !isValidFirestoreId(existingData.id)) {
+        updatePayload.id = item.id;
+      }
+      if (typeof existingData.name !== 'string' || existingData.name.trim().length < 1) {
+        updatePayload.name = (item.name || item.id).slice(0, 200);
+      }
+      if (typeof existingData.folder !== 'string' || !validFolders.has(existingData.folder)) {
+        updatePayload.folder = validFolders.has(item.folder) ? item.folder : 'General';
+      }
+      if (typeof existingData.url !== 'string' || existingData.url.trim().length < 1) {
+        updatePayload.url = (item.url || '').slice(0, 500000);
+      }
+      if (typeof existingData.mimeType !== 'string') {
+        updatePayload.mimeType = (item.mimeType || 'image/jpeg').slice(0, 80);
+      }
+      if (
+        typeof existingData.sizeBytes !== 'number' ||
+        !Number.isInteger(existingData.sizeBytes) ||
+        existingData.sizeBytes < 0
+      ) {
+        updatePayload.sizeBytes = Math.max(0, Math.round(Number(item.sizeBytes) || 0));
+      }
+      if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
+        updatePayload.createdAt = serverTimestamp();
+      }
+      for (const key of Object.keys(existingData)) {
+        if (!ALLOWED_MEDIA_DOC_KEYS.has(key)) {
+          updatePayload[key] = deleteField();
+        }
+      }
+      await updateDoc(mediaRef, updatePayload);
+      await logAdminActivity(nextDeleted ? 'archive' : 'restore', 'media', item.id, item.name);
       setConfirmArchiveId(null);
-      setFeedback({ type: 'success', message: `"${item.name}" আর্কাইভ করা হয়েছে।` });
+      setFeedback({
+        type: 'success',
+        message: nextDeleted
+          ? `"${item.name}" আর্কাইভ করা হয়েছে।`
+          : `"${item.name}" পুনরুদ্ধার করা হয়েছে।`,
+      });
     } catch (err) {
       setFeedback({
         type: 'error',
-        message: formatAdminFirestoreError(err, 'media_archive', {
+        message: formatAdminFirestoreError(err, nextDeleted ? 'media_archive' : 'media_restore', {
           collection: 'media',
           documentId: item.id,
           path: `media/${item.id}`,
@@ -663,9 +732,12 @@ export function AdminMediaLibraryPanel() {
     }
   };
 
-  const visibleItems = mediaItems.filter(
-    (m) => folderFilter === 'all' || m.folder === folderFilter
-  );
+  const archivedCount = allMediaItems.filter((m) => Boolean(m.deleted)).length;
+  const visibleItems = allMediaItems.filter((m) => {
+    if (folderFilter === 'archived') return Boolean(m.deleted);
+    if (m.deleted) return false;
+    return folderFilter === 'all' || m.folder === folderFilter;
+  });
 
   return (
     <div className="space-y-5">
@@ -747,6 +819,15 @@ export function AdminMediaLibraryPanel() {
             {f}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={() => setFolderFilter('archived')}
+          className={`cursor-pointer rounded-md px-3 py-1.5 font-semibold ${
+            folderFilter === 'archived' ? 'bg-amber-800 text-white' : 'bg-white text-amber-800'
+          }`}
+        >
+          Archived ({archivedCount})
+        </button>
       </div>
 
       {visibleItems.length === 0 ? (
@@ -785,12 +866,22 @@ export function AdminMediaLibraryPanel() {
                       )}
                     </button>
                     <div className="flex items-center gap-1">
-                      {confirmArchiveId === m.id ? (
+                      {m.deleted ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void archiveOrRestoreMedia(m, false)}
+                          title="Restore"
+                          className="cursor-pointer rounded border border-emerald-200 bg-emerald-50 p-1 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </button>
+                      ) : confirmArchiveId === m.id ? (
                         <>
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => void archiveMedia(m)}
+                            onClick={() => void archiveOrRestoreMedia(m, true)}
                             className="cursor-pointer rounded bg-amber-700 px-2 py-1 text-[10px] font-bold text-white disabled:opacity-50"
                           >
                             Archive

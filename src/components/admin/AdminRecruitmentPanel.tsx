@@ -1051,6 +1051,22 @@ export function AdminRecruitmentPanel({
         },
       ].slice(-25);
 
+      const existingAppData = appSnap.data() as Record<string, unknown>;
+      const allowedAppKeys = new Set([
+        'id', 'applicationCode', 'jobId', 'jobSlug', 'jobTitle', 'jobCategory',
+        'fullName', 'fatherName', 'motherName', 'dateOfBirth', 'gender',
+        'maritalStatus', 'nationality', 'nidNumber', 'passportNumber',
+        'mobile', 'alternativeMobile', 'email', 'presentAddress', 'permanentAddress',
+        'educationLevel', 'institution', 'subjectDepartment', 'passingYear', 'resultGpa',
+        'hasPreviousExperience', 'experienceYears', 'previousOrganization',
+        'currentOccupation', 'expectedSalary', 'appliedPosition',
+        'computerSkills', 'languageSkills', 'aboutSelf', 'skills', 'referenceInfo',
+        'photoUrl', 'photoStoragePath', 'photoDataUrl', 'documentUrls', 'cvUrlOrNote', 'declarationAccepted',
+        'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
+        'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted',
+        'submittedDateText', 'createdAt', 'updatedAt',
+      ]);
+
       const cleanNotes = params.notes.trim().slice(0, 2000);
       const appUpdates: Record<string, unknown> = {
         status: params.status,
@@ -1065,6 +1081,102 @@ export function AdminRecruitmentPanel({
         statusHistory: nextHistory,
         updatedAt: serverTimestamp(),
       };
+
+      if (typeof existingAppData.id !== 'string' || !isValidFirestoreId(existingAppData.id)) {
+        appUpdates.id = params.app.id;
+      }
+      if (
+        typeof existingAppData.applicationCode !== 'string' ||
+        !/^[A-Z0-9-]+$/.test(existingAppData.applicationCode) ||
+        existingAppData.applicationCode.length < 6
+      ) {
+        appUpdates.applicationCode = (
+          params.app.applicationCode || `HRF-${params.app.id.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16)}`
+        ).slice(0, 32);
+      }
+      if (typeof existingAppData.jobId !== 'string' || !isValidFirestoreId(existingAppData.jobId)) {
+        appUpdates.jobId = isValidFirestoreId(params.app.jobId) ? params.app.jobId : 'general';
+      }
+      if (
+        typeof existingAppData.jobSlug !== 'string' ||
+        !/^[a-z0-9-]+$/.test(existingAppData.jobSlug)
+      ) {
+        appUpdates.jobSlug = toJobSlug(params.app.jobTitle || 'career', params.app.jobCategory || 'job');
+      }
+      if (typeof existingAppData.jobTitle !== 'string' || existingAppData.jobTitle.trim().length < 1) {
+        appUpdates.jobTitle = (params.app.jobTitle || 'Position').slice(0, 160);
+      }
+      if (
+        typeof existingAppData.jobCategory !== 'string' ||
+        existingAppData.jobCategory.trim().length < 1
+      ) {
+        appUpdates.jobCategory = (params.app.jobCategory || 'Operations').slice(0, 100);
+      }
+      if (typeof existingAppData.fullName !== 'string' || existingAppData.fullName.trim().length < 2) {
+        appUpdates.fullName = (params.app.fullName || 'Applicant').slice(0, 120);
+      }
+      if (
+        typeof existingAppData.dateOfBirth !== 'string' ||
+        existingAppData.dateOfBirth.trim().length < 4
+      ) {
+        appUpdates.dateOfBirth = (params.app.dateOfBirth || '1998-01-01').slice(0, 32);
+      }
+      if (typeof existingAppData.gender !== 'string' || existingAppData.gender.trim().length < 1) {
+        appUpdates.gender = (params.app.gender || 'Not Specified').slice(0, 32);
+      }
+      if (typeof existingAppData.mobile !== 'string' || existingAppData.mobile.trim().length < 10) {
+        appUpdates.mobile = (params.app.mobile || '01700000000').slice(0, 32);
+      }
+      if (typeof existingAppData.email !== 'string') {
+        appUpdates.email = String(params.app.email || '').slice(0, 254);
+      }
+      if (
+        typeof existingAppData.presentAddress !== 'string' ||
+        existingAppData.presentAddress.trim().length < 3
+      ) {
+        appUpdates.presentAddress = (params.app.presentAddress || 'Chattogram').slice(0, 400);
+      }
+      if (
+        typeof existingAppData.educationLevel !== 'string' ||
+        existingAppData.educationLevel.trim().length < 1
+      ) {
+        appUpdates.educationLevel = (params.app.educationLevel || 'Not Specified').slice(0, 120);
+      }
+      if (typeof existingAppData.hasPreviousExperience !== 'boolean') {
+        appUpdates.hasPreviousExperience = Boolean(params.app.hasPreviousExperience);
+      }
+      if (
+        typeof existingAppData.appliedPosition !== 'string' ||
+        existingAppData.appliedPosition.trim().length < 1
+      ) {
+        appUpdates.appliedPosition = (
+          params.app.appliedPosition ||
+          params.app.jobTitle ||
+          'Position'
+        ).slice(0, 160);
+      }
+      if (typeof existingAppData.photoDataUrl !== 'string') {
+        appUpdates.photoDataUrl = String(params.app.photoDataUrl || '').slice(0, 400000);
+      }
+      if (typeof existingAppData.cvUrlOrNote !== 'string') {
+        appUpdates.cvUrlOrNote = String(params.app.cvUrlOrNote || '').slice(0, 1000);
+      }
+      if (
+        typeof existingAppData.submittedDateText !== 'string' ||
+        existingAppData.submittedDateText.trim().length < 4
+      ) {
+        appUpdates.submittedDateText = (
+          params.app.submittedDateText || new Date().toISOString().slice(0, 10)
+        ).slice(0, 40);
+      }
+      if (!hasValidFirestoreTimestamp(existingAppData.createdAt)) {
+        appUpdates.createdAt = serverTimestamp();
+      }
+      for (const key of Object.keys(existingAppData)) {
+        if (!allowedAppKeys.has(key)) {
+          appUpdates[key] = deleteField();
+        }
+      }
 
       if (params.examPayload !== undefined) {
         appUpdates.exam = params.examPayload;
@@ -1088,14 +1200,31 @@ export function AdminRecruitmentPanel({
           ? params.interviewPayload
           : params.app.interview;
 
+      const resolvedStatusId =
+        statusSnap.exists() &&
+        typeof statusSnap.data()?.id === 'string' &&
+        isValidFirestoreId(statusSnap.data()?.id as string)
+          ? String(statusSnap.data()?.id)
+          : params.app.applicationCode;
+      const resolvedStatusJobId =
+        statusSnap.exists() &&
+        typeof statusSnap.data()?.jobId === 'string' &&
+        isValidFirestoreId(statusSnap.data()?.jobId as string)
+          ? String(statusSnap.data()?.jobId)
+          : isValidFirestoreId(params.app.jobId)
+          ? params.app.jobId
+          : 'general';
+
       const statusData: Record<string, unknown> = {
-        id: params.app.applicationCode,
-        jobId: params.app.jobId,
-        jobTitle: params.app.jobTitle,
-        jobCategory: params.app.jobCategory,
+        id: resolvedStatusId,
+        jobId: resolvedStatusJobId,
+        jobTitle: (params.app.jobTitle || 'Position').slice(0, 160),
+        jobCategory: (params.app.jobCategory || 'Operations').slice(0, 100),
         mobileHash,
         status: params.status,
-        submittedDateText: params.app.submittedDateText,
+        submittedDateText: (
+          params.app.submittedDateText || new Date().toISOString().slice(0, 10)
+        ).slice(0, 40),
         ...(activeExam?.examDate
           ? {
               ...(activeExam.examTitle ? { examTitle: activeExam.examTitle } : {}),
@@ -1133,6 +1262,23 @@ export function AdminRecruitmentPanel({
       };
 
       if (statusSnap.exists()) {
+        const existingStatusData = statusSnap.data() as Record<string, unknown>;
+        const allowedStatusKeys = new Set([
+          'id', 'jobId', 'jobTitle', 'jobCategory', 'mobileHash', 'status', 'submittedDateText',
+          'examTitle', 'examDate', 'examStartTime', 'examEndTime', 'examDuration',
+          'examTime', 'examLocation', 'examType', 'examInstructions',
+          'examTotalMarks', 'examPassMarks',
+          'interviewDate', 'interviewTime', 'interviewLocation', 'interviewType',
+          'interviewStatus', 'interviewNotes', 'createdAt', 'updatedAt',
+        ]);
+        if (!hasValidFirestoreTimestamp(existingStatusData.createdAt)) {
+          statusData.createdAt = serverTimestamp();
+        }
+        for (const key of Object.keys(existingStatusData)) {
+          if (!allowedStatusKeys.has(key) && !(key in statusData)) {
+            statusData[key] = deleteField();
+          }
+        }
         batch.update(statusRef, statusData);
       } else {
         batch.set(statusRef, {

@@ -236,6 +236,7 @@ interface StoreContextValue {
   allHomepageSections: HomepageSection[];
   allGreetingItems: GreetingItem[];
   allAiKnowledge: AiKnowledgeEntry[];
+  allMediaItems: MediaItem[];
   mediaItems: MediaItem[];
 
   siteSettings: SiteSettings;
@@ -1603,6 +1604,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [allAiKnowledge]
   );
 
+  const allMediaItems = useMemo(() => dbMediaItems, [dbMediaItems]);
+
   const mediaItems = useMemo(
     () => dbMediaItems.filter((m) => !m.deleted),
     [dbMediaItems]
@@ -2758,6 +2761,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         allHomepageSections,
         allGreetingItems,
         allAiKnowledge,
+        allMediaItems,
         mediaItems,
         siteSettings,
         seoSettings,

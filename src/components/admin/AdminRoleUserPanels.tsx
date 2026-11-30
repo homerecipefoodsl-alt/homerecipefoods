@@ -171,6 +171,132 @@ function buildNormalizedAdminUpdatePayload(params: {
   return out;
 }
 
+const ALLOWED_USER_DOC_KEYS = new Set<string>([
+  'uid',
+  'email',
+  'name',
+  'displayName',
+  'photoUrl',
+  'phone',
+  'managerId',
+  'permissions',
+  'role',
+  'status',
+  'createdBy',
+  'createdAt',
+  'updatedAt',
+  'lastLoginAt',
+]);
+
+function buildNormalizedUserUpdatePayload(params: {
+  existingData: Record<string, unknown>;
+  uid: string;
+  email: string;
+  fallbackDisplayName: string;
+  now: ReturnType<typeof serverTimestamp>;
+  patch: Record<string, unknown>;
+}): Record<string, unknown> {
+  const { existingData, uid, email, fallbackDisplayName, now, patch } = params;
+  const out: Record<string, unknown> = {
+    ...patch,
+    updatedAt: now,
+  };
+  if (typeof existingData.uid !== 'string' || !isValidFirestoreId(existingData.uid)) {
+    out.uid = uid;
+  }
+  if (typeof existingData.email !== 'string' || !existingData.email.includes('@')) {
+    out.email = email.trim().toLowerCase();
+  }
+  if (
+    !('displayName' in out) &&
+    (typeof existingData.displayName !== 'string' || existingData.displayName.trim().length < 1)
+  ) {
+    out.displayName = (fallbackDisplayName || email.split('@')[0] || 'User').trim().slice(0, 120);
+  }
+  if (!('photoUrl' in out) && typeof existingData.photoUrl !== 'string') {
+    out.photoUrl = '';
+  }
+  if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
+    out.createdAt = now;
+  }
+  if (!hasValidFirestoreTimestamp(existingData.lastLoginAt)) {
+    out.lastLoginAt = now;
+  }
+  for (const key of Object.keys(existingData)) {
+    if (!ALLOWED_USER_DOC_KEYS.has(key) && !(key in out)) {
+      out[key] = deleteField();
+    }
+  }
+  return out;
+}
+
+const ALLOWED_RBAC_ROLE_DOC_KEYS = new Set<string>([
+  'email',
+  'uid',
+  'username',
+  'name',
+  'displayName',
+  'phone',
+  'managerId',
+  'managerTitle',
+  'permissions',
+  'role',
+  'status',
+  'addedByEmail',
+  'createdBy',
+  'createdAt',
+  'updatedAt',
+  'lastLoginAt',
+]);
+
+function buildNormalizedRbacUpdatePayload(params: {
+  existingData: Record<string, unknown>;
+  email: string;
+  fallbackUid?: string;
+  fallbackDisplayName: string;
+  fallbackAddedByEmail: string;
+  now: ReturnType<typeof serverTimestamp>;
+  patch: Record<string, unknown>;
+}): Record<string, unknown> {
+  const {
+    existingData,
+    email,
+    fallbackUid = '',
+    fallbackDisplayName,
+    fallbackAddedByEmail,
+    now,
+    patch,
+  } = params;
+  const out: Record<string, unknown> = {
+    ...patch,
+    updatedAt: now,
+  };
+  if (typeof existingData.email !== 'string' || !existingData.email.includes('@')) {
+    out.email = email.trim().toLowerCase();
+  }
+  if (!('uid' in out) && typeof existingData.uid !== 'string') {
+    out.uid = fallbackUid;
+  }
+  if (
+    !('displayName' in out) &&
+    (typeof existingData.displayName !== 'string' || existingData.displayName.trim().length < 1)
+  ) {
+    out.displayName = (fallbackDisplayName || email.split('@')[0] || 'Staff').trim().slice(0, 120);
+  }
+  if (!('addedByEmail' in out) && typeof existingData.addedByEmail !== 'string') {
+    out.addedByEmail = fallbackAddedByEmail.slice(0, 254);
+  }
+  if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
+    out.createdAt = now;
+  }
+  for (const key of Object.keys(existingData)) {
+    if (!ALLOWED_RBAC_ROLE_DOC_KEYS.has(key) && !(key in out)) {
+      out[key] = deleteField();
+    }
+  }
+  return out;
+}
+
 const PERMISSION_PRESETS: ReadonlyArray<{
   label: string;
   permissions: PermissionKey[];
@@ -953,6 +1079,7 @@ export function AdminRoleManagementPanel() {
       const now = serverTimestamp();
       const batch = writeBatch(firestore);
       const isActive = editStatus === 'active';
+      const existingRbacData = existingRbacSnap.data() as Record<string, unknown>;
 
       const rbacUpdate: Record<string, unknown> = {
         displayName: cleanName,
@@ -960,7 +1087,6 @@ export function AdminRoleManagementPanel() {
         username: cleanUsername,
         permissions: sanitizedPerms,
         status: editStatus,
-        updatedAt: now,
       };
       if (isSuperAdmin) {
         rbacUpdate.role = targetRole;
@@ -969,7 +1095,19 @@ export function AdminRoleManagementPanel() {
         rbacUpdate.managerId = cleanManagerId;
         rbacUpdate.managerTitle = cleanManagerTitle || 'Store Manager';
       }
-      batch.update(rbacRef, rbacUpdate);
+      batch.update(
+        rbacRef,
+        buildNormalizedRbacUpdatePayload({
+          existingData: existingRbacData,
+          email: editingEntry.email,
+          fallbackUid: editingEntry.uid || '',
+          fallbackDisplayName: cleanName,
+          fallbackAddedByEmail:
+            authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL,
+          now,
+          patch: rbacUpdate,
+        })
+      );
 
       if (editingEntry.uid && isValidFirestoreId(editingEntry.uid)) {
         const adminRef = doc(firestore, 'admins', editingEntry.uid);
@@ -1028,15 +1166,24 @@ export function AdminRoleManagementPanel() {
           const userRef = doc(firestore, 'users', editingEntry.uid);
           const userSnap = await fetchDocFromServer(userRef);
           if (userSnap.exists()) {
-            batch.update(userRef, {
-              displayName: cleanName,
-              phone: cleanPhone,
-              ...(targetRole === 'manager' ? { managerId: cleanManagerId } : {}),
-              permissions: sanitizedPerms,
-              role: targetRole,
-              status: editStatus,
-              updatedAt: now,
-            });
+            batch.update(
+              userRef,
+              buildNormalizedUserUpdatePayload({
+                existingData: userSnap.data() as Record<string, unknown>,
+                uid: editingEntry.uid,
+                email: editingEntry.email,
+                fallbackDisplayName: cleanName,
+                now,
+                patch: {
+                  displayName: cleanName,
+                  phone: cleanPhone,
+                  ...(targetRole === 'manager' ? { managerId: cleanManagerId } : {}),
+                  permissions: sanitizedPerms,
+                  role: targetRole,
+                  status: editStatus,
+                },
+              })
+            );
           }
         }
       }
@@ -1149,11 +1296,22 @@ export function AdminRoleManagementPanel() {
       }
 
       const batch = writeBatch(firestore);
+      const now = serverTimestamp();
       const isActive = nextStatus === 'active';
-      batch.update(rbacRef, {
-        status: nextStatus,
-        updatedAt: serverTimestamp(),
-      });
+      const fallbackActor =
+        authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL;
+      batch.update(
+        rbacRef,
+        buildNormalizedRbacUpdatePayload({
+          existingData: rbacSnap.data() as Record<string, unknown>,
+          email: entry.email,
+          fallbackUid: entry.uid || '',
+          fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
+          fallbackAddedByEmail: fallbackActor,
+          now,
+          patch: { status: nextStatus },
+        })
+      );
       if (entry.username) {
         batch.set(
           doc(firestore, 'admin_usernames', entry.username.toLowerCase()),
@@ -1161,7 +1319,7 @@ export function AdminRoleManagementPanel() {
             username: entry.username.toLowerCase(),
             email: entry.email,
             active: isActive,
-            updatedAt: serverTimestamp(),
+            updatedAt: now,
           },
           { merge: true }
         );
@@ -1178,9 +1336,8 @@ export function AdminRoleManagementPanel() {
               uid: entry.uid,
               email: entry.email,
               fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
-              fallbackCreatorEmail:
-                authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL,
-              now: serverTimestamp(),
+              fallbackCreatorEmail: fallbackActor,
+              now,
               patch: {
                 active: isActive,
                 isActive,
@@ -1193,10 +1350,17 @@ export function AdminRoleManagementPanel() {
           const userRef = doc(firestore, 'users', entry.uid);
           const userSnap = await fetchDocFromServer(userRef);
           if (userSnap.exists()) {
-            batch.update(userRef, {
-              status: nextStatus,
-              updatedAt: serverTimestamp(),
-            });
+            batch.update(
+              userRef,
+              buildNormalizedUserUpdatePayload({
+                existingData: userSnap.data() as Record<string, unknown>,
+                uid: entry.uid,
+                email: entry.email,
+                fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
+                now,
+                patch: { status: nextStatus },
+              })
+            );
           }
         }
       }
@@ -2603,11 +2767,20 @@ export function AdminUserManagementPanel() {
       const isActive = target.status === 'active';
       const cleanEmail = target.email.toLowerCase();
 
-      batch.update(userRef, {
-        role: nextRole,
-        permissions: nextPermissions,
-        updatedAt: now,
-      });
+      batch.update(
+        userRef,
+        buildNormalizedUserUpdatePayload({
+          existingData: userSnap.data() as Record<string, unknown>,
+          uid: target.uid,
+          email: cleanEmail,
+          fallbackDisplayName: target.displayName || cleanEmail.split('@')[0] || 'User',
+          now,
+          patch: {
+            role: nextRole,
+            permissions: nextPermissions,
+          },
+        })
+      );
       if (nextRole === 'customer') {
         batch.delete(doc(firestore, 'rbac_roles', cleanEmail));
         batch.delete(doc(firestore, 'admins', target.uid));
@@ -2624,12 +2797,22 @@ export function AdminUserManagementPanel() {
             permissions: nextPermissions,
             role: nextRole as StaffRole,
             status: target.status,
-            updatedAt: now,
           };
           if (target.phone) {
             rbacPatch.phone = target.phone;
           }
-          batch.update(rbacRef, rbacPatch);
+          batch.update(
+            rbacRef,
+            buildNormalizedRbacUpdatePayload({
+              existingData: existingRbacSnap.data() as Record<string, unknown>,
+              email: cleanEmail,
+              fallbackUid: target.uid,
+              fallbackDisplayName: cleanDisplayName,
+              fallbackAddedByEmail: creatorEmail,
+              now,
+              patch: rbacPatch,
+            })
+          );
         } else {
           batch.set(rbacRef, {
             email: cleanEmail,
@@ -2767,18 +2950,34 @@ export function AdminUserManagementPanel() {
       const batch = writeBatch(firestore);
       const isActive = nextStatus === 'active';
       const cleanEmail = target.email.toLowerCase();
-      batch.update(userRef, {
-        status: nextStatus,
-        updatedAt: now,
-      });
+      batch.update(
+        userRef,
+        buildNormalizedUserUpdatePayload({
+          existingData: userSnap.data() as Record<string, unknown>,
+          uid: target.uid,
+          email: cleanEmail,
+          fallbackDisplayName: target.displayName || cleanEmail.split('@')[0] || 'User',
+          now,
+          patch: { status: nextStatus },
+        })
+      );
 
       const rbacRef = doc(firestore, 'rbac_roles', cleanEmail);
       const rbacSnap = await fetchDocFromServer(rbacRef);
       if (rbacSnap.exists()) {
-        batch.update(rbacRef, {
-          status: nextStatus,
-          updatedAt: now,
-        });
+        batch.update(
+          rbacRef,
+          buildNormalizedRbacUpdatePayload({
+            existingData: rbacSnap.data() as Record<string, unknown>,
+            email: cleanEmail,
+            fallbackUid: target.uid,
+            fallbackDisplayName: target.displayName || cleanEmail.split('@')[0] || 'Staff',
+            fallbackAddedByEmail:
+              authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL,
+            now,
+            patch: { status: nextStatus },
+          })
+        );
       }
 
       const adminRef = doc(firestore, 'admins', target.uid);
@@ -2883,18 +3082,35 @@ export function AdminUserManagementPanel() {
       const now = serverTimestamp();
       const batch = writeBatch(firestore);
       const cleanEmail = editingPermsUser.email.toLowerCase();
-      batch.update(userRef, {
-        permissions: editPerms,
-        updatedAt: now,
-      });
+      batch.update(
+        userRef,
+        buildNormalizedUserUpdatePayload({
+          existingData: userSnap.data() as Record<string, unknown>,
+          uid: editingPermsUser.uid,
+          email: cleanEmail,
+          fallbackDisplayName: editingPermsUser.displayName || cleanEmail.split('@')[0] || 'User',
+          now,
+          patch: { permissions: editPerms },
+        })
+      );
 
       const rbacRef = doc(firestore, 'rbac_roles', cleanEmail);
       const rbacSnap = await fetchDocFromServer(rbacRef);
       if (rbacSnap.exists()) {
-        batch.update(rbacRef, {
-          permissions: editPerms,
-          updatedAt: now,
-        });
+        batch.update(
+          rbacRef,
+          buildNormalizedRbacUpdatePayload({
+            existingData: rbacSnap.data() as Record<string, unknown>,
+            email: cleanEmail,
+            fallbackUid: editingPermsUser.uid,
+            fallbackDisplayName:
+              editingPermsUser.displayName || cleanEmail.split('@')[0] || 'Staff',
+            fallbackAddedByEmail:
+              authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL,
+            now,
+            patch: { permissions: editPerms },
+          })
+        );
       }
 
       const adminRef = doc(firestore, 'admins', editingPermsUser.uid);
