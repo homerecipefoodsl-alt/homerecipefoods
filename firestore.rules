@@ -59,10 +59,6 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/rbac_roles/$(authEmail())).data;
     }
 
-    function rbacRole() {
-      return rbacDoc().role;
-    }
-
     function normalizedStaffRole(d) {
       return ('role' in d && d.role is string) ? d.role.trim().lower() : '';
     }
@@ -140,6 +136,12 @@ service cloud.firestore {
       return email in ['homerecipefoods.l@gmail.com', 'mdmahmudulhashan0@gmail.com'];
     }
 
+    function hasProtectedSuperAdminEmail(d) {
+      return 'email' in d
+        && d.email is string
+        && isProtectedSuperAdminEmail(d.email.trim().lower());
+    }
+
     // Primary Super Admin gate: verified email + active Super Admin authority record in Firestore
     function isPrimarySuperAdmin() {
       return hasVerifiedEmail()
@@ -189,16 +191,6 @@ service cloud.firestore {
       );
     }
 
-    function isCatalogAdmin() {
-      return (hasActiveAdminDoc() && normalizedStaffRole(adminDoc()) in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor'])
-        || (hasActiveRbacDoc() && normalizedStaffRole(rbacDoc()) in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor']);
-    }
-
-    function isSupportAgent() {
-      return (hasActiveAdminDoc() && normalizedStaffRole(adminDoc()) == 'support_agent')
-        || (hasActiveRbacDoc() && normalizedStaffRole(rbacDoc()) == 'support_agent');
-    }
-
     function isSupportStaff() {
       return hasPermission('complaints_manage') || hasPermission('chat_manage');
     }
@@ -226,6 +218,19 @@ service cloud.firestore {
           && incomingData.createdAt == existingData.createdAt)
         || ((!('createdAt' in existingData) || !(existingData.createdAt is timestamp))
           && incomingData.createdAt == request.time);
+    }
+
+    function hasOptionalCreatedAtOnCreate(incomingData) {
+      return !('createdAt' in incomingData) || incomingData.createdAt == request.time;
+    }
+
+    function hasOptionalPreservedCreatedAt(existingData, incomingData) {
+      return ('createdAt' in existingData
+          && existingData.createdAt is timestamp
+          && ('createdAt' in incomingData)
+          && incomingData.createdAt == existingData.createdAt)
+        || ((!('createdAt' in existingData) || !(existingData.createdAt is timestamp))
+          && (!('createdAt' in incomingData) || incomingData.createdAt == request.time));
     }
 
     // Entity Validators
@@ -345,6 +350,7 @@ service cloud.firestore {
         && data.get('visible', true) is bool
         && data.get('active', true) is bool
         && data.get('deleted', false) is bool
+        && (!('archivedAt' in data) || data.archivedAt is timestamp || (data.archivedAt is string && data.archivedAt.size() <= 80))
         && data.get('seoTitle', '') is string && data.get('seoTitle', '').size() <= 200
         && data.get('seoDescription', '') is string && data.get('seoDescription', '').size() <= 400
         && data.createdAt is timestamp
@@ -373,6 +379,7 @@ service cloud.firestore {
         && data.order is int && data.order >= 0 && data.order <= 1000
         && (!('visible' in data) || data.visible is bool)
         && (!('deleted' in data) || data.deleted is bool)
+        && (!('archivedAt' in data) || data.archivedAt is timestamp || (data.archivedAt is string && data.archivedAt.size() <= 80))
         && (!('seoTitle' in data) || (data.seoTitle is string && data.seoTitle.size() <= 200))
         && (!('seoDescription' in data) || (data.seoDescription is string && data.seoDescription.size() <= 400))
         && data.createdAt is timestamp
@@ -388,30 +395,48 @@ service cloud.firestore {
         ])
         && isValidId(data.id)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && (!('nameBn' in data) || (data.nameBn is string && data.nameBn.size() <= 160))
         && data.nameEn is string && data.nameEn.size() >= 1 && data.nameEn.size() <= 160
+        && (!('name_bn' in data) || (data.name_bn is string && data.name_bn.size() <= 160))
+        && (!('name_en' in data) || (data.name_en is string && data.name_en.size() <= 160))
         && isValidSlug(data.slug)
         && isValidSlug(data.category)
+        && (!('categorySlug' in data) || (data.categorySlug is string && data.categorySlug.size() <= 160))
         && data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 120
+        && (!('categoryNameEn' in data) || (data.categoryNameEn is string && data.categoryNameEn.size() <= 120))
         && data.productType is string && data.productType.size() >= 1 && data.productType.size() <= 120
         && data.price is number && data.price >= 0 && data.price <= 1000000
         && (!('old_price' in data) || (data.old_price is number && data.old_price >= 0 && data.old_price <= 1000000))
-        && data.priceUnit is string && data.priceUnit.size() >= 1 && data.priceUnit.size() <= 60;
+        && (!('discount' in data) || (data.discount is string && data.discount.size() <= 60))
+        && (!('price_label' in data) || (data.price_label is string && data.price_label.size() <= 80))
+        && data.priceUnit is string && data.priceUnit.size() >= 1 && data.priceUnit.size() <= 60
+        && (!('unit' in data) || (data.unit is string && data.unit.size() <= 60));
     }
 
     function isValidProductDetails(data) {
       return data.shortDescription is string && data.shortDescription.size() >= 1 && data.shortDescription.size() <= 300
+        && (!('shortDescriptionEn' in data) || (data.shortDescriptionEn is string && data.shortDescriptionEn.size() <= 300))
+        && (!('short_description_bn' in data) || (data.short_description_bn is string && data.short_description_bn.size() <= 300))
+        && (!('short_description_en' in data) || (data.short_description_en is string && data.short_description_en.size() <= 300))
         && data.description is string && data.description.size() >= 1 && data.description.size() <= 4000
+        && (!('descriptionEn' in data) || (data.descriptionEn is string && data.descriptionEn.size() <= 4000))
+        && (!('description_bn' in data) || (data.description_bn is string && data.description_bn.size() <= 4000))
+        && (!('description_en' in data) || (data.description_en is string && data.description_en.size() <= 4000))
         && (!('image' in data) || (data.image is string && data.image.size() <= 400000))
         && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 400000))
         && (!('imageKey' in data) || (data.imageKey is string && data.imageKey.size() <= 320))
         && isBoundedStringList(data.images, 6, 400000)
+        && (!('masterKey' in data) || (data.masterKey is string && data.masterKey.size() <= 240))
         && (!('rating' in data) || (data.rating is number && data.rating >= 0 && data.rating <= 5))
         && (!('stock' in data) || (data.stock is int && data.stock >= 0 && data.stock <= 1000000))
-        && data.ingredients is list && data.ingredients.size() <= 25
-        && data.sizes is list && data.sizes.size() <= 10
+        && (!('sku' in data) || (data.sku is string && data.sku.size() <= 80))
+        && isBoundedStringList(data.ingredients, 25, 120)
+        && (!('ingredients_bn' in data) || (data.ingredients_bn is string && data.ingredients_bn.size() <= 600))
+        && (!('ingredients_en' in data) || (data.ingredients_en is string && data.ingredients_en.size() <= 600))
+        && isBoundedStringList(data.sizes, 10, 80)
         && data.weight is string && data.weight.size() <= 80
-        && data.occasions is list && data.occasions.size() <= 15
-        && data.showrooms is list && data.showrooms.size() <= 20;
+        && isBoundedStringList(data.occasions, 15, 80)
+        && isBoundedStringList(data.showrooms, 20, 128);
     }
 
     function isValidProductMeta(data) {
@@ -425,6 +450,9 @@ service cloud.firestore {
         && data.get('deleted', false) is bool
         && data.get('status', 'published') in ['draft', 'published', 'archived']
         && (!('display_order' in data) || (data.display_order is int && data.display_order >= 0 && data.display_order <= 10000))
+        && (!('archivedAt' in data) || data.archivedAt is timestamp || (data.archivedAt is string && data.archivedAt.size() <= 80))
+        && (!('seoTitle' in data) || (data.seoTitle is string && data.seoTitle.size() <= 200))
+        && (!('seoDescription' in data) || (data.seoDescription is string && data.seoDescription.size() <= 400))
         && (!('seoImage' in data) || (data.seoImage is string && data.seoImage.size() <= 400000))
         && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 254))
         && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 254))
@@ -691,6 +719,7 @@ service cloud.firestore {
         && data.ctaLabel is string && data.ctaLabel.size() <= 80
         && data.ctaLink is string && data.ctaLink.size() <= 300
         && data.image is string && data.image.size() >= 1 && data.image.size() <= 500000
+        && (!('mobileImage' in data) || (data.mobileImage is string && data.mobileImage.size() <= 500000))
         && (!('title_bn' in data) || (data.title_bn is string && data.title_bn.size() <= 200))
         && (!('title_en' in data) || (data.title_en is string && data.title_en.size() <= 200))
         && (!('subtitle_bn' in data) || (data.subtitle_bn is string && data.subtitle_bn.size() <= 400))
@@ -702,6 +731,9 @@ service cloud.firestore {
         && (!('deleted' in data) || data.deleted is bool)
         && (!('startDate' in data) || (data.startDate is string && data.startDate.size() <= 32))
         && (!('endDate' in data) || (data.endDate is string && data.endDate.size() <= 32))
+        && (!('overlayOpacity' in data) || (data.overlayOpacity is number && data.overlayOpacity >= 0 && data.overlayOpacity <= 100))
+        && (!('status' in data) || data.status in ['draft', 'published', 'archived'])
+        && (!('createdAt' in data) || data.createdAt is timestamp)
         && data.updatedAt is timestamp;
     }
 
@@ -747,11 +779,15 @@ service cloud.firestore {
           'homepageTitle', 'homepageDescription', 'updatedAt'
         ])
         && data.siteTitle is string && data.siteTitle.size() >= 1 && data.siteTitle.size() <= 160
+        && (!('siteTitleBn' in data) || (data.siteTitleBn is string && data.siteTitleBn.size() <= 160))
         && data.metaDescription is string && data.metaDescription.size() <= 400
         && data.metaKeywords is string && data.metaKeywords.size() <= 400
         && data.ogTitle is string && data.ogTitle.size() <= 160
         && data.ogDescription is string && data.ogDescription.size() <= 400
         && data.ogImage is string && data.ogImage.size() <= 500000
+        && (!('twitterCard' in data) || (data.twitterCard is string && data.twitterCard.size() <= 40))
+        && (!('homepageTitle' in data) || (data.homepageTitle is string && data.homepageTitle.size() <= 160))
+        && (!('homepageDescription' in data) || (data.homepageDescription is string && data.homepageDescription.size() <= 400))
         && data.updatedAt is timestamp;
     }
 
@@ -765,10 +801,14 @@ service cloud.firestore {
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
         && data.folder in ['Products', 'Categories', 'Hero', 'Showrooms', 'General', 'Branding']
         && data.url is string && data.url.size() >= 1 && data.url.size() <= 500000
+        && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
         && data.mimeType is string && data.mimeType.size() <= 80
         && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 50000000
+        && (!('uploadedByEmail' in data) || (data.uploadedByEmail is string && data.uploadedByEmail.size() <= 254))
+        && (!('uploadedBy' in data) || (data.uploadedBy is string && data.uploadedBy.size() <= 254))
         && (!('deleted' in data) || data.deleted is bool)
-        && data.createdAt is timestamp;
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidAiKnowledge(data) {
@@ -791,6 +831,7 @@ service cloud.firestore {
         && data.visible is bool
         && data.order is int && data.order >= 0 && data.order <= 1000
         && (!('deleted' in data) || data.deleted is bool)
+        && (!('createdAt' in data) || data.createdAt is timestamp)
         && data.updatedAt is timestamp;
     }
 
@@ -944,13 +985,13 @@ service cloud.firestore {
         && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2000))
         && (!('photoStoragePath' in data) || (data.photoStoragePath is string && data.photoStoragePath.size() <= 400))
         && data.photoDataUrl is string && data.photoDataUrl.size() <= 400000
-        && (!('documentUrls' in data) || data.documentUrls is map)
+        && (!('documentUrls' in data) || (data.documentUrls is map && data.documentUrls.size() <= 10))
         && data.cvUrlOrNote is string && data.cvUrlOrNote.size() <= 1000
         && (!('declarationAccepted' in data) || data.declarationAccepted is bool)
         && data.status in ['Submitted', 'Under Review', 'Shortlisted', 'Exam Scheduled', 'Exam Completed', 'Interview', 'Selected', 'Rejected', 'On Hold', 'Withdrawn']
         && (!('shortlisted' in data) || data.shortlisted is bool)
-        && (!('exam' in data) || data.exam is map)
-        && (!('interview' in data) || data.interview is map)
+        && (!('exam' in data) || (data.exam is map && data.exam.size() <= 20))
+        && (!('interview' in data) || (data.interview is map && data.interview.size() <= 20))
         && data.adminNotes is string && data.adminNotes.size() <= 2000
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
         && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 254))
@@ -1111,13 +1152,13 @@ service cloud.firestore {
                 && incoming().role in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
               ||
               (!isProtectedSuperAdminEmail(emailKey)
-                && existing().role != 'primary_super_admin'
+                && (!('role' in existing()) || existing().role != 'primary_super_admin')
                 && incoming().role in ['admin', 'manager', 'editor', 'moderator', 'support_agent'])
             ))
           ||
           (hasPermission('manager_manage')
             && !isProtectedSuperAdminEmail(emailKey)
-            && existing().role == 'manager'
+            && ('role' in existing() && existing().role == 'manager')
             && incoming().role == 'manager'
             && incoming().diff(existing()).addedKeys().hasOnly([
               'email', 'uid', 'username', 'displayName', 'phone', 'managerId', 'managerTitle',
@@ -1130,11 +1171,11 @@ service cloud.firestore {
           ||
           (hasVerifiedEmail()
             && authEmail() == emailKey
-            && existing().status == 'active'
+            && ('status' in existing() && existing().status == 'active')
             && (!('uid' in existing()) || existing().uid == '')
             && incoming().uid == request.auth.uid
-            && incoming().role == existing().role
-            && incoming().status == existing().status
+            && ('role' in existing() && incoming().role == existing().role)
+            && ('status' in existing() && incoming().status == existing().status)
             && (!('permissions' in existing()) || incoming().permissions == existing().permissions)
             && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'displayName', 'updatedAt']))
         );
@@ -1215,22 +1256,22 @@ service cloud.firestore {
               'role', 'status', 'createdBy', 'createdAt', 'updatedAt', 'lastLoginAt'
             ])
             && (
-              (isProtectedSuperAdminEmail(existing().email)
+              (hasProtectedSuperAdminEmail(existing())
                 && incoming().role in ['primary_super_admin', 'super_admin']
                 && incoming().status == 'active')
               ||
               (isPrimarySuperAdmin()
-                && !isProtectedSuperAdminEmail(existing().email)
+                && !hasProtectedSuperAdminEmail(existing())
                 && incoming().role in ['customer', 'primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
               ||
-              (!isProtectedSuperAdminEmail(existing().email)
-                && existing().role != 'primary_super_admin'
+              (!hasProtectedSuperAdminEmail(existing())
+                && (!('role' in existing()) || existing().role != 'primary_super_admin')
                 && incoming().role in ['customer', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
             ))
           ||
           (hasVerifiedEmail()
             && request.auth.uid == userId
-            && incoming().status == existing().status
+            && ('status' in existing() && incoming().status == existing().status)
             && incoming().diff(existing()).addedKeys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'role', 'createdAt', 'updatedAt', 'lastLoginAt'])
             && incoming().diff(existing()).changedKeys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'role', 'createdAt', 'updatedAt', 'lastLoginAt'])
             && (
@@ -1242,7 +1283,7 @@ service cloud.firestore {
       allow delete: if isSuperAdmin()
         && isValidId(userId)
         && userId != request.auth.uid
-        && !isProtectedSuperAdminEmail(existing().email);
+        && !hasProtectedSuperAdminEmail(existing());
     }
 
     // Admin Records (/admins/{adminUid}) - Client self-creation/self-elevation strictly prohibited
@@ -1274,33 +1315,50 @@ service cloud.firestore {
         );
       allow update: if isValidId(adminUid)
         && isValidAdminRecord(incoming())
-        && incoming().uid == existing().uid
-        && incoming().email == existing().email
+        && (
+          ('uid' in existing() && isValidId(existing().uid) && incoming().uid == existing().uid)
+          || ((!('uid' in existing()) || !isValidId(existing().uid)) && incoming().uid == adminUid)
+        )
+        && (
+          !('email' in existing())
+          || !(existing().email is string)
+          || existing().email.trim() == ''
+          || incoming().email.trim().lower() == existing().email.trim().lower()
+        )
+        && (
+          ('updated_at' in incoming() && incoming().updated_at == request.time)
+          || ('updatedAt' in incoming() && incoming().updatedAt == request.time)
+        )
+        && (
+          !('created_at' in existing())
+          || !(existing().created_at is timestamp)
+          || ('created_at' in incoming() && incoming().created_at == existing().created_at)
+        )
         && adminUid != request.auth.uid
         && (
           (isPrimarySuperAdmin()
-            && !isProtectedSuperAdminEmail(existing().email)
+            && !hasProtectedSuperAdminEmail(existing())
             && incoming().role in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'])
           || (isPrimarySuperAdmin()
-            && isProtectedSuperAdminEmail(existing().email)
+            && hasProtectedSuperAdminEmail(existing())
             && incoming().role in ['primary_super_admin', 'super_admin']
             && incoming().active == true
             && (!('isActive' in incoming()) || incoming().isActive == true)
             && (!('status' in incoming()) || incoming().status == 'active'))
           || (isSuperAdmin()
-            && !isProtectedSuperAdminEmail(existing().email)
-            && existing().role != 'primary_super_admin'
+            && !hasProtectedSuperAdminEmail(existing())
+            && (!('role' in existing()) || existing().role != 'primary_super_admin')
             && incoming().role in ['admin', 'manager', 'editor', 'moderator', 'support_agent'])
           || (hasPermission('manager_manage')
-            && existing().role == 'manager'
+            && ('role' in existing() && existing().role == 'manager')
             && incoming().role == 'manager'
-            && !isProtectedSuperAdminEmail(existing().email))
+            && !hasProtectedSuperAdminEmail(existing()))
         );
       allow delete: if isSuperAdmin()
         && isValidId(adminUid)
         && adminUid != request.auth.uid
-        && !isProtectedSuperAdminEmail(existing().email)
-        && existing().role != 'primary_super_admin';
+        && !hasProtectedSuperAdminEmail(existing())
+        && (!('role' in existing()) || existing().role != 'primary_super_admin');
     }
 
     // Public Catalog Showcase (Granular permission enforcement)
@@ -1520,8 +1578,13 @@ service cloud.firestore {
       allow list: if true;
       allow create: if hasPermission('banners_manage')
         && isValidId(greetingId)
-        && ((greetingId == 'daily' && isValidGreeting(incoming()))
-          || (greetingId != 'daily' && isValidGreetingItem(incoming())))
+        && (
+          (greetingId == 'daily' && isValidGreeting(incoming()))
+          || (greetingId != 'daily'
+            && isValidGreetingItem(incoming())
+            && incoming().id == greetingId
+            && hasOptionalCreatedAtOnCreate(incoming()))
+        )
         && incoming().updatedAt == request.time;
       allow update: if hasPermission('banners_manage')
         && isValidId(greetingId)
@@ -1531,10 +1594,8 @@ service cloud.firestore {
           ||
           (greetingId != 'daily'
             && isValidGreetingItem(incoming())
-            && (
-              ('id' in existing() && isValidId(existing().id) && incoming().id == existing().id)
-              || ((!('id' in existing()) || !isValidId(existing().id)) && incoming().id == greetingId)
-            ))
+            && hasPreservedId(existing(), incoming(), greetingId)
+            && hasOptionalPreservedCreatedAt(existing(), incoming()))
         );
       allow delete: if hasPermission('banners_manage') && isValidId(greetingId) && greetingId != 'daily';
     }
@@ -1546,14 +1607,13 @@ service cloud.firestore {
         && isValidId(bannerId)
         && isValidHeroBanner(incoming())
         && incoming().id == bannerId
+        && hasOptionalCreatedAtOnCreate(incoming())
         && incoming().updatedAt == request.time;
       allow update: if hasPermission('banners_manage')
         && isValidId(bannerId)
         && isValidHeroBanner(incoming())
-        && (
-          ('id' in existing() && isValidId(existing().id) && incoming().id == existing().id)
-          || ((!('id' in existing()) || !isValidId(existing().id)) && incoming().id == bannerId)
-        )
+        && hasPreservedId(existing(), incoming(), bannerId)
+        && hasOptionalPreservedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time;
       allow delete: if hasPermission('banners_manage') && isValidId(bannerId);
     }
@@ -1565,14 +1625,13 @@ service cloud.firestore {
         && isValidId(sectionId)
         && isValidHomepageSection(incoming())
         && incoming().id == sectionId
+        && hasOptionalCreatedAtOnCreate(incoming())
         && incoming().updatedAt == request.time;
       allow update: if hasPermission('banners_manage')
         && isValidId(sectionId)
         && isValidHomepageSection(incoming())
-        && (
-          ('id' in existing() && isValidId(existing().id) && incoming().id == existing().id)
-          || ((!('id' in existing()) || !isValidId(existing().id)) && incoming().id == sectionId)
-        )
+        && hasPreservedId(existing(), incoming(), sectionId)
+        && hasOptionalPreservedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time;
       allow delete: if isSuperAdmin() && isValidId(sectionId);
     }
@@ -1661,12 +1720,14 @@ service cloud.firestore {
         && isValidId(mediaId)
         && isValidMediaItem(incoming())
         && incoming().id == mediaId
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
       allow update: if hasPermission('banners_manage')
         && isValidId(mediaId)
         && isValidMediaItem(incoming())
         && hasPreservedId(existing(), incoming(), mediaId)
         && hasPreservedOrRepairedCreatedAt(existing(), incoming())
+        && ('updatedAt' in incoming() && incoming().updatedAt == request.time)
         && (!('url' in existing()) || !(existing().url is string) || existing().url.size() == 0 || incoming().url == existing().url)
         && (
           (isValidMediaItem(existing())
@@ -1693,11 +1754,13 @@ service cloud.firestore {
         && isValidId(entryId)
         && isValidAiKnowledge(incoming())
         && incoming().id == entryId
+        && hasOptionalCreatedAtOnCreate(incoming())
         && incoming().updatedAt == request.time;
       allow update: if (hasPermission('banners_manage') || hasPermission('chat_manage'))
         && isValidId(entryId)
         && isValidAiKnowledge(incoming())
         && hasPreservedId(existing(), incoming(), entryId)
+        && hasOptionalPreservedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time;
       allow delete: if (hasPermission('banners_manage') || hasPermission('chat_manage')) && isValidId(entryId);
     }
@@ -1724,7 +1787,7 @@ service cloud.firestore {
       allow update: if isSupportStaff()
         && isValidId(complaintId)
         && isValidComplaint(incoming())
-        && (existing().status != 'Closed' || isSuperAdmin())
+        && (!('status' in existing()) || existing().status != 'Closed' || isSuperAdmin())
         && hasPreservedId(existing(), incoming(), complaintId)
         && (!('referenceCode' in existing()) || !(existing().referenceCode is string) || existing().referenceCode.size() < 4 || incoming().referenceCode == existing().referenceCode)
         && (!('customerName' in existing()) || !(existing().customerName is string) || existing().customerName.size() == 0 || incoming().customerName == existing().customerName)
@@ -1770,17 +1833,18 @@ service cloud.firestore {
         );
       allow update: if isValidChatSessionId(sessionId)
         && isValidChatSession(incoming())
-        && incoming().id == existing().id
-        && incoming().createdAt == existing().createdAt
+        && (('id' in existing() && existing().id == sessionId && incoming().id == existing().id)
+          || ((!('id' in existing()) || !(existing().id is string)) && incoming().id == sessionId))
+        && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time
         && (
           (isSupportStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
             'status', 'assignedAdminEmail', 'assignedAdminName', 'lastMessage', 'updatedAt'
           ]))
           ||
-          (existing().status != 'closed'
+          ((!('status' in existing()) || existing().status != 'closed')
             && (!('customerUid' in existing()) || existing().customerUid == '' || (isSignedIn() && existing().customerUid == request.auth.uid))
-            && (incoming().status == existing().status || incoming().status == 'closed')
+            && (('status' in existing() && incoming().status == existing().status) || incoming().status == 'closed')
             && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'status', 'updatedAt']))
         );
       allow delete: if isSuperAdmin() && isValidChatSessionId(sessionId);
@@ -1833,7 +1897,7 @@ service cloud.firestore {
     match /jobPostings/{jobId} {
       allow get: if isValidId(jobId) && (
         isRecruitmentStaff()
-        || (existing().status == 'Published' && !('deleted' in existing() && existing().deleted == true))
+        || ('status' in existing() && existing().status == 'Published' && !('deleted' in existing() && existing().deleted == true))
       );
       allow list: if isRecruitmentStaff()
         || (resource.data.status == 'Published' && !('deleted' in resource.data && resource.data.deleted == true));
@@ -1919,7 +1983,10 @@ service cloud.firestore {
         && incoming().id == lockId
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/jobPostings/$(incoming().jobId))
-        && get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data.status == 'Published';
+        && ('status' in get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data)
+        && get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data.status == 'Published'
+        && !('deleted' in get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data
+          && get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data.deleted == true);
       allow update: if false;
       allow delete: if isSuperAdmin() && isValidId(lockId);
     }
@@ -1935,8 +2002,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if yearId.matches('^20[2-9][0-9]$')
         && isValidJobApplicationCounter(incoming())
-        && incoming().id == existing().id
-        && incoming().lastSeq == existing().lastSeq + 1
+        && ('id' in existing() && incoming().id == existing().id)
+        && ('lastSeq' in existing() && existing().lastSeq is int && incoming().lastSeq == existing().lastSeq + 1)
         && incoming().updatedAt == request.time;
       allow delete: if false;
     }
@@ -1973,7 +2040,10 @@ service cloud.firestore {
           || (
             incoming().status == 'Submitted'
             && exists(/databases/$(database)/documents/jobPostings/$(incoming().jobId))
+            && ('status' in get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data)
             && get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data.status == 'Published'
+            && !('deleted' in get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data
+              && get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data.deleted == true)
           )
         );
       allow update: if isRecruitmentStaff()
