@@ -230,6 +230,7 @@ export function AdminRecruitmentPanel({
     createEmptyExamTemplateForm()
   );
   const [savingExamTemplate, setSavingExamTemplate] = useState(false);
+  const [deletingExamId, setDeletingExamId] = useState<string | null>(null);
 
   // Applications filter, pagination & detail state
   const [appSearch, setAppSearch] = useState('');
@@ -945,6 +946,48 @@ export function AdminRecruitmentPanel({
       );
     } finally {
       setSavingExamTemplate(false);
+    }
+  };
+
+  const handleDeleteExamTemplate = async (exam: JobExamTemplate) => {
+    if (!isSuperAdmin || deletingExamId) return;
+    setDeletingExamId(exam.id);
+    setErrorMsg(null);
+    setBannerMsg(null);
+    let authSession: VerifiedWriteSession | null = null;
+    try {
+      authSession = await ensureVerifiedAdminWriteSession({
+        hasPermission,
+        requiredPermission: 'recruitment_manage',
+        superAdminOnly: true,
+      });
+      if (!isValidFirestoreId(exam.id)) {
+        throw new AdminAuthError('validation/preflight-failed', 'পরীক্ষার টেমপ্লেট আইডি সঠিক নয়।');
+      }
+      const firestore = requireDb();
+      const examRef = doc(firestore, 'jobExams', exam.id);
+      const existingSnap = await fetchDocFromServer(examRef);
+      if (!existingSnap.exists()) {
+        throw new AdminAuthError('not-found', 'পরীক্ষার টেমপ্লেটটি ইতিমধ্যে ডিলিট হয়েছে।');
+      }
+      await deleteDoc(examRef);
+      await logAdminActivity('delete', 'jobExams', exam.id, exam.title);
+      if (selectedExamTemplateId === exam.id) {
+        setSelectedExamTemplateId('');
+      }
+      setBannerMsg(`"${exam.title}" পরীক্ষা টেমপ্লেট ডিলিট করা হয়েছে।`);
+    } catch (err) {
+      setErrorMsg(
+        formatAdminFirestoreError(err, 'job_exam_delete', {
+          collection: 'jobExams',
+          documentId: exam.id,
+          path: `jobExams/${exam.id}`,
+          operation: 'DELETE',
+          authSession,
+        })
+      );
+    } finally {
+      setDeletingExamId(null);
     }
   };
 
@@ -2014,9 +2057,22 @@ export function AdminRecruitmentPanel({
                         <p className="font-bold text-[#1C1917]">{ex.title}</p>
                         <p className="text-[11px] text-[#57534E]">{ex.jobTitle}</p>
                       </div>
-                      <span className="rounded bg-purple-50 px-2 py-0.5 text-[10px] font-bold text-purple-800">
-                        {ex.totalMarks} নম্বর
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-purple-50 px-2 py-0.5 text-[10px] font-bold text-purple-800">
+                          {ex.totalMarks} নম্বর
+                        </span>
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            disabled={deletingExamId === ex.id}
+                            onClick={() => void handleDeleteExamTemplate(ex)}
+                            title="Delete exam template"
+                            className="cursor-pointer rounded border border-red-200 bg-white p-1 text-red-700 hover:bg-red-50 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <p className="mt-1.5 text-[11px] text-[#44403C]">
                       {formatRecruitmentDateBn(ex.examDate)} · {ex.startTime} – {ex.endTime} ({ex.duration})

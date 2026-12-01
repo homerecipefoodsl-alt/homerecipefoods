@@ -72,7 +72,8 @@ service cloud.firestore {
         && (!('email' in d) || d.email == null || (d.email is string && (d.email.trim() == '' || d.email.trim().lower() == authEmail())))
         && (('active' in d && d.active == true)
           || ('isActive' in d && d.isActive == true)
-          || normalizedStaffStatus(d) == 'active')
+          || normalizedStaffStatus(d) == 'active'
+          || (!('active' in d) && !('isActive' in d) && normalizedStaffStatus(d) == '' && 'isOnline' in d && d.isOnline == true))
         && !('active' in d && d.active == false)
         && !('isActive' in d && d.isActive == false)
         && !(normalizedStaffStatus(d) in ['disabled', 'suspended', 'inactive', 'revoked'])
@@ -1283,7 +1284,7 @@ service cloud.firestore {
       allow delete: if isSuperAdmin()
         && isValidId(userId)
         && userId != request.auth.uid
-        && !hasProtectedSuperAdminEmail(existing());
+        && (resource == null || !hasProtectedSuperAdminEmail(existing()));
     }
 
     // Admin Records (/admins/{adminUid}) - Client self-creation/self-elevation strictly prohibited
@@ -1357,8 +1358,9 @@ service cloud.firestore {
       allow delete: if isSuperAdmin()
         && isValidId(adminUid)
         && adminUid != request.auth.uid
-        && !hasProtectedSuperAdminEmail(existing())
-        && (!('role' in existing()) || existing().role != 'primary_super_admin');
+        && (resource == null
+          || (!hasProtectedSuperAdminEmail(existing())
+            && (!('role' in existing()) || existing().role != 'primary_super_admin')));
     }
 
     // Public Catalog Showcase (Granular permission enforcement)
@@ -1417,13 +1419,13 @@ service cloud.firestore {
     match /occasions/{occasionId} {
       allow get: if isValidId(occasionId);
       allow list: if true;
-      allow create: if hasPermission('categories_manage')
+      allow create: if hasCatalogWritePerm('categories_manage')
         && isValidId(occasionId)
         && isValidOccasion(incoming())
         && incoming().id == occasionId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if hasPermission('categories_manage')
+      allow update: if hasCatalogWritePerm('categories_manage')
         && isValidId(occasionId)
         && isValidOccasion(incoming())
         && (
@@ -1463,7 +1465,7 @@ service cloud.firestore {
               'createdAt', 'updatedAt'
             ]))
         );
-      allow delete: if hasPermission('categories_manage') && isValidId(occasionId);
+      allow delete: if hasCatalogWritePerm('categories_manage') && isValidId(occasionId);
     }
 
     match /products/{productId} {
@@ -1498,7 +1500,7 @@ service cloud.firestore {
           ((!('createdAt' in existing()) || !(existing().createdAt is timestamp))
             && incoming().createdAt == request.time)
         );
-      allow delete: if hasPermission('products_delete') && isValidId(productId);
+      allow delete: if hasCatalogWritePerm('products_delete') && isValidId(productId);
     }
 
     match /showrooms/{showroomId} {
@@ -1833,14 +1835,30 @@ service cloud.firestore {
         );
       allow update: if isValidChatSessionId(sessionId)
         && isValidChatSession(incoming())
-        && (('id' in existing() && existing().id == sessionId && incoming().id == existing().id)
-          || ((!('id' in existing()) || !(existing().id is string)) && incoming().id == sessionId))
+        && (('id' in existing() && isValidChatSessionId(existing().id) && incoming().id == existing().id)
+          || ((!('id' in existing()) || !(existing().id is string) || !isValidChatSessionId(existing().id)) && incoming().id == sessionId))
         && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time
         && (
-          (isSupportStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'assignedAdminEmail', 'assignedAdminName', 'lastMessage', 'updatedAt'
-          ]))
+          (isSupportStaff() && (
+            (isValidChatSession(existing())
+              && incoming().diff(existing()).addedKeys().hasOnly([
+                'status', 'assignedAdminEmail', 'assignedAdminName', 'lastMessage', 'updatedAt'
+              ])
+              && incoming().diff(existing()).changedKeys().hasOnly([
+                'status', 'assignedAdminEmail', 'assignedAdminName', 'lastMessage', 'updatedAt'
+              ]))
+            ||
+            (!isValidChatSession(existing())
+              && incoming().diff(existing()).addedKeys().hasOnly([
+                'id', 'customerUid', 'customerName', 'customerPhone', 'category', 'status',
+                'assignedAdminEmail', 'assignedAdminName', 'lastMessage', 'createdAt', 'updatedAt'
+              ])
+              && incoming().diff(existing()).changedKeys().hasOnly([
+                'id', 'customerUid', 'customerName', 'customerPhone', 'category', 'status',
+                'assignedAdminEmail', 'assignedAdminName', 'lastMessage', 'createdAt', 'updatedAt'
+              ]))
+          ))
           ||
           ((!('status' in existing()) || existing().status != 'closed')
             && (!('customerUid' in existing()) || existing().customerUid == '' || (isSignedIn() && existing().customerUid == request.auth.uid))
@@ -1958,7 +1976,7 @@ service cloud.firestore {
               'id', 'applicationCode', 'jobId', 'jobSlug', 'jobTitle', 'jobCategory',
               'fullName', 'dateOfBirth', 'gender', 'mobile', 'email', 'presentAddress',
               'educationLevel', 'hasPreviousExperience', 'appliedPosition', 'photoDataUrl',
-              'cvUrlOrNote', 'submittedDateText', 'createdAt',
+              'documentUrls', 'cvUrlOrNote', 'submittedDateText', 'createdAt',
               'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
               'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted', 'updatedAt'
             ])
@@ -1966,7 +1984,7 @@ service cloud.firestore {
               'id', 'applicationCode', 'jobId', 'jobSlug', 'jobTitle', 'jobCategory',
               'fullName', 'dateOfBirth', 'gender', 'mobile', 'email', 'presentAddress',
               'educationLevel', 'hasPreviousExperience', 'appliedPosition', 'photoDataUrl',
-              'cvUrlOrNote', 'submittedDateText', 'createdAt',
+              'documentUrls', 'cvUrlOrNote', 'submittedDateText', 'createdAt',
               'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
               'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted', 'updatedAt'
             ]))

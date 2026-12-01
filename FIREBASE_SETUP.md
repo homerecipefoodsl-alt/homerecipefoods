@@ -6,7 +6,7 @@ This application connects strictly to the Firebase project **`homerecipefoods`**
 
 ## 1. Active Firebase Services (`homerecipefoods`)
 
-- **Web App**: Configured via `firebase-applet-config.json` (`appId: 1:45658754633:web:f5ed9aa0adf10de3bc3998`).
+- **Web App**: Configured via `firebase-applet-config.json` (`appId: 1:45658754633:web:b68d9de55ba69079bc3998`).
 - **Cloud Firestore**: Provisioned on database **`ai-studio-8e160dd1-e90f-4eac-89d5-fbd11fce8ac3`** inside project `homerecipefoods`.
 - **Product & Media Storage (Cloudflare R2)**: Handled via Cloudflare R2 bucket **`home-recipe-foods-images`** (`PRODUCT_IMAGES` Worker binding) and served via **`https://images.homerecipefoods.com.bd`**. Firebase Storage is not required or used.
 - **Firebase Realtime Database**: Optional (not enabled by default; set `VITE_FIREBASE_DATABASE_URL` only if RTDB is enabled in the project).
@@ -50,7 +50,7 @@ VITE_FIREBASE_API_KEY="AIzaSyALirhFTopDUiKLdvdtsUN3iCsBe5wmqUg"
 VITE_FIREBASE_AUTH_DOMAIN="homerecipefoods.firebaseapp.com"
 VITE_FIREBASE_PROJECT_ID="homerecipefoods"
 VITE_FIREBASE_MESSAGING_SENDER_ID="45658754633"
-VITE_FIREBASE_APP_ID="1:45658754633:web:f5ed9aa0adf10de3bc3998"
+VITE_FIREBASE_APP_ID="1:45658754633:web:b68d9de55ba69079bc3998"
 VITE_FIREBASE_FIRESTORE_DATABASE_ID="ai-studio-8e160dd1-e90f-4eac-89d5-fbd11fce8ac3"
 # Optional if Realtime Database is enabled:
 VITE_FIREBASE_DATABASE_URL=""

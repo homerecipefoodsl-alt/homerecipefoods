@@ -3172,6 +3172,68 @@ export function AdminLiveChatPanel({
     }
   };
 
+  const buildChatSessionUpdatePatch = (
+    session: ChatSession,
+    existingData: Record<string, unknown>,
+    basePatch: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const allowedChatSessionKeys = new Set([
+      'id',
+      'customerUid',
+      'customerName',
+      'customerPhone',
+      'category',
+      'status',
+      'assignedAdminEmail',
+      'assignedAdminName',
+      'lastMessage',
+      'createdAt',
+      'updatedAt',
+    ]);
+    const patch: Record<string, unknown> = {
+      ...basePatch,
+      updatedAt: serverTimestamp(),
+    };
+    if (
+      typeof existingData.id !== 'string' ||
+      existingData.id.length < 24 ||
+      !/^[a-zA-Z0-9_-]+$/.test(existingData.id)
+    ) {
+      patch.id = session.id;
+    }
+    if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
+      patch.createdAt = serverTimestamp();
+    }
+    if (
+      typeof existingData.customerName !== 'string' ||
+      existingData.customerName.trim().length < 1
+    ) {
+      patch.customerName = (session.customerName || 'Customer').trim().slice(0, 100);
+    }
+    if (
+      typeof existingData.customerPhone !== 'string' ||
+      existingData.customerPhone.trim().length < 5
+    ) {
+      const cleanPhone = (session.customerPhone || '01700000000').trim();
+      patch.customerPhone = (cleanPhone.length >= 5 ? cleanPhone : '01700000000').slice(0, 32);
+    }
+    if (typeof existingData.assignedAdminEmail !== 'string' && !('assignedAdminEmail' in patch)) {
+      patch.assignedAdminEmail = (session.assignedAdminEmail || '').slice(0, 254);
+    }
+    if (typeof existingData.assignedAdminName !== 'string' && !('assignedAdminName' in patch)) {
+      patch.assignedAdminName = (session.assignedAdminName || '').slice(0, 120);
+    }
+    if (typeof existingData.lastMessage !== 'string' && !('lastMessage' in patch)) {
+      patch.lastMessage = (session.lastMessage || '').slice(0, 500);
+    }
+    for (const key of Object.keys(existingData)) {
+      if (!allowedChatSessionKeys.has(key)) {
+        patch[key] = deleteField();
+      }
+    }
+    return patch;
+  };
+
   const sendReply = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeSession || !replyText.trim() || sendingReply) return;
@@ -3191,7 +3253,8 @@ export function AdminLiveChatPanel({
       if (!sessionSnap.exists()) {
         throw new AdminAuthError('not-found', 'চ্যাট সেশনটি আর পাওয়া যায়নি। রিফ্রেশ করুন।');
       }
-      const latestSession = sessionSnap.data() as ChatSession;
+      const existingSessionData = sessionSnap.data() as Record<string, unknown>;
+      const latestSession = existingSessionData as unknown as ChatSession;
       if (latestSession.status === 'closed') {
         throw new AdminAuthError('failed-precondition', 'এই চ্যাট সেশনটি ইতিমধ্যে ক্লোজ করা হয়েছে।');
       }
@@ -3207,13 +3270,15 @@ export function AdminLiveChatPanel({
         text,
         createdAt: serverTimestamp(),
       });
-      batch.update(sessionRef, {
-        status: 'active',
-        assignedAdminEmail: (user?.email || '').slice(0, 254),
-        assignedAdminName: (user?.displayName || 'Home Recipe Representative').slice(0, 120),
-        lastMessage: text.slice(0, 500),
-        updatedAt: serverTimestamp(),
-      });
+      batch.update(
+        sessionRef,
+        buildChatSessionUpdatePatch(activeSession, existingSessionData, {
+          status: 'active',
+          assignedAdminEmail: (user?.email || '').slice(0, 254),
+          assignedAdminName: (user?.displayName || 'Home Recipe Representative').slice(0, 120),
+          lastMessage: text.slice(0, 500),
+        })
+      );
       await batch.commit();
 
       setReplyText('');
@@ -3249,10 +3314,14 @@ export function AdminLiveChatPanel({
       if (!existingSnap.exists()) {
         throw new AdminAuthError('not-found', 'চ্যাট সেশনটি আর পাওয়া যায়নি।');
       }
-      await updateDoc(sessionRef, {
-        status: 'closed',
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(
+        sessionRef,
+        buildChatSessionUpdatePatch(
+          activeSession,
+          existingSnap.data() as Record<string, unknown>,
+          { status: 'closed' }
+        )
+      );
       await logAdminActivity('close_chat', 'chat_sessions', activeSession.id, activeSession.customerName);
       setFeedback({ type: 'ok', text: `Closed chat with ${activeSession.customerName}.` });
     } catch (err) {
@@ -3289,12 +3358,18 @@ export function AdminLiveChatPanel({
         throw new AdminAuthError('not-found', 'চ্যাট সেশনটি আর পাওয়া যায়নি।');
       }
       const targetEmail = transferEmail.trim().slice(0, 254);
-      await updateDoc(sessionRef, {
-        assignedAdminEmail: targetEmail,
-        assignedAdminName: targetEmail.slice(0, 120),
-        status: 'active',
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(
+        sessionRef,
+        buildChatSessionUpdatePatch(
+          activeSession,
+          existingSnap.data() as Record<string, unknown>,
+          {
+            assignedAdminEmail: targetEmail,
+            assignedAdminName: targetEmail.slice(0, 120),
+            status: 'active',
+          }
+        )
+      );
       await logAdminActivity(
         'assign_chat',
         'chat_sessions',

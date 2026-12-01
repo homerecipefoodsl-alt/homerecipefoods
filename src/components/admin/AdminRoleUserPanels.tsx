@@ -1498,15 +1498,35 @@ export function AdminRoleManagementPanel() {
 
       const firestore = requireDb();
       const batch = writeBatch(firestore);
-      batch.delete(doc(firestore, 'rbac_roles', deletingEntry.email));
+      const rbacRef = doc(firestore, 'rbac_roles', deletingEntry.email);
+      const rbacSnap = await fetchDocFromServer(rbacRef).catch(() => null);
+      if (rbacSnap && rbacSnap.exists()) {
+        batch.delete(rbacRef);
+      }
       if (deletingEntry.username) {
-        batch.delete(
-          doc(firestore, 'admin_usernames', deletingEntry.username.toLowerCase())
+        const usernameRef = doc(
+          firestore,
+          'admin_usernames',
+          deletingEntry.username.toLowerCase()
         );
+        const usernameSnap = await fetchDocFromServer(usernameRef).catch(() => null);
+        if (usernameSnap && usernameSnap.exists()) {
+          batch.delete(usernameRef);
+        }
       }
       if (deletingEntry.uid && isValidFirestoreId(deletingEntry.uid)) {
-        batch.delete(doc(firestore, 'admins', deletingEntry.uid));
-        batch.delete(doc(firestore, 'users', deletingEntry.uid));
+        const adminRef = doc(firestore, 'admins', deletingEntry.uid);
+        const userRef = doc(firestore, 'users', deletingEntry.uid);
+        const [adminSnap, userSnap] = await Promise.all([
+          fetchDocFromServer(adminRef).catch(() => null),
+          fetchDocFromServer(userRef).catch(() => null),
+        ]);
+        if (adminSnap && adminSnap.exists()) {
+          batch.delete(adminRef);
+        }
+        if (userSnap && userSnap.exists()) {
+          batch.delete(userRef);
+        }
       }
       await batch.commit();
 

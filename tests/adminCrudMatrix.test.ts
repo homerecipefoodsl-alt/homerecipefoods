@@ -343,6 +343,12 @@ describe('Firestore Security Rules & Legacy-Safe Admin CRUD Regression Checks', 
     expect(rules).toContain('function hasPreservedOrRepairedCreatedAt(existingData, incomingData)');
     expect(rules).toContain('function hasPreservedId(existingData, incomingData, docId)');
     expect(rules).toContain('hasPreservedOrRepairedCreatedAt(existing(), incoming())');
+    expect(rules).toContain("'isOnline' in d && d.isOnline == true");
+    expect(rules).toContain('resource == null || !hasProtectedSuperAdminEmail(existing())');
+    expect(rules).toContain("allow delete: if hasCatalogWritePerm('products_delete') && isValidId(productId);");
+    expect(rules).toContain("allow delete: if hasCatalogWritePerm('categories_manage') && isValidId(occasionId);");
+    expect(rules).toContain('!isValidChatSession(existing())');
+    expect(rules).toContain("'documentUrls'");
   });
 
   it('exposes Delete Permanently in product rows and edit modal for authorized staff without requiring prior archive', async () => {
@@ -359,4 +365,5 @@ describe('Firestore Security Rules & Legacy-Safe Admin CRUD Regression Checks', 
     expect(catalogPanel.includes('{p.deleted && canDelete && (')).toBe(false);
   });
 });
+
 
