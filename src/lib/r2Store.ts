@@ -86,15 +86,9 @@ export function serializeRecordForR2(
   return (serializeValueForR2(record, nowIso, 0) as Record<string, unknown>) || {};
 }
 
-async function getVerifiedIdToken(forceRefresh = false): Promise<string> {
+async function tryGetFirebaseIdToken(forceRefresh = false): Promise<string | null> {
   const user = auth?.currentUser;
-  if (!user) {
-    throw new R2StoreError(
-      'auth/unauthenticated',
-      'সংরক্ষণ করার জন্য অ্যাডমিন অ্যাকাউন্টে লগইন থাকতে হবে।',
-      401
-    );
-  }
+  if (!user) return null;
   if (!user.emailVerified) {
     throw new R2StoreError(
       'auth/email-unverified',
@@ -109,21 +103,27 @@ async function r2AuthorizedFetch<T>(
   url: string,
   init: { method: 'POST' | 'PATCH' | 'DELETE'; body?: unknown }
 ): Promise<T> {
-  const send = async (token: string) =>
-    fetch(url, {
+  const send = async (token: string | null) => {
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    if (init.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    return fetch(url, {
       method: init.method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
+      credentials: 'include',
+      headers,
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
       cache: 'no-store',
     });
+  };
 
-  let token = await getVerifiedIdToken(false);
+  let token = await tryGetFirebaseIdToken(false);
   let resp = await send(token);
-  if (resp.status === 401) {
-    token = await getVerifiedIdToken(true);
+  if (resp.status === 401 && auth?.currentUser) {
+    token = await tryGetFirebaseIdToken(true);
     resp = await send(token);
   }
 
@@ -139,7 +139,7 @@ async function r2AuthorizedFetch<T>(
     const msg =
       typeof data.message === 'string'
         ? data.message
-        : `Cloudflare R2 সংরক্ষণ ব্যর্থ হয়েছে (${resp.status})।`;
+        : `Cloudflare R2 / D1 সংরক্ষণ ব্যর্থ হয়েছে (${resp.status})।`;
     throw new R2StoreError(code, msg, resp.status);
   }
 

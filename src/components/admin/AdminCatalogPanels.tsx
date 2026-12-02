@@ -54,7 +54,6 @@ import {
   auth,
   db,
   handleFirestoreError,
-  requireDb,
 } from '../../lib/firebase';
 import {
   deleteCatalogImageFromStorage,
@@ -91,8 +90,6 @@ import {
   ALLOWED_SHOWROOM_KEYS,
   REQUIRED_SHOWROOM_SCHEMA_KEYS,
   SHOWROOM_OPTIONAL_STRING_BOUNDS,
-  assertValidProductWritePreflight,
-  assertValidShowroomWritePreflight,
   buildNormalizedProductPayload,
   buildPartialProductUpdatePayload,
   collectProductR2ImageUrls,
@@ -1431,6 +1428,12 @@ export function AdminProductsPanel() {
       });
 
       const nowIso = new Date().toISOString();
+      const preservedCreatedAt =
+        !isCreateMode &&
+        typeof editingOriginal?.product?.createdAt === 'string' &&
+        editingOriginal.product.createdAt.trim()
+          ? editingOriginal.product.createdAt.trim()
+          : nowIso;
       const r2Payload: Record<string, unknown> = {
         ...fullPayload,
         id: resolvedTargetId,
@@ -1441,21 +1444,9 @@ export function AdminProductsPanel() {
             ? Math.min(1000000, Math.max(0, Number(draftProduct.old_price)))
             : 0,
         archivedAt: draftProduct.deleted ? draftProduct.archivedAt || nowIso : '',
+        createdAt: isCreateMode ? nowIso : preservedCreatedAt,
         updatedAt: nowIso,
       };
-      if (isCreateMode && !r2Payload.createdAt) {
-        r2Payload.createdAt = nowIso;
-      }
-
-      assertValidProductWritePreflight(
-        {
-          docId: resolvedTargetId,
-          payload: { ...fullPayload, updatedAt: serverTimestamp(), ...(isCreateMode ? { createdAt: serverTimestamp() } : {}) },
-          existingData: isCreateMode ? undefined : existingDataObj,
-          isCreate: isCreateMode,
-        },
-        preflightIssues
-      );
 
       logProductSaveDebug({
         mode: operationLabel,
@@ -1467,7 +1458,7 @@ export function AdminProductsPanel() {
         payload: r2Payload,
       });
 
-      // 4. Commit to Cloudflare R2 Primary
+      // 4. Commit to Cloudflare R2 + D1 Primary (ISO dates; never blocked by Firestore rules/Timestamp quirks)
       const r2Res = await r2UpsertStoreItems('products', r2Payload);
       applyR2CollectionEnvelope('products', r2Res.envelope);
 
@@ -1555,8 +1546,11 @@ export function AdminProductsPanel() {
         `${committedOperation === 'create' ? 'Created' : 'Updated'} product ${nameBn} in R2`
       );
 
+      const savedTargetLabel = r2Res.storageProvider?.includes('d1')
+        ? 'Cloudflare D1 ও R2'
+        : 'Cloudflare R2';
       closeEditor({ skipUncommittedCleanup: true });
-      setFeedback({ type: 'success', message: 'পণ্য সফলভাবে Cloudflare R2-তে সংরক্ষণ হয়েছে।' });
+      setFeedback({ type: 'success', message: `পণ্য সফলভাবে ${savedTargetLabel}-তে সংরক্ষণ হয়েছে।` });
     } catch (err) {
       const mappedMessage = mapCatalogSaveError(err, 'product_save', {
         collection: 'products',
@@ -5619,157 +5613,13 @@ export function AdminShowroomsPanel() {
     });
   };
 
-  const createNewShowroomDoc = async (
-    sr: Showroom,
-    opts?: {
-      authSession?: VerifiedWriteSession | null;
-      preflightIssuesOut?: string[];
-      onOperation?: (op: 'CREATE' | 'UPDATE') => void;
-    }
-  ) => {
-    const firestore = requireDb();
-    let targetId = sr.id;
-    let showroomRef = doc(firestore, 'showrooms', targetId);
-    let existingSnap = await fetchShowroomServerSnap(showroomRef);
-
-    if (existingSnap.exists()) {
-      const altId = `${targetId.slice(0, 110)}-${Date.now().toString(36)}`;
-      const altRef = doc(firestore, 'showrooms', altId);
-      const altSnap = await fetchShowroomServerSnap(altRef);
-      if (altSnap.exists()) {
-        throw new CatalogAuthError(
-          'validation/duplicate-showroom-id',
-          `আউটলেট আইডি ("${targetId}") ইতিমধ্যে Firestore-এ রয়েছে। অনুগ্রহ করে ভিন্ন নাম দিয়ে আবার চেষ্টা করুন।`
-        );
-      }
-      targetId = altId;
-      showroomRef = altRef;
-      existingSnap = altSnap;
-    }
-
-    opts?.onOperation?.('CREATE');
-    const payload = buildShowroomFirestorePayload({ ...sr, id: targetId });
-    const createPayload: Record<string, unknown> = {
-      ...payload,
-      createdAt: serverTimestamp(),
-    };
-    assertValidShowroomWritePreflight(
-      {
-        docId: targetId,
-        payload: createPayload,
-        isCreate: true,
-      },
-      opts?.preflightIssuesOut
-    );
-    logShowroomSaveDebug({
-      mode: 'CREATE',
-      documentId: targetId,
-      method: 'setDoc',
-      authSession: opts?.authSession,
-      editingExistingDocument: false,
-      existingDocument: existingSnap.exists(),
-      payload: createPayload,
-    });
-    await setDoc(showroomRef, createPayload);
-    const titleLabel = String(createPayload.nameEn || createPayload.name || targetId);
-    await logAdminActivity('create', 'showrooms', targetId, titleLabel);
-    return targetId;
-  };
-
-  const updateExistingShowroomDoc = async (
-    sr: Showroom,
-    original: Showroom | null,
-    opts?: {
-      authSession?: VerifiedWriteSession | null;
-      hadFirestoreDoc?: boolean;
-      preflightIssuesOut?: string[];
-      existingIssuesOut?: string[];
-      onOperation?: (op: 'CREATE' | 'UPDATE') => void;
-    }
-  ) => {
-    const firestore = requireDb();
-    const targetId = sr.id;
-    const showroomRef = doc(firestore, 'showrooms', targetId);
-    const existingSnap = await fetchShowroomServerSnap(showroomRef);
-
-    if (existingSnap.exists()) {
-      opts?.onOperation?.('UPDATE');
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      if (opts?.existingIssuesOut) {
-        const foundIssues = inspectExistingShowroomIssues(existingData);
-        opts.existingIssuesOut.splice(0, opts.existingIssuesOut.length, ...foundIssues);
-      }
-      const updatePayload = buildPartialShowroomUpdatePayload(sr, original, existingData);
-      assertValidShowroomWritePreflight(
-        {
-          docId: targetId,
-          payload: updatePayload,
-          existingData,
-          isCreate: false,
-        },
-        opts?.preflightIssuesOut
-      );
-      logShowroomSaveDebug({
-        mode: 'UPDATE',
-        documentId: targetId,
-        method: 'updateDoc',
-        authSession: opts?.authSession,
-        editingExistingDocument: true,
-        existingDocument: true,
-        payload: updatePayload,
-      });
-      await updateDoc(showroomRef, updatePayload);
-      const titleLabel = String(
-        updatePayload.nameEn || existingData.nameEn || sr.nameEn || sr.name || targetId
-      );
-      await logAdminActivity('update', 'showrooms', targetId, titleLabel);
-      return { id: targetId, operation: 'UPDATE' as const };
-    }
-
-    if (opts?.hadFirestoreDoc || !canonicalIds.has(targetId)) {
-      opts?.onOperation?.('UPDATE');
-      throw new CatalogAuthError(
-        'not-found',
-        'The showroom no longer exists. Refresh the page and try again.'
-      );
-    }
-
-    // Unseeded canonical baseline outlet from outletsData.ts: create its initial Firestore document at its exact canonical ID
-    opts?.onOperation?.('CREATE');
-    const payload = buildShowroomFirestorePayload({ ...sr, id: targetId });
-    const createPayload: Record<string, unknown> = {
-      ...payload,
-      createdAt: serverTimestamp(),
-    };
-    assertValidShowroomWritePreflight(
-      {
-        docId: targetId,
-        payload: createPayload,
-        isCreate: true,
-      },
-      opts?.preflightIssuesOut
-    );
-    logShowroomSaveDebug({
-      mode: 'CREATE',
-      documentId: targetId,
-      method: 'setDoc',
-      authSession: opts?.authSession,
-      editingExistingDocument: true,
-      existingDocument: false,
-      payload: createPayload,
-    });
-    await setDoc(showroomRef, createPayload);
-    const titleLabel = String(createPayload.nameEn || createPayload.name || targetId);
-    await logAdminActivity('create', 'showrooms', targetId, titleLabel);
-    return { id: targetId, operation: 'CREATE' as const };
-  };
-
   const mirrorShowroomToFirestore = async (
     sr: Showroom,
     original: Showroom | null,
     isCreateMode: boolean
   ) => {
-    const activeDb = db || requireDb();
+    if (!db) return;
+    const activeDb = db;
     const targetId = sr.id;
     const showroomRef = doc(activeDb, 'showrooms', targetId);
     if (isCreateMode) {
@@ -5984,16 +5834,12 @@ export function AdminShowroomsPanel() {
       const existingDataObj = editingOriginal as unknown as Record<string, unknown> | undefined;
       const fullPayload = buildShowroomFirestorePayload(draft, isCreateMode ? undefined : existingDataObj);
       const nowIso = new Date().toISOString();
-
-      assertValidShowroomWritePreflight(
-        {
-          docId: targetId,
-          payload: { ...fullPayload, ...(isCreateMode ? { createdAt: serverTimestamp() } : {}) },
-          existingData: isCreateMode ? undefined : existingDataObj,
-          isCreate: isCreateMode,
-        },
-        preflightIssues
-      );
+      const preservedCreatedAt =
+        !isCreateMode &&
+        typeof editingOriginal?.createdAt === 'string' &&
+        editingOriginal.createdAt.trim()
+          ? editingOriginal.createdAt.trim()
+          : nowIso;
 
       logShowroomSaveDebug({
         mode: executedOperation,
@@ -6005,10 +5851,11 @@ export function AdminShowroomsPanel() {
         payload: fullPayload,
       });
 
+      // Commit directly to Cloudflare R2 + D1 Primary (ISO timestamps; never blocked by Firestore Timestamp rules)
       const r2Res = await r2UpsertStoreItems('showrooms', {
         ...fullPayload,
         id: targetId,
-        ...(isCreateMode ? { createdAt: nowIso } : {}),
+        createdAt: isCreateMode ? nowIso : preservedCreatedAt,
         updatedAt: nowIso,
       });
       applyR2CollectionEnvelope('showrooms', r2Res.envelope);
@@ -6048,14 +5895,17 @@ export function AdminShowroomsPanel() {
         String(fullPayload.nameEn || fullPayload.name || targetId)
       );
 
+      const savedTargetLabel = r2Res.storageProvider?.includes('d1')
+        ? 'Cloudflare D1 & R2'
+        : 'Cloudflare R2';
       setEditing(null);
       setEditingOriginal(null);
       setFormMode('create');
       setMsg({
         type: 'ok',
         text: isCreateMode
-          ? `Created new outlet "${nameEn}" (${targetId}) in Cloudflare R2.`
-          : `Updated outlet "${nameEn}" (${targetId}) in Cloudflare R2.`,
+          ? `Created new outlet "${nameEn}" (${targetId}) in ${savedTargetLabel}.`
+          : `Updated outlet "${nameEn}" (${targetId}) in ${savedTargetLabel}.`,
       });
     } catch (err) {
       setMsg({

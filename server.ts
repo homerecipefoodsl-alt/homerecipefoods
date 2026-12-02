@@ -3331,6 +3331,22 @@ async function authenticateR2StoreAdminExpress(
   return staff;
 }
 
+app.get('/api/auth/me', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+  res.json({
+    ok: true,
+    user: {
+      uid: staff.uid,
+      email: staff.email,
+      role: staff.role,
+      permissions: staff.permissions,
+      isSuperAdmin: staff.isSuperAdmin,
+      isPrimarySuperAdmin: staff.isPrimarySuperAdmin,
+    },
+  });
+});
+
 app.get('/api/store/snapshot', async (_req, res) => {
   try {
     const results = await Promise.all(

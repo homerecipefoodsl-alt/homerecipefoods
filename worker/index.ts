@@ -15,9 +15,16 @@ import {
   buildLogoutCookieHeader,
   buildSessionCookieHeader,
   createComplaintD1,
+  deleteAiKnowledgeD1,
   deleteCategoryD1,
+  deleteGreetingD1,
+  deleteHeroBannerD1,
+  deleteHomepageSectionD1,
+  deleteMediaItemD1,
+  deleteOccasionD1,
   deleteOutletD1,
   deleteProductD1,
+  deleteSeoSettingsD1,
   getActiveStaffFromD1,
   getD1StoreCollectionEnvelope,
   getProductByIdD1,
@@ -39,10 +46,17 @@ import {
   updateAdminStatusD1,
   updateComplaintD1,
   upsertAdminWithRbacD1,
+  upsertAiKnowledgeD1,
   upsertCategoryD1,
+  upsertGreetingD1,
+  upsertHeroBannerD1,
+  upsertHomepageSectionD1,
   upsertJobD1,
+  upsertMediaItemD1,
+  upsertOccasionD1,
   upsertOutletD1,
   upsertProductD1,
+  upsertSeoSettingsD1,
   upsertSiteSettingsD1,
   type D1DatabaseLike,
 } from '../shared/d1Store';
@@ -3606,14 +3620,40 @@ async function mirrorItemsToD1BestEffort(
   if (!env.DB) return;
   for (const entry of items) {
     try {
-      if (collection === 'products') {
-        await upsertProductD1(env.DB, entry.id, entry.data, actorEmail);
-      } else if (collection === 'categories') {
-        await upsertCategoryD1(env.DB, entry.id, entry.data);
-      } else if (collection === 'showrooms') {
-        await upsertOutletD1(env.DB, entry.id, entry.data);
-      } else if (collection === 'site_settings') {
-        await upsertSiteSettingsD1(env.DB, entry.data, entry.id);
+      switch (collection) {
+        case 'products':
+          await upsertProductD1(env.DB, entry.id, entry.data, actorEmail);
+          break;
+        case 'categories':
+          await upsertCategoryD1(env.DB, entry.id, entry.data);
+          break;
+        case 'occasions':
+          await upsertOccasionD1(env.DB, entry.id, entry.data);
+          break;
+        case 'showrooms':
+          await upsertOutletD1(env.DB, entry.id, entry.data);
+          break;
+        case 'hero_banners':
+          await upsertHeroBannerD1(env.DB, entry.id, entry.data);
+          break;
+        case 'homepage_sections':
+          await upsertHomepageSectionD1(env.DB, entry.id, entry.data);
+          break;
+        case 'greetings':
+          await upsertGreetingD1(env.DB, entry.id, entry.data);
+          break;
+        case 'site_settings':
+          await upsertSiteSettingsD1(env.DB, entry.data, entry.id);
+          break;
+        case 'seo_settings':
+          await upsertSeoSettingsD1(env.DB, entry.id, entry.data);
+          break;
+        case 'ai_knowledge':
+          await upsertAiKnowledgeD1(env.DB, entry.id, entry.data);
+          break;
+        case 'media':
+          await upsertMediaItemD1(env.DB, entry.id, entry.data, actorEmail);
+          break;
       }
     } catch {
       // Best-effort D1 mirror when updating R2 store envelope
@@ -3950,9 +3990,38 @@ async function handleAdminStoreDeleteWorker(
   }
   if (env.DB) {
     try {
-      if (rawCollection === 'products') await deleteProductD1(env.DB, rawId);
-      else if (rawCollection === 'categories') await deleteCategoryD1(env.DB, rawId);
-      else if (rawCollection === 'showrooms') await deleteOutletD1(env.DB, rawId);
+      switch (rawCollection) {
+        case 'products':
+          await deleteProductD1(env.DB, rawId);
+          break;
+        case 'categories':
+          await deleteCategoryD1(env.DB, rawId);
+          break;
+        case 'occasions':
+          await deleteOccasionD1(env.DB, rawId);
+          break;
+        case 'showrooms':
+          await deleteOutletD1(env.DB, rawId);
+          break;
+        case 'hero_banners':
+          await deleteHeroBannerD1(env.DB, rawId);
+          break;
+        case 'homepage_sections':
+          await deleteHomepageSectionD1(env.DB, rawId);
+          break;
+        case 'greetings':
+          await deleteGreetingD1(env.DB, rawId);
+          break;
+        case 'seo_settings':
+          await deleteSeoSettingsD1(env.DB, rawId);
+          break;
+        case 'ai_knowledge':
+          await deleteAiKnowledgeD1(env.DB, rawId);
+          break;
+        case 'media':
+          await deleteMediaItemD1(env.DB, rawId);
+          break;
+      }
     } catch {
       // Best-effort D1 sync
     }

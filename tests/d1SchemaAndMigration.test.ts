@@ -8,9 +8,18 @@ import {
 } from '../scripts/migrate-firestore-to-d1';
 import {
   createSignedSessionToken,
+  deleteAiKnowledgeD1,
+  deleteHeroBannerD1,
+  deleteOccasionD1,
+  deleteOutletD1,
   getActiveStaffFromD1,
   hashPasswordPbkdf2,
   queryProductsD1,
+  upsertAiKnowledgeD1,
+  upsertHeroBannerD1,
+  upsertOccasionD1,
+  upsertOutletD1,
+  upsertProductD1,
   verifyPasswordPbkdf2,
   verifySignedSessionToken,
   type D1DatabaseLike,
@@ -301,5 +310,87 @@ describe('D1 SQL migrations, security crypto, and migration reconciliation', () 
     expect(staff?.allowed).toBe(true);
     expect(staff?.isSuperAdmin).toBe(true);
     expect(staff?.email).toBe('mdmahmudulhashan0@gmail.com');
+  });
+
+  it('upserts outlets (halishahar-sajib-plaza) and products (pm-cherry-sendwich) to D1 cleanly with ISO or omitted createdAt', async () => {
+    const recordedSql: Array<{ sql: string; bound: unknown[] }> = [];
+    const mockDb: D1DatabaseLike = {
+      prepare: (sql: string) => {
+        const makeStmt = (bound: unknown[] = []): D1PreparedStatementLike => ({
+          bind: (...values: unknown[]) => makeStmt(values),
+          first: async () => null,
+          all: async () => ({ success: true, results: [] }),
+          run: async () => {
+            recordedSql.push({ sql, bound });
+            return { success: true, meta: { changes: 1 } };
+          },
+        });
+        return makeStmt();
+      },
+      batch: async () => [],
+    };
+
+    // Edit outlet with omitted createdAt (reproduces canonical/R2 outlet record shape)
+    await upsertOutletD1(mockDb, 'halishahar-sajib-plaza', {
+      id: 'halishahar-sajib-plaza',
+      name: 'হালিশহর',
+      nameEn: 'HALISHAHAR',
+      area: 'হালিশহর',
+      areaEn: 'HALISHAHAR Sajib Plaza',
+      address: 'সজীব প্লাজা, হালিশহর',
+      phone: '+8801800000000',
+      lat: 22.33,
+      lng: 91.79,
+      isMain: false,
+      visible: true,
+    });
+
+    // Edit product with ISO string createdAt (reproduces R2 product record shape)
+    const savedProd = await upsertProductD1(
+      mockDb,
+      'pm-cherry-sendwich',
+      {
+        id: 'pm-cherry-sendwich',
+        name: 'চেরি স্যান্ডউইচ',
+        nameEn: 'Cherry Sandwich',
+        slug: 'cherry-sandwich',
+        category: 'traditional-sweets',
+        price: 460,
+        unit: 'Per Kg',
+        createdAt: '2026-12-01T10:00:00.000Z',
+      },
+      'homerecipefoods.l@gmail.com'
+    );
+    expect(savedProd.id).toBe('pm-cherry-sendwich');
+
+    // Sync additional CMS collections cleanly
+    await upsertOccasionD1(mockDb, 'eid-special', { name: 'ঈদ', nameEn: 'Eid', slug: 'eid-special' });
+    await upsertHeroBannerD1(mockDb, 'banner-1', { title: 'Fresh Daily', image: 'https://images.homerecipefoods.com.bd/hero/1.webp' });
+    await upsertAiKnowledgeD1(mockDb, 'know-1', { title: 'Hours', answer_bn: 'সকাল ৮টা - রাত ১০টা' });
+    expect(await deleteOccasionD1(mockDb, 'eid-special')).toBe(true);
+    expect(await deleteHeroBannerD1(mockDb, 'banner-1')).toBe(true);
+    expect(await deleteAiKnowledgeD1(mockDb, 'know-1')).toBe(true);
+    expect(await deleteOutletD1(mockDb, 'halishahar-sajib-plaza')).toBe(true);
+
+    expect(recordedSql.some((r) => r.sql.includes('INSERT INTO outlets'))).toBe(true);
+    expect(recordedSql.some((r) => r.sql.includes('INSERT INTO products'))).toBe(true);
+    expect(recordedSql.some((r) => r.sql.includes('INSERT INTO occasions'))).toBe(true);
+    expect(recordedSql.some((r) => r.sql.includes('INSERT INTO hero_banners'))).toBe(true);
+    expect(recordedSql.some((r) => r.sql.includes('INSERT INTO ai_knowledge'))).toBe(true);
+  });
+
+  it('keeps AdminCatalogPanels decoupled from blocking Firestore invalid_createdAt preflight & wires worker D1 sync', () => {
+    const adminCatalog = readFileSync(
+      join(process.cwd(), 'src', 'components', 'admin', 'AdminCatalogPanels.tsx'),
+      'utf8'
+    );
+    expect(adminCatalog.includes('assertValidShowroomWritePreflight(')).toBe(false);
+    expect(adminCatalog.includes('assertValidProductWritePreflight(')).toBe(false);
+
+    const workerSrc = readFileSync(join(process.cwd(), 'worker', 'index.ts'), 'utf8');
+    expect(workerSrc).toContain("case 'occasions':");
+    expect(workerSrc).toContain("case 'hero_banners':");
+    expect(workerSrc).toContain("case 'ai_knowledge':");
+    expect(workerSrc).toContain("case 'seo_settings':");
   });
 });

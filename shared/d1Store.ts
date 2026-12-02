@@ -1691,6 +1691,322 @@ export async function recordActivityLogD1(
     .catch(() => undefined);
 }
 
+export async function upsertOccasionD1(
+  db: D1DatabaseLike,
+  id: string,
+  data: Record<string, unknown>
+): Promise<void> {
+  if (!isValidD1RecordId(id)) throw new Error('Invalid occasion ID');
+  const nowIso = new Date().toISOString();
+  const slug = String(data.slug || id).trim().toLowerCase() || id.toLowerCase();
+  await db
+    .prepare(
+      `INSERT INTO occasions (id, name, name_en, slug, icon, description, description_en, display_order, visible, deleted, archived_at, seo_title, seo_description, extra_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name=excluded.name, name_en=excluded.name_en, slug=excluded.slug, icon=excluded.icon,
+         description=excluded.description, description_en=excluded.description_en,
+         display_order=excluded.display_order, visible=excluded.visible, deleted=excluded.deleted,
+         archived_at=excluded.archived_at, seo_title=excluded.seo_title,
+         seo_description=excluded.seo_description, extra_json=excluded.extra_json,
+         updated_at=excluded.updated_at`
+    )
+    .bind(
+      id,
+      String(data.name || data.name_bn || id),
+      String(data.nameEn || data.name_en || data.name || id),
+      slug,
+      String(data.icon || ''),
+      String(data.description || data.description_bn || ''),
+      String(data.descriptionEn || data.description_en || ''),
+      Math.trunc(Number(data.order ?? data.display_order ?? 0) || 0),
+      asBool(data.visible, true) ? 1 : 0,
+      asBool(data.deleted, false) ? 1 : 0,
+      String(data.archivedAt || ''),
+      String(data.seoTitle || ''),
+      String(data.seoDescription || ''),
+      JSON.stringify({ ...data, id }),
+      String(data.createdAt || nowIso),
+      nowIso
+    )
+    .run();
+}
+
+export async function deleteOccasionD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const res = await db.prepare('DELETE FROM occasions WHERE id = ?').bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function upsertHeroBannerD1(
+  db: D1DatabaseLike,
+  id: string,
+  data: Record<string, unknown>
+): Promise<void> {
+  if (!isValidD1RecordId(id)) throw new Error('Invalid hero banner ID');
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO hero_banners (id, title, subtitle, title_bn, subtitle_bn, cta_label, cta_link, image_url, image_key, mobile_image_url, active, visible, overlay_opacity, display_order, start_date, end_date, status, extra_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         title=excluded.title, subtitle=excluded.subtitle, title_bn=excluded.title_bn,
+         subtitle_bn=excluded.subtitle_bn, cta_label=excluded.cta_label, cta_link=excluded.cta_link,
+         image_url=excluded.image_url, image_key=excluded.image_key,
+         mobile_image_url=excluded.mobile_image_url, active=excluded.active, visible=excluded.visible,
+         overlay_opacity=excluded.overlay_opacity, display_order=excluded.display_order,
+         start_date=excluded.start_date, end_date=excluded.end_date, status=excluded.status,
+         extra_json=excluded.extra_json, updated_at=excluded.updated_at`
+    )
+    .bind(
+      id,
+      String(data.title || data.title_en || ''),
+      String(data.subtitle || data.subtitle_en || ''),
+      String(data.title_bn || data.titleBn || ''),
+      String(data.subtitle_bn || data.subtitleBn || ''),
+      String(data.ctaLabel || data.ctaText || ''),
+      String(data.ctaLink || ''),
+      String(data.image || data.imageUrl || ''),
+      String(data.imageKey || ''),
+      String(data.mobileImage || ''),
+      asBool(data.active, true) ? 1 : 0,
+      asBool(data.visible, true) ? 1 : 0,
+      Number(data.overlayOpacity ?? 0.45) || 0.45,
+      Math.trunc(Number(data.order ?? data.display_order ?? 0) || 0),
+      String(data.startDate || ''),
+      String(data.endDate || ''),
+      String(data.status || 'published'),
+      JSON.stringify({ ...data, id }),
+      String(data.createdAt || nowIso),
+      nowIso
+    )
+    .run();
+}
+
+export async function deleteHeroBannerD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const res = await db.prepare('DELETE FROM hero_banners WHERE id = ?').bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function upsertHomepageSectionD1(
+  db: D1DatabaseLike,
+  id: string,
+  data: Record<string, unknown>
+): Promise<void> {
+  if (!isValidD1RecordId(id)) throw new Error('Invalid homepage section ID');
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO homepage_sections (id, section_key, enabled, visible, display_order, title_bn, title_en, subtitle_bn, subtitle_en, content_bn, content_en, cta_text_bn, cta_text_en, cta_link, background_image, status, extra_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         section_key=excluded.section_key, enabled=excluded.enabled, visible=excluded.visible,
+         display_order=excluded.display_order, title_bn=excluded.title_bn, title_en=excluded.title_en,
+         subtitle_bn=excluded.subtitle_bn, subtitle_en=excluded.subtitle_en, content_bn=excluded.content_bn,
+         content_en=excluded.content_en, cta_text_bn=excluded.cta_text_bn, cta_text_en=excluded.cta_text_en,
+         cta_link=excluded.cta_link, background_image=excluded.background_image, status=excluded.status,
+         extra_json=excluded.extra_json, updated_at=excluded.updated_at`
+    )
+    .bind(
+      id,
+      String(data.sectionKey || id),
+      asBool(data.enabled, true) ? 1 : 0,
+      asBool(data.visible, true) ? 1 : 0,
+      Math.trunc(Number(data.display_order ?? 0) || 0),
+      String(data.title_bn || ''),
+      String(data.title_en || ''),
+      String(data.subtitle_bn || ''),
+      String(data.subtitle_en || ''),
+      String(data.content_bn || ''),
+      String(data.content_en || ''),
+      String(data.ctaTextBn || data.cta_bn || ''),
+      String(data.ctaTextEn || data.cta_en || ''),
+      String(data.ctaLink || data.cta_link || ''),
+      String(data.backgroundImage || ''),
+      String(data.status || 'published'),
+      JSON.stringify({ ...data, id }),
+      String(data.createdAt || nowIso),
+      nowIso
+    )
+    .run();
+}
+
+export async function deleteHomepageSectionD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const res = await db.prepare('DELETE FROM homepage_sections WHERE id = ?').bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function upsertGreetingD1(
+  db: D1DatabaseLike,
+  id: string,
+  data: Record<string, unknown>
+): Promise<void> {
+  if (!isValidD1RecordId(id)) throw new Error('Invalid greeting ID');
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO greetings (id, use_dynamic_date, custom_date_text, custom_date_text_en, greeting_text, greeting_text_en, daily_message, daily_message_en, special_message, special_message_en, announcement, announcement_en, extra_json, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         use_dynamic_date=excluded.use_dynamic_date, custom_date_text=excluded.custom_date_text,
+         custom_date_text_en=excluded.custom_date_text_en, greeting_text=excluded.greeting_text,
+         greeting_text_en=excluded.greeting_text_en, daily_message=excluded.daily_message,
+         daily_message_en=excluded.daily_message_en, special_message=excluded.special_message,
+         special_message_en=excluded.special_message_en, announcement=excluded.announcement,
+         announcement_en=excluded.announcement_en, extra_json=excluded.extra_json,
+         updated_at=excluded.updated_at`
+    )
+    .bind(
+      id,
+      asBool(data.useDynamicDate, true) ? 1 : 0,
+      String(data.customDateText || ''),
+      String(data.customDateTextEn || ''),
+      String(data.greetingText || ''),
+      String(data.greetingTextEn || ''),
+      String(data.dailyMessage || ''),
+      String(data.dailyMessageEn || ''),
+      String(data.specialMessage || ''),
+      String(data.specialMessageEn || ''),
+      String(data.announcement || ''),
+      String(data.announcementEn || ''),
+      JSON.stringify({ ...data, id }),
+      nowIso
+    )
+    .run();
+}
+
+export async function deleteGreetingD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const res = await db.prepare('DELETE FROM greetings WHERE id = ?').bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function upsertSeoSettingsD1(
+  db: D1DatabaseLike,
+  id: string,
+  data: Record<string, unknown>
+): Promise<void> {
+  if (!isValidD1RecordId(id)) throw new Error('Invalid SEO settings ID');
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO seo_settings (id, site_title, site_title_bn, meta_description, meta_keywords, og_title, og_description, og_image, twitter_card, homepage_title, homepage_description, extra_json, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         site_title=excluded.site_title, site_title_bn=excluded.site_title_bn,
+         meta_description=excluded.meta_description, meta_keywords=excluded.meta_keywords,
+         og_title=excluded.og_title, og_description=excluded.og_description, og_image=excluded.og_image,
+         twitter_card=excluded.twitter_card, homepage_title=excluded.homepage_title,
+         homepage_description=excluded.homepage_description, extra_json=excluded.extra_json,
+         updated_at=excluded.updated_at`
+    )
+    .bind(
+      id,
+      String(data.siteTitle || ''),
+      String(data.siteTitleBn || ''),
+      String(data.metaDescription || ''),
+      String(data.metaKeywords || ''),
+      String(data.ogTitle || ''),
+      String(data.ogDescription || ''),
+      String(data.ogImage || ''),
+      String(data.twitterCard || 'summary_large_image'),
+      String(data.homepageTitle || ''),
+      String(data.homepageDescription || ''),
+      JSON.stringify({ ...data, id }),
+      nowIso
+    )
+    .run();
+}
+
+export async function deleteSeoSettingsD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const res = await db.prepare('DELETE FROM seo_settings WHERE id = ?').bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function upsertAiKnowledgeD1(
+  db: D1DatabaseLike,
+  id: string,
+  data: Record<string, unknown>
+): Promise<void> {
+  if (!isValidD1RecordId(id)) throw new Error('Invalid AI knowledge ID');
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO ai_knowledge (id, title, category, question_bn, question_en, answer_bn, answer_en, active, visible, display_order, extra_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         title=excluded.title, category=excluded.category, question_bn=excluded.question_bn,
+         question_en=excluded.question_en, answer_bn=excluded.answer_bn, answer_en=excluded.answer_en,
+         active=excluded.active, visible=excluded.visible, display_order=excluded.display_order,
+         extra_json=excluded.extra_json, updated_at=excluded.updated_at`
+    )
+    .bind(
+      id,
+      String(data.title || id),
+      String(data.category || 'General'),
+      String(data.question_bn || ''),
+      String(data.question_en || ''),
+      String(data.answer_bn || ''),
+      String(data.answer_en || ''),
+      asBool(data.active, true) ? 1 : 0,
+      asBool(data.visible, true) ? 1 : 0,
+      Math.trunc(Number(data.order ?? data.display_order ?? 0) || 0),
+      JSON.stringify({ ...data, id }),
+      String(data.createdAt || nowIso),
+      nowIso
+    )
+    .run();
+}
+
+export async function deleteAiKnowledgeD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const res = await db.prepare('DELETE FROM ai_knowledge WHERE id = ?').bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function upsertMediaItemD1(
+  db: D1DatabaseLike,
+  id: string,
+  data: Record<string, unknown>,
+  actorEmail = ''
+): Promise<void> {
+  if (!isValidD1RecordId(id)) throw new Error('Invalid media item ID');
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO media_items (id, name, folder, url, storage_path, mime_type, size_bytes, uploaded_by_email, uploaded_by, deleted, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name=excluded.name, folder=excluded.folder, url=excluded.url,
+         storage_path=excluded.storage_path, mime_type=excluded.mime_type,
+         size_bytes=excluded.size_bytes, deleted=excluded.deleted, updated_at=excluded.updated_at`
+    )
+    .bind(
+      id,
+      String(data.name || id),
+      String(data.folder || 'General'),
+      String(data.url || ''),
+      String(data.storagePath || ''),
+      String(data.mimeType || 'image/jpeg'),
+      Math.trunc(Number(data.sizeBytes ?? 0) || 0),
+      String(data.uploadedByEmail || actorEmail || ''),
+      String(data.uploadedBy || ''),
+      asBool(data.deleted, false) ? 1 : 0,
+      String(data.createdAt || nowIso),
+      nowIso
+    )
+    .run();
+}
+
+export async function deleteMediaItemD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const res = await db.prepare('DELETE FROM media_items WHERE id = ?').bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
 export async function getD1StoreCollectionEnvelope(
   db: D1DatabaseLike,
   collection: R2StoreCollection
@@ -1709,8 +2025,28 @@ export async function getD1StoreCollectionEnvelope(
         return queryOutletsD1(db, true);
       case 'hero_banners':
         return queryHeroBannersD1(db, true);
-      case 'ai_knowledge':
-        return queryAiKnowledgeD1(db);
+      case 'ai_knowledge': {
+        const res = await db
+          .prepare(
+            'SELECT id, title, category, question_bn, question_en, answer_bn, answer_en, active, visible, display_order, extra_json, created_at, updated_at FROM ai_knowledge ORDER BY display_order ASC'
+          )
+          .all();
+        return (res.results || []).map((row) => ({
+          ...safeJsonParse<Record<string, unknown>>(row.extra_json, {}),
+          id: String(row.id),
+          title: String(row.title || ''),
+          category: String(row.category || 'General'),
+          question_bn: String(row.question_bn || ''),
+          question_en: String(row.question_en || ''),
+          answer_bn: String(row.answer_bn || ''),
+          answer_en: String(row.answer_en || ''),
+          active: asBool(row.active, true),
+          visible: asBool(row.visible, true),
+          order: Number(row.display_order ?? 0),
+          createdAt: String(row.created_at || ''),
+          updatedAt: String(row.updated_at || ''),
+        }));
+      }
       case 'site_settings': {
         const s = await getSiteSettingsD1(db);
         return s ? [s] : [];
@@ -1733,13 +2069,14 @@ export async function getD1StoreCollectionEnvelope(
           order: Number(row.display_order ?? 0),
           visible: asBool(row.visible, true),
           deleted: asBool(row.deleted, false),
+          createdAt: String(row.created_at || ''),
           updatedAt: String(row.updated_at || ''),
         }));
       }
       case 'homepage_sections': {
         const res = await db
           .prepare(
-            'SELECT id, section_key, enabled, visible, display_order, title_bn, title_en, subtitle_bn, subtitle_en, content_bn, content_en, cta_text_bn, cta_text_en, cta_link, background_image, status, extra_json, updated_at FROM homepage_sections ORDER BY display_order ASC'
+            'SELECT id, section_key, enabled, visible, display_order, title_bn, title_en, subtitle_bn, subtitle_en, content_bn, content_en, cta_text_bn, cta_text_en, cta_link, background_image, status, extra_json, created_at, updated_at FROM homepage_sections ORDER BY display_order ASC'
           )
           .all();
         return (res.results || []).map((row) => ({
@@ -1760,6 +2097,7 @@ export async function getD1StoreCollectionEnvelope(
           ctaLink: String(row.cta_link || ''),
           backgroundImage: String(row.background_image || ''),
           status: String(row.status || 'published'),
+          createdAt: String(row.created_at || ''),
           updatedAt: String(row.updated_at || ''),
         }));
       }

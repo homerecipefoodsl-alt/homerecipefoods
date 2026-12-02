@@ -10,7 +10,7 @@ import {
   type Query,
   type QuerySnapshot,
 } from 'firebase/firestore';
-import { auth, firebasePublicInfo, requireDb } from './firebase';
+import { auth, db, firebasePublicInfo } from './firebase';
 import {
   deleteCatalogImageFromStorage,
   extractR2ImageKey,
@@ -48,7 +48,7 @@ export interface VerifiedWriteSession {
   tokenEmail: string;
   claimsRole: string | null;
   hrfStaffClaim: boolean;
-  rbacSource: 'admins' | 'rbac_roles' | 'claims';
+  rbacSource: 'admins' | 'rbac_roles' | 'claims' | 'worker_d1';
   rbacRole: string | null;
   rbacStatus: string | null;
 }
@@ -138,6 +138,83 @@ export function hasRolePermissionFallback(
   return false;
 }
 
+async function verifyAdminViaWorkerSession(params: {
+  bearerToken?: string | null;
+  hasPermission: (perm: PermissionKey) => boolean;
+  requiredPermission: PermissionKey;
+  superAdminOnly?: boolean;
+  claimsRole?: string | null;
+  hrfStaffClaim?: boolean;
+  tokenEmailVerified?: boolean;
+  tokenEmail?: string;
+}): Promise<VerifiedWriteSession | null> {
+  try {
+    const headers: Record<string, string> = {};
+    if (params.bearerToken) {
+      headers.Authorization = `Bearer ${params.bearerToken}`;
+    }
+    const resp = await fetch('/api/auth/me', {
+      method: 'GET',
+      credentials: 'include',
+      headers,
+      cache: 'no-store',
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      user?: {
+        uid?: string;
+        email?: string;
+        role?: string;
+        permissions?: PermissionKey[];
+        isSuperAdmin?: boolean;
+      };
+    } | null;
+    if (!data?.ok || !data.user?.email || !data.user?.role) return null;
+
+    const workerRole = data.user.role.trim().toLowerCase();
+    const workerPerms = Array.isArray(data.user.permissions) ? data.user.permissions : [];
+    const workerIsSuper = Boolean(data.user.isSuperAdmin) || isSuperAdminRole(workerRole);
+
+    if (params.superAdminOnly && !workerIsSuper) {
+      throw new AdminAuthError(
+        'rbac/missing-permission',
+        'এই কাজটি শুধুমাত্র Super Admin করতে পারবেন।'
+      );
+    }
+
+    const permitted =
+      workerIsSuper ||
+      workerPerms.includes(params.requiredPermission) ||
+      hasRolePermissionFallback(workerRole, params.requiredPermission) ||
+      params.hasPermission(params.requiredPermission);
+
+    if (!permitted) {
+      throw new AdminAuthError(
+        'rbac/missing-permission',
+        'আপনার অ্যাকাউন্টে এই মডিউল পরিবর্তনের অনুমতি নেই।'
+      );
+    }
+
+    const emailLower = data.user.email.trim().toLowerCase();
+    return {
+      uid: data.user.uid || emailLower,
+      email: emailLower,
+      emailVerified: true,
+      tokenEmailVerified: params.tokenEmailVerified ?? true,
+      tokenEmail: params.tokenEmail || emailLower,
+      claimsRole: params.claimsRole ?? workerRole,
+      hrfStaffClaim: params.hrfStaffClaim ?? true,
+      rbacSource: 'worker_d1',
+      rbacRole: workerRole,
+      rbacStatus: 'active',
+    };
+  } catch (err) {
+    if (err instanceof AdminAuthError) throw err;
+    return null;
+  }
+}
+
 export async function ensureVerifiedAdminWriteSession(params: {
   hasPermission: (perm: PermissionKey) => boolean;
   requiredPermission: PermissionKey;
@@ -145,6 +222,14 @@ export async function ensureVerifiedAdminWriteSession(params: {
 }): Promise<VerifiedWriteSession> {
   const currentUser = auth?.currentUser;
   if (!currentUser || !currentUser.email) {
+    const workerSession = await verifyAdminViaWorkerSession({
+      hasPermission: params.hasPermission,
+      requiredPermission: params.requiredPermission,
+      superAdminOnly: params.superAdminOnly,
+    });
+    if (workerSession) {
+      return workerSession;
+    }
     throw new AdminAuthError(
       'auth/unauthenticated',
       'আপনার লগইন সেশন পাওয়া যায়নি বা শেষ হয়ে গেছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
@@ -182,6 +267,7 @@ export async function ensureVerifiedAdminWriteSession(params: {
   let hrfStaffClaim = false;
   let tokenEmailVerified = false;
   let tokenEmail = '';
+  let idToken = '';
 
   try {
     let tokenResult = await refreshedUser.getIdTokenResult();
@@ -189,6 +275,7 @@ export async function ensureVerifiedAdminWriteSession(params: {
       await refreshedUser.getIdToken(true);
       tokenResult = await refreshedUser.getIdTokenResult();
     }
+    idToken = tokenResult.token;
     tokenEmailVerified = tokenResult.claims.email_verified === true;
     tokenEmail =
       typeof tokenResult.claims.email === 'string'
@@ -216,13 +303,37 @@ export async function ensureVerifiedAdminWriteSession(params: {
     );
   }
 
-  const firestore = requireDb();
+  const tryWorkerFallback = () =>
+    verifyAdminViaWorkerSession({
+      bearerToken: idToken,
+      hasPermission: params.hasPermission,
+      requiredPermission: params.requiredPermission,
+      superAdminOnly: params.superAdminOnly,
+      claimsRole,
+      hrfStaffClaim,
+      tokenEmailVerified,
+      tokenEmail,
+    });
 
+  if (!db) {
+    const workerSession = await tryWorkerFallback();
+    if (workerSession) return workerSession;
+    throw new AdminAuthError(
+      'rbac/read-failed',
+      'Firestore বা Cloudflare D1 থেকে অ্যাডমিন সেশন যাচাই করা যায়নি।'
+    );
+  }
+
+  const firestore = db;
   let adminSnap: DocumentSnapshot | null = null;
   let adminReadQuotaOrOffline = false;
   try {
     adminSnap = await fetchDocFromServer(doc(firestore, 'admins', refreshedUser.uid));
   } catch (err) {
+    const workerSession = await tryWorkerFallback();
+    if (workerSession) {
+      return workerSession;
+    }
     const errCode = extractFirestoreErrorCode(err);
     if (errCode === 'resource-exhausted' || errCode === 'unavailable') {
       adminReadQuotaOrOffline = true;
@@ -418,6 +529,10 @@ export async function ensureVerifiedAdminWriteSession(params: {
           };
         }
       }
+      const workerSession = await tryWorkerFallback();
+      if (workerSession) {
+        return workerSession;
+      }
       throw new AdminAuthError(
         'rbac/read-failed',
         `Firestore থেকে rbac_roles/${emailLower} ডকুমেন্ট পড়া যায়নি।`
@@ -426,6 +541,10 @@ export async function ensureVerifiedAdminWriteSession(params: {
   }
 
   if (!rbacRoleDoc) {
+    const workerSession = await tryWorkerFallback();
+    if (workerSession) {
+      return workerSession;
+    }
     throw new AdminAuthError(
       'rbac/admin-record-missing',
       `Firestore-এ আপনার অ্যাডমিন ডকুমেন্ট (admins/${refreshedUser.uid} বা rbac_roles/${emailLower}) পাওয়া যায়নি। সুপার অ্যাডমিনকে আপনার অ্যাকাউন্ট সক্রিয় করতে বলুন।`
