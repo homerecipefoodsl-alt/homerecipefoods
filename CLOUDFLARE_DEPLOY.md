@@ -1,8 +1,8 @@
 # Cloudflare Deployment Guide (Home Recipe Foods)
 
-Home Recipe Foods compiles to a static React + Vite single-page application (`dist/`) paired with a lightweight Cloudflare Worker (`worker/index.ts`) for `/api/*` routes (AI concierge via Gemini API, R2 media endpoints `/api/media/*`, `/api/auth/session-init`, `/api/admin/*`, `/api/health`, `/robots.txt`, `/sitemap.xml`) and SPA routing fallback.
+Home Recipe Foods compiles to a static React + Vite single-page application (`dist/`) paired with a lightweight Cloudflare Worker (`worker/index.ts`) for `/api/*` routes (AI concierge via Gemini API, R2 media endpoints `/api/media/*`, R2 catalog & CMS JSON store endpoints `/api/store/*` and `/api/admin/store/*`, `/api/auth/session-init`, `/api/admin/*`, `/api/health`, `/robots.txt`, `/sitemap.xml`) and SPA routing fallback.
 
-All backend database and authentication connect to Firebase project **`homerecipefoods`** (Firestore DB: `ai-studio-8e160dd1-e90f-4eac-89d5-fbd11fce8ac3`), while product & catalog images are stored in **Cloudflare R2** (`home-recipe-foods-images` via the `PRODUCT_IMAGES` Worker binding) and served via **`https://images.homerecipefoods.com.bd`**.
+All authentication and PII collections connect to Firebase project **`homerecipefoods`** (Firestore DB: `ai-studio-8e160dd1-e90f-4eac-89d5-fbd11fce8ac3`), while product & catalog images **and** non-PII catalog/CMS collections (`store-data/<collection>.json`) are persisted primarily in **Cloudflare R2** (`home-recipe-foods-images` via the `PRODUCT_IMAGES` Worker binding) with images served via **`https://images.homerecipefoods.com.bd`**.
 
 ---
 
@@ -24,7 +24,7 @@ VITE_FIREBASE_API_KEY="AIzaSyALirhFTopDUiKLdvdtsUN3iCsBe5wmqUg"
 VITE_FIREBASE_AUTH_DOMAIN="homerecipefoods.firebaseapp.com"
 VITE_FIREBASE_PROJECT_ID="homerecipefoods"
 VITE_FIREBASE_MESSAGING_SENDER_ID="45658754633"
-VITE_FIREBASE_APP_ID="1:45658754633:web:f5ed9aa0adf10de3bc3998"
+VITE_FIREBASE_APP_ID="1:45658754633:web:b68d9de55ba69079bc3998"
 VITE_FIREBASE_FIRESTORE_DATABASE_ID="ai-studio-8e160dd1-e90f-4eac-89d5-fbd11fce8ac3"
 ```
 

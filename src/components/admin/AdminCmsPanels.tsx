@@ -53,6 +53,11 @@ import {
   uploadCatalogImageToStorage,
   validateCatalogImageFile,
 } from '../../lib/productStorage';
+import {
+  r2DeleteStoreItem,
+  r2UpsertStoreItems,
+  tryFirestoreMirror,
+} from '../../lib/r2Store';
 import type {
   ActivityLog,
   HomepageSection,
@@ -136,6 +141,7 @@ export function AdminHomepageSectionsPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [sections, setSections] = useState<HomepageSection[]>(allHomepageSections);
   const [saving, setSaving] = useState(false);
@@ -170,14 +176,16 @@ export function AdminHomepageSectionsPanel() {
     setSaved(false);
     setErrorMsg(null);
     let currentSectionId = 'layout';
-    let currentOperation: 'CREATE' | 'UPDATE' = 'UPDATE';
+    const currentOperation: 'CREATE' | 'UPDATE' = 'UPDATE';
     let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'banners_manage',
       });
-      const firestore = requireDb();
+
+      const nowIso = new Date().toISOString();
+      const r2Payloads: Array<Record<string, unknown>> = [];
 
       for (let i = 0; i < sections.length; i += 1) {
         const s = sections[i];
@@ -195,24 +203,12 @@ export function AdminHomepageSectionsPanel() {
           );
         }
 
-        const sectionRef = doc(firestore, 'homepage_sections', s.id);
-        const existingSnap = await fetchDocFromServer(sectionRef);
-        currentOperation = existingSnap.exists() ? 'UPDATE' : 'CREATE';
         const ctaBn = (s.ctaTextBn ?? s.cta_bn ?? '').trim().slice(0, 100);
         const ctaEn = (s.ctaTextEn ?? s.cta_en ?? '').trim().slice(0, 100);
         const ctaLink = (s.ctaLink ?? s.cta_link ?? '').trim().slice(0, 300);
-        const existingData = existingSnap.exists()
-          ? (existingSnap.data() as Record<string, unknown>)
-          : undefined;
-        const resolvedId =
-          existingData &&
-          typeof existingData.id === 'string' &&
-          isValidFirestoreId(existingData.id)
-            ? existingData.id
-            : s.id;
 
-        const payload: Record<string, unknown> = {
-          id: resolvedId,
+        r2Payloads.push({
+          id: s.id,
           sectionKey: s.sectionKey,
           enabled: s.enabled !== false,
           visible: s.enabled !== false,
@@ -239,28 +235,43 @@ export function AdminHomepageSectionsPanel() {
           ...(s.status === 'draft' || s.status === 'published' || s.status === 'archived'
             ? { status: s.status }
             : {}),
-          updatedAt: serverTimestamp(),
-        };
-
-        if (existingSnap.exists()) {
-          const updatePayload: Record<string, unknown> = { ...payload };
-          if (existingData) {
-            if ('createdAt' in existingData && !hasValidFirestoreTimestamp(existingData.createdAt)) {
-              updatePayload.createdAt = serverTimestamp();
-            }
-            for (const key of Object.keys(existingData)) {
-              if (!ALLOWED_HOMEPAGE_SECTION_DOC_KEYS.has(key)) {
-                updatePayload[key] = deleteField();
-              }
-            }
-          }
-          await updateDoc(sectionRef, updatePayload);
-        } else {
-          await setDoc(sectionRef, { ...payload, createdAt: serverTimestamp() });
-        }
+          updatedAt: nowIso,
+        });
       }
 
-      await logAdminActivity('update', 'homepage_sections', 'layout', 'Updated homepage sections');
+      const r2Res = await r2UpsertStoreItems('homepage_sections', r2Payloads);
+      applyR2CollectionEnvelope('homepage_sections', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror('homepage_sections_save', async () => {
+          for (const item of r2Payloads) {
+            const secId = String(item.id);
+            const sectionRef = doc(activeDb, 'homepage_sections', secId);
+            const existingSnap = await fetchDocFromServer(sectionRef).catch(() => null);
+            const fsPayload: Record<string, unknown> = {
+              ...item,
+              updatedAt: serverTimestamp(),
+            };
+            if (existingSnap?.exists()) {
+              const existingData = existingSnap.data() as Record<string, unknown>;
+              if ('createdAt' in existingData && !hasValidFirestoreTimestamp(existingData.createdAt)) {
+                fsPayload.createdAt = serverTimestamp();
+              }
+              for (const key of Object.keys(existingData)) {
+                if (!ALLOWED_HOMEPAGE_SECTION_DOC_KEYS.has(key)) {
+                  fsPayload[key] = deleteField();
+                }
+              }
+              await updateDoc(sectionRef, fsPayload);
+            } else {
+              await setDoc(sectionRef, { ...fsPayload, createdAt: serverTimestamp() });
+            }
+          }
+        });
+      }
+
+      void logAdminActivity('update', 'homepage_sections', 'layout', 'Updated homepage sections in R2');
       setSaved(true);
     } catch (err) {
       setErrorMsg(
@@ -496,6 +507,7 @@ export function AdminMediaLibraryPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [folderFilter, setFolderFilter] = useState<string>('all');
   const [uploadFolder, setUploadFolder] = useState<MediaFolder>('Products');
@@ -531,7 +543,6 @@ export function AdminMediaLibraryPanel() {
         hasPermission,
         requiredPermission: 'banners_manage',
       });
-      const firestore = requireDb();
       const uploaded = await uploadCatalogImageToStorage({
         folder: 'media',
         entityId: uploadFolder,
@@ -559,13 +570,27 @@ export function AdminMediaLibraryPanel() {
         deleted: false,
       };
 
-      await setDoc(doc(firestore, 'media', mediaId), {
+      const nowIso = new Date().toISOString();
+      const r2Res = await r2UpsertStoreItems('media', {
         ...item,
-        createdAt: serverTimestamp(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       });
+      applyR2CollectionEnvelope('media', r2Res.envelope);
       uploadedStorage = null;
-      await logAdminActivity('upload', 'media', mediaId, cleanName, `Folder=${uploadFolder}`);
-      setFeedback({ type: 'success', message: 'ছবিটি সফলভাবে সংরক্ষণ হয়েছে।' });
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`media_upload:${mediaId}`, async () => {
+          await setDoc(doc(activeDb, 'media', mediaId), {
+            ...item,
+            createdAt: serverTimestamp(),
+          });
+        });
+      }
+
+      void logAdminActivity('upload', 'media', mediaId, cleanName, `Folder=${uploadFolder}`);
+      setFeedback({ type: 'success', message: 'ছবিটি সফলভাবে Cloudflare R2-তে সংরক্ষণ হয়েছে।' });
     } catch (err) {
       if (uploadedStorage) {
         try {
@@ -611,12 +636,6 @@ export function AdminMediaLibraryPanel() {
       if (!isValidFirestoreId(item.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'অবৈধ মিডিয়া আইডি।');
       }
-      const mediaRef = doc(requireDb(), 'media', item.id);
-      const snap = await fetchDocFromServer(mediaRef);
-      if (!snap.exists()) {
-        throw new AdminAuthError('not-found', 'সংশ্লিষ্ট মিডিয়া আইটেমটি ডাটাবেসে পাওয়া যায়নি।');
-      }
-      const existingData = snap.data() as Record<string, unknown>;
       const validFolders = new Set<string>([
         'Products',
         'Categories',
@@ -625,42 +644,71 @@ export function AdminMediaLibraryPanel() {
         'General',
         'Branding',
       ]);
-      const updatePayload: Record<string, unknown> = {
+      const resolvedFolder = validFolders.has(item.folder) ? item.folder : 'General';
+      const nowIso = new Date().toISOString();
+      const nextItem: Record<string, unknown> = {
+        id: item.id,
+        name: (item.name || item.id).slice(0, 200),
+        folder: resolvedFolder,
+        url: (item.url || '').slice(0, 500000),
+        storagePath: item.storagePath || '',
+        mimeType: (item.mimeType || 'image/jpeg').slice(0, 80),
+        sizeBytes: Math.max(0, Math.round(Number(item.sizeBytes) || 0)),
+        uploadedByEmail: item.uploadedByEmail || authSession.email || '',
         deleted: nextDeleted,
-        updatedAt: serverTimestamp(),
+        updatedAt: nowIso,
       };
-      if (typeof existingData.id !== 'string' || !isValidFirestoreId(existingData.id)) {
-        updatePayload.id = item.id;
+
+      const r2Res = await r2UpsertStoreItems('media', nextItem);
+      applyR2CollectionEnvelope('media', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`media_archive:${item.id}`, async () => {
+          const mediaRef = doc(activeDb, 'media', item.id);
+          const snap = await fetchDocFromServer(mediaRef).catch(() => null);
+          if (snap?.exists()) {
+            const existingData = snap.data() as Record<string, unknown>;
+            const updatePayload: Record<string, unknown> = {
+              deleted: nextDeleted,
+              updatedAt: serverTimestamp(),
+            };
+            if (typeof existingData.id !== 'string' || !isValidFirestoreId(existingData.id)) {
+              updatePayload.id = item.id;
+            }
+            if (typeof existingData.name !== 'string' || existingData.name.trim().length < 1) {
+              updatePayload.name = (item.name || item.id).slice(0, 200);
+            }
+            if (typeof existingData.folder !== 'string' || !validFolders.has(existingData.folder)) {
+              updatePayload.folder = resolvedFolder;
+            }
+            if (typeof existingData.url !== 'string' || existingData.url.trim().length < 1) {
+              updatePayload.url = (item.url || '').slice(0, 500000);
+            }
+            if (typeof existingData.mimeType !== 'string') {
+              updatePayload.mimeType = (item.mimeType || 'image/jpeg').slice(0, 80);
+            }
+            if (
+              typeof existingData.sizeBytes !== 'number' ||
+              !Number.isInteger(existingData.sizeBytes) ||
+              existingData.sizeBytes < 0
+            ) {
+              updatePayload.sizeBytes = Math.max(0, Math.round(Number(item.sizeBytes) || 0));
+            }
+            if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
+              updatePayload.createdAt = serverTimestamp();
+            }
+            for (const key of Object.keys(existingData)) {
+              if (!ALLOWED_MEDIA_DOC_KEYS.has(key)) {
+                updatePayload[key] = deleteField();
+              }
+            }
+            await updateDoc(mediaRef, updatePayload);
+          }
+        });
       }
-      if (typeof existingData.name !== 'string' || existingData.name.trim().length < 1) {
-        updatePayload.name = (item.name || item.id).slice(0, 200);
-      }
-      if (typeof existingData.folder !== 'string' || !validFolders.has(existingData.folder)) {
-        updatePayload.folder = validFolders.has(item.folder) ? item.folder : 'General';
-      }
-      if (typeof existingData.url !== 'string' || existingData.url.trim().length < 1) {
-        updatePayload.url = (item.url || '').slice(0, 500000);
-      }
-      if (typeof existingData.mimeType !== 'string') {
-        updatePayload.mimeType = (item.mimeType || 'image/jpeg').slice(0, 80);
-      }
-      if (
-        typeof existingData.sizeBytes !== 'number' ||
-        !Number.isInteger(existingData.sizeBytes) ||
-        existingData.sizeBytes < 0
-      ) {
-        updatePayload.sizeBytes = Math.max(0, Math.round(Number(item.sizeBytes) || 0));
-      }
-      if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
-        updatePayload.createdAt = serverTimestamp();
-      }
-      for (const key of Object.keys(existingData)) {
-        if (!ALLOWED_MEDIA_DOC_KEYS.has(key)) {
-          updatePayload[key] = deleteField();
-        }
-      }
-      await updateDoc(mediaRef, updatePayload);
-      await logAdminActivity(nextDeleted ? 'archive' : 'restore', 'media', item.id, item.name);
+
+      void logAdminActivity(nextDeleted ? 'archive' : 'restore', 'media', item.id, item.name);
       setConfirmArchiveId(null);
       setFeedback({
         type: 'success',
@@ -695,12 +743,21 @@ export function AdminMediaLibraryPanel() {
         requiredPermission: 'banners_manage',
         superAdminOnly: true,
       });
-      const mediaRef = doc(requireDb(), 'media', item.id);
-      const snap = await fetchDocFromServer(mediaRef);
-      if (snap.exists()) {
-        await deleteDoc(mediaRef);
+      const r2Res = await r2DeleteStoreItem('media', item.id);
+      applyR2CollectionEnvelope('media', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`media_delete:${item.id}`, async () => {
+          const mediaRef = doc(activeDb, 'media', item.id);
+          const snap = await fetchDocFromServer(mediaRef).catch(() => null);
+          if (snap?.exists()) {
+            await deleteDoc(mediaRef);
+          }
+        });
       }
-      await safeDeleteUnreferencedR2Urls({
+
+      void safeDeleteUnreferencedR2Urls({
         urls: [item.url],
         exclude: { collection: 'media', docId: item.id },
         snapshot: {
@@ -713,7 +770,7 @@ export function AdminMediaLibraryPanel() {
           seoSettings,
         },
       });
-      await logAdminActivity('delete', 'media', item.id, item.name);
+      void logAdminActivity('delete', 'media', item.id, item.name);
       setConfirmDeleteItem(null);
       setFeedback({ type: 'success', message: `"${item.name}" স্থায়ীভাবে ডিলিট করা হয়েছে।` });
     } catch (err) {
@@ -975,6 +1032,7 @@ export function AdminSeoPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [form, setForm] = useState<SeoSettings>(seoSettings);
   const [saving, setSaving] = useState(false);
@@ -1002,19 +1060,13 @@ export function AdminSeoPanel() {
 
     setSaving(true);
     let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
-    let operation: 'CREATE' | 'UPDATE' = 'UPDATE';
+    const operation: 'CREATE' | 'UPDATE' = 'UPDATE';
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'seo_manage',
       });
-      const firestore = requireDb();
-      const seoRef = doc(firestore, 'seo_settings', 'main');
-      const existingSnap = await fetchDocFromServer(seoRef);
-      operation = existingSnap.exists() ? 'UPDATE' : 'CREATE';
-      const previousOgImage = existingSnap.exists()
-        ? String((existingSnap.data() as Record<string, unknown>).ogImage || '')
-        : seoSettings.ogImage || '';
+      const previousOgImage = seoSettings.ogImage || '';
 
       const payload: Record<string, unknown> = {
         siteTitle: cleanTitle,
@@ -1035,24 +1087,41 @@ export function AdminSeoPanel() {
         ...(typeof form.homepageDescription === 'string'
           ? { homepageDescription: form.homepageDescription.trim().slice(0, 400) }
           : {}),
-        updatedAt: serverTimestamp(),
       };
 
-      if (existingSnap.exists()) {
-        const existingSeoData = existingSnap.data() as Record<string, unknown>;
-        const updatePayload: Record<string, unknown> = { ...payload };
-        for (const key of Object.keys(existingSeoData)) {
-          if (!ALLOWED_SEO_SETTINGS_DOC_KEYS.has(key)) {
-            updatePayload[key] = deleteField();
+      const nowIso = new Date().toISOString();
+      const r2Res = await r2UpsertStoreItems('seo_settings', {
+        id: 'main',
+        ...payload,
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('seo_settings', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror('seo_settings_save', async () => {
+          const seoRef = doc(activeDb, 'seo_settings', 'main');
+          const existingSnap = await fetchDocFromServer(seoRef).catch(() => null);
+          const fsPayload: Record<string, unknown> = {
+            ...payload,
+            updatedAt: serverTimestamp(),
+          };
+          if (existingSnap?.exists()) {
+            const existingSeoData = existingSnap.data() as Record<string, unknown>;
+            for (const key of Object.keys(existingSeoData)) {
+              if (!ALLOWED_SEO_SETTINGS_DOC_KEYS.has(key)) {
+                fsPayload[key] = deleteField();
+              }
+            }
+            await updateDoc(seoRef, fsPayload);
+          } else {
+            await setDoc(seoRef, fsPayload);
           }
-        }
-        await updateDoc(seoRef, updatePayload);
-      } else {
-        await setDoc(seoRef, payload);
+        });
       }
 
       if (previousOgImage && previousOgImage !== payload.ogImage) {
-        await safeDeleteUnreferencedR2Urls({
+        void safeDeleteUnreferencedR2Urls({
           urls: [previousOgImage],
           exclude: { collection: 'seo_settings', field: 'ogImage' },
           snapshot: {
@@ -1067,7 +1136,7 @@ export function AdminSeoPanel() {
         });
       }
 
-      await logAdminActivity('update', 'seo_settings', 'main', 'Global SEO Settings');
+      void logAdminActivity('update', 'seo_settings', 'main', 'Global SEO Settings in R2');
       setSaved(true);
     } catch (err) {
       setErrorMsg(

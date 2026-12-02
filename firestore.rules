@@ -67,21 +67,35 @@ service cloud.firestore {
       return ('status' in d && d.status is string) ? d.status.trim().lower() : '';
     }
 
+    function isAdminRecordDisabled(d) {
+      return ('uid' in d && d.uid is string && d.uid.trim() != '' && d.uid.trim() != request.auth.uid)
+        || ('email' in d && d.email is string && d.email.trim() != '' && d.email.trim().lower() != authEmail())
+        || ('active' in d && d.active == false)
+        || ('isActive' in d && d.isActive == false)
+        || (normalizedStaffStatus(d) in ['disabled', 'suspended', 'inactive', 'revoked']);
+    }
+
+    function isRbacRecordDisabled(d) {
+      return ('email' in d && d.email is string && d.email.trim() != '' && d.email.trim().lower() != authEmail())
+        || (normalizedStaffStatus(d) in ['disabled', 'suspended', 'inactive', 'revoked']);
+    }
+
+    function isCallerExplicitlyDisabled() {
+      return (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && isAdminRecordDisabled(adminDoc()))
+        || (exists(/databases/$(database)/documents/rbac_roles/$(authEmail())) && isRbacRecordDisabled(rbacDoc()));
+    }
+
     function isAdminRecordActive(d) {
-      return (!('uid' in d) || d.uid == null || (d.uid is string && (d.uid.trim() == '' || d.uid.trim() == request.auth.uid)))
-        && (!('email' in d) || d.email == null || (d.email is string && (d.email.trim() == '' || d.email.trim().lower() == authEmail())))
+      return !isAdminRecordDisabled(d)
         && (('active' in d && d.active == true)
           || ('isActive' in d && d.isActive == true)
           || normalizedStaffStatus(d) == 'active'
           || (!('active' in d) && !('isActive' in d) && normalizedStaffStatus(d) == '' && 'isOnline' in d && d.isOnline == true))
-        && !('active' in d && d.active == false)
-        && !('isActive' in d && d.isActive == false)
-        && !(normalizedStaffStatus(d) in ['disabled', 'suspended', 'inactive', 'revoked'])
         && normalizedStaffRole(d) in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'];
     }
 
     function isRbacRecordActive(d) {
-      return (!('email' in d) || d.email == null || (d.email is string && (d.email.trim() == '' || d.email.trim().lower() == authEmail())))
+      return !isRbacRecordDisabled(d)
         && normalizedStaffStatus(d) == 'active'
         && normalizedStaffRole(d) in ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'];
     }
@@ -112,17 +126,20 @@ service cloud.firestore {
     // Primary Authoritative RBAC lookup in Firestore (/admins/{uid})
     function hasActiveAdminDoc() {
       return hasVerifiedEmail()
+        && !isCallerExplicitlyDisabled()
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         && isAdminRecordActive(adminDoc());
     }
 
-    // Legacy/Fallback RBAC role lookup in Firestore (/rbac_roles/{email})
-    // Used ONLY when /admins/{uid} does not exist
+    // Fallback RBAC role lookup in Firestore (/rbac_roles/{email})
+    // Used when /admins/{uid} is absent OR incomplete (while never disabled)
     function hasActiveRbacDoc() {
       return hasVerifiedEmail()
-        && !exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && !isCallerExplicitlyDisabled()
         && exists(/databases/$(database)/documents/rbac_roles/$(authEmail()))
-        && isRbacRecordActive(rbacDoc());
+        && isRbacRecordActive(rbacDoc())
+        && (!exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+          || !isAdminRecordActive(adminDoc()));
     }
 
     function hasAnyActiveStaffDoc() {
@@ -147,6 +164,7 @@ service cloud.firestore {
     function isPrimarySuperAdmin() {
       return hasVerifiedEmail()
         && authEmail() == 'homerecipefoods.l@gmail.com'
+        && !isCallerExplicitlyDisabled()
         && (
           (hasActiveAdminDoc() && normalizedStaffRole(adminDoc()) in ['primary_super_admin', 'super_admin'])
           || (hasActiveRbacDoc() && normalizedStaffRole(rbacDoc()) in ['primary_super_admin', 'super_admin'])
@@ -159,12 +177,11 @@ service cloud.firestore {
     }
 
     function hasPermission(perm) {
-      return hasVerifiedEmail() && (
+      return hasVerifiedEmail() && !isCallerExplicitlyDisabled() && (
         (exists(/databases/$(database)/documents/admins/$(request.auth.uid))
           && isAdminRecordActive(adminDoc())
           && hasRolePermission(adminDoc(), perm))
-        || (!exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-          && exists(/databases/$(database)/documents/rbac_roles/$(authEmail()))
+        || (exists(/databases/$(database)/documents/rbac_roles/$(authEmail()))
           && isRbacRecordActive(rbacDoc())
           && hasRolePermission(rbacDoc(), perm))
       );
@@ -183,11 +200,10 @@ service cloud.firestore {
     }
 
     function hasCatalogWritePerm(perm) {
-      return hasVerifiedEmail() && (
+      return hasVerifiedEmail() && !isCallerExplicitlyDisabled() && (
         (exists(/databases/$(database)/documents/admins/$(request.auth.uid))
           && isCatalogAdminDocAuthorized(adminDoc(), perm))
-        || (!exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-          && exists(/databases/$(database)/documents/rbac_roles/$(authEmail()))
+        || (exists(/databases/$(database)/documents/rbac_roles/$(authEmail()))
           && isCatalogRbacDocAuthorized(rbacDoc(), perm))
       );
     }

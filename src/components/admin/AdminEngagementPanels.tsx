@@ -44,6 +44,11 @@ import {
   uploadCatalogImageToStorage,
   validateCatalogImageFile,
 } from '../../lib/productStorage';
+import {
+  r2DeleteStoreItem,
+  r2UpsertStoreItems,
+  tryFirestoreMirror,
+} from '../../lib/r2Store';
 import { getDynamicBengaliDate } from '../../lib/utils';
 import type {
   AiKnowledgeEntry,
@@ -973,6 +978,7 @@ export function AdminGreetingPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [form, setForm] = useState<GreetingConfig>(greeting);
   const [savingDaily, setSavingDaily] = useState(false);
@@ -997,7 +1003,7 @@ export function AdminGreetingPanel() {
     setSavingDaily(true);
     setFeedback(null);
     let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
-    let operation: 'CREATE' | 'UPDATE' = 'UPDATE';
+    const operation: 'CREATE' | 'UPDATE' = 'UPDATE';
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
@@ -1013,11 +1019,6 @@ export function AdminGreetingPanel() {
         .slice(0, 200);
       const annBn = (form.announcement || form.announcement_bn || '').trim().slice(0, 240);
       const annEn = (form.announcementEn || form.announcement_en || '').trim().slice(0, 240);
-
-      const firestore = requireDb();
-      const dailyRef = doc(firestore, 'greetings', 'daily');
-      const existingSnap = await fetchDocFromServer(dailyRef);
-      operation = existingSnap.exists() ? 'UPDATE' : 'CREATE';
 
       const payload = {
         useDynamicDate: Boolean(form.useDynamicDate),
@@ -1039,23 +1040,41 @@ export function AdminGreetingPanel() {
         announcementEn: annEn,
         announcement_bn: annBn,
         announcement_en: annEn,
-        updatedAt: serverTimestamp(),
       };
 
-      if (existingSnap.exists()) {
-        const existingData = existingSnap.data() as Record<string, unknown>;
-        const updatePayload: Record<string, unknown> = { ...payload };
-        for (const key of Object.keys(existingData)) {
-          if (!ALLOWED_GREETING_DAILY_KEYS.has(key)) {
-            updatePayload[key] = deleteField();
+      const nowIso = new Date().toISOString();
+      const r2Res = await r2UpsertStoreItems('greetings', {
+        id: 'daily',
+        ...payload,
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('greetings', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror('greeting_daily_save', async () => {
+          const dailyRef = doc(activeDb, 'greetings', 'daily');
+          const existingSnap = await fetchDocFromServer(dailyRef).catch(() => null);
+          const fsPayload: Record<string, unknown> = {
+            ...payload,
+            updatedAt: serverTimestamp(),
+          };
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            for (const key of Object.keys(existingData)) {
+              if (!ALLOWED_GREETING_DAILY_KEYS.has(key)) {
+                fsPayload[key] = deleteField();
+              }
+            }
+            await updateDoc(dailyRef, fsPayload);
+          } else {
+            await setDoc(dailyRef, fsPayload);
           }
-        }
-        await updateDoc(dailyRef, updatePayload);
-      } else {
-        await setDoc(dailyRef, payload);
+        });
       }
-      await logAdminActivity('update', 'greetings', 'daily', 'Daily Greeting Config');
-      setFeedback({ type: 'ok', text: 'গ্রিটিং বার্তা সফলভাবে আপডেট হয়েছে।' });
+
+      void logAdminActivity('update', 'greetings', 'daily', 'Daily Greeting Config in R2');
+      setFeedback({ type: 'ok', text: 'গ্রিটিং বার্তা সফলভাবে Cloudflare R2-তে আপডেট হয়েছে।' });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -1088,7 +1107,6 @@ export function AdminGreetingPanel() {
         hasPermission,
         requiredPermission: 'banners_manage',
       });
-      const firestore = requireDb();
       const durationMs = Math.min(
         60000,
         Math.max(1000, Math.round(Number(newDuration) || 4200))
@@ -1105,18 +1123,33 @@ export function AdminGreetingPanel() {
         endDate: newEndDate.slice(0, 32),
         deleted: false,
       };
-      await setDoc(doc(firestore, 'greetings', id), {
+      const nowIso = new Date().toISOString();
+      const r2Res = await r2UpsertStoreItems('greetings', {
         id,
         ...item,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       });
-      await logAdminActivity('create', 'greetings', id, item.text_en || item.text_bn);
+      applyR2CollectionEnvelope('greetings', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`greeting_item_create:${id}`, async () => {
+          await setDoc(doc(activeDb, 'greetings', id), {
+            id,
+            ...item,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+
+      void logAdminActivity('create', 'greetings', id, item.text_en || item.text_bn);
       setNewTextBn('');
       setNewTextEn('');
       setNewStartDate('');
       setNewEndDate('');
-      setFeedback({ type: 'ok', text: 'নতুন গ্রিটিং আইটেম যোগ হয়েছে।' });
+      setFeedback({ type: 'ok', text: 'নতুন গ্রিটিং আইটেম Cloudflare R2-তে যোগ হয়েছে।' });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -1146,63 +1179,84 @@ export function AdminGreetingPanel() {
       if (!isValidFirestoreId(item.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'অবৈধ গ্রিটিং আইডি।');
       }
-      const firestore = requireDb();
-      const itemRef = doc(firestore, 'greetings', item.id);
-      const existingSnap = await fetchDocFromServer(itemRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError('not-found', 'গ্রিটিং আইটেমটি Firestore-এ পাওয়া যায়নি।');
-      }
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      const validId =
-        typeof existingData.id === 'string' && isValidFirestoreId(existingData.id)
-          ? existingData.id
-          : item.id;
-      const itemUpdatePayload: Record<string, unknown> = {
-        active: !item.active,
-        updatedAt: serverTimestamp(),
+      const nextActive = item.active === false;
+      const nowIso = new Date().toISOString();
+      const r2Payload: Record<string, unknown> = {
+        id: item.id,
+        text_bn: String(item.text_bn || '').slice(0, 240),
+        text_en: String(item.text_en || '').slice(0, 240),
+        type: ['greeting', 'welcome', 'announcement', 'rotating'].includes(item.type)
+          ? item.type
+          : 'greeting',
+        active: nextActive,
+        visible: item.visible !== false,
+        display_order: Math.min(1000, Math.max(0, Math.round(Number(item.display_order) || 1))),
+        durationMs: Math.min(60000, Math.max(1000, Math.round(Number(item.durationMs) || 4200))),
+        startDate: (item.startDate || '').slice(0, 32),
+        endDate: (item.endDate || '').slice(0, 32),
+        deleted: Boolean(item.deleted),
+        updatedAt: nowIso,
       };
-      if (existingData.id !== validId) itemUpdatePayload.id = validId;
-      if (typeof existingData.text_bn !== 'string') {
-        itemUpdatePayload.text_bn = String(item.text_bn || '').slice(0, 240);
+      const r2Res = await r2UpsertStoreItems('greetings', r2Payload);
+      applyR2CollectionEnvelope('greetings', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`greeting_item_toggle:${item.id}`, async () => {
+          const itemRef = doc(activeDb, 'greetings', item.id);
+          const existingSnap = await fetchDocFromServer(itemRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const itemUpdatePayload: Record<string, unknown> = {
+              active: nextActive,
+              updatedAt: serverTimestamp(),
+            };
+            if (existingData.id !== item.id) itemUpdatePayload.id = item.id;
+            if (typeof existingData.text_bn !== 'string') {
+              itemUpdatePayload.text_bn = String(item.text_bn || '').slice(0, 240);
+            }
+            if (typeof existingData.text_en !== 'string') {
+              itemUpdatePayload.text_en = String(item.text_en || '').slice(0, 240);
+            }
+            if (
+              typeof existingData.type !== 'string' ||
+              !['greeting', 'welcome', 'announcement', 'rotating'].includes(existingData.type)
+            ) {
+              itemUpdatePayload.type = item.type || 'greeting';
+            }
+            if (typeof existingData.visible !== 'boolean') {
+              itemUpdatePayload.visible = item.visible !== false;
+            }
+            if (
+              typeof existingData.display_order !== 'number' ||
+              !Number.isInteger(existingData.display_order) ||
+              existingData.display_order < 0 ||
+              existingData.display_order > 1000
+            ) {
+              itemUpdatePayload.display_order = Math.min(
+                1000,
+                Math.max(0, Math.round(Number(item.display_order) || 1))
+              );
+            }
+            if ('createdAt' in existingData && !hasValidFirestoreTimestamp(existingData.createdAt)) {
+              itemUpdatePayload.createdAt = serverTimestamp();
+            }
+            for (const key of Object.keys(existingData)) {
+              if (!ALLOWED_GREETING_ITEM_KEYS.has(key)) {
+                itemUpdatePayload[key] = deleteField();
+              }
+            }
+            await updateDoc(itemRef, itemUpdatePayload);
+          }
+        });
       }
-      if (typeof existingData.text_en !== 'string') {
-        itemUpdatePayload.text_en = String(item.text_en || '').slice(0, 240);
-      }
-      if (
-        typeof existingData.type !== 'string' ||
-        !['greeting', 'welcome', 'announcement', 'rotating'].includes(existingData.type)
-      ) {
-        itemUpdatePayload.type = item.type || 'greeting';
-      }
-      if (typeof existingData.visible !== 'boolean') {
-        itemUpdatePayload.visible = item.visible !== false;
-      }
-      if (
-        typeof existingData.display_order !== 'number' ||
-        !Number.isInteger(existingData.display_order) ||
-        existingData.display_order < 0 ||
-        existingData.display_order > 1000
-      ) {
-        itemUpdatePayload.display_order = Math.min(
-          1000,
-          Math.max(0, Math.round(Number(item.display_order) || 1))
-        );
-      }
-      if ('createdAt' in existingData && !hasValidFirestoreTimestamp(existingData.createdAt)) {
-        itemUpdatePayload.createdAt = serverTimestamp();
-      }
-      for (const key of Object.keys(existingData)) {
-        if (!ALLOWED_GREETING_ITEM_KEYS.has(key)) {
-          itemUpdatePayload[key] = deleteField();
-        }
-      }
-      await updateDoc(itemRef, itemUpdatePayload);
-      await logAdminActivity(
+
+      void logAdminActivity(
         'toggle_active',
         'greetings',
         item.id,
         item.text_en || item.text_bn,
-        `Active=${!item.active}`
+        `Active=${nextActive}`
       );
     } catch (err) {
       setFeedback({
@@ -1233,14 +1287,21 @@ export function AdminGreetingPanel() {
       if (!isValidFirestoreId(item.id) || item.id === 'daily') {
         throw new AdminAuthError('validation/preflight-failed', 'এই গ্রিটিং আইটেম ডিলিট করা যাবে না।');
       }
-      const firestore = requireDb();
-      const itemRef = doc(firestore, 'greetings', item.id);
-      const existingSnap = await fetchDocFromServer(itemRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError('not-found', 'গ্রিটিং আইটেমটি Firestore-এ আর পাওয়া যায়নি।');
+      const r2Res = await r2DeleteStoreItem('greetings', item.id);
+      applyR2CollectionEnvelope('greetings', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`greeting_item_delete:${item.id}`, async () => {
+          const itemRef = doc(activeDb, 'greetings', item.id);
+          const existingSnap = await fetchDocFromServer(itemRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            await deleteDoc(itemRef);
+          }
+        });
       }
-      await deleteDoc(itemRef);
-      await logAdminActivity('delete', 'greetings', item.id, item.text_en || item.text_bn);
+
+      void logAdminActivity('delete', 'greetings', item.id, item.text_en || item.text_bn);
       setConfirmDeleteItemId(null);
       setFeedback({ type: 'ok', text: 'গ্রিটিং আইটেম ডিলিট করা হয়েছে।' });
     } catch (err) {
@@ -1665,6 +1726,7 @@ export function AdminSettingsPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [form, setForm] = useState<SiteSettings>(siteSettings);
   const [complaintCatsText, setComplaintCatsText] = useState(
@@ -1804,13 +1866,12 @@ export function AdminSettingsPanel() {
     setSaving(true);
     setFeedback(null);
     let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
-    let operation: 'CREATE' | 'UPDATE' = 'UPDATE';
+    const operation: 'CREATE' | 'UPDATE' = 'UPDATE';
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'settings_view',
       });
-      const firestore = requireDb();
       const parsedComplaintCats = complaintCatsText
         .split(',')
         .map((s) => s.trim())
@@ -1839,21 +1900,33 @@ export function AdminSettingsPanel() {
         heroSlides: normalizedSlides,
       };
       const payload = buildWhitelistedSiteSettingsPayload(mergedSettings);
+      const nowIso = new Date().toISOString();
 
-      const settingsRef = doc(firestore, 'site_settings', 'main');
-      const existingSnap = await fetchDocFromServer(settingsRef);
-      operation = existingSnap.exists() ? 'UPDATE' : 'CREATE';
-      if (existingSnap.exists()) {
-        const existingData = existingSnap.data() as Record<string, unknown>;
-        const updatePayload: Record<string, unknown> = { ...payload };
-        for (const key of Object.keys(existingData)) {
-          if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
-            updatePayload[key] = deleteField();
+      const r2Res = await r2UpsertStoreItems('site_settings', {
+        ...payload,
+        id: 'main',
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('site_settings', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror('site_settings_save', async () => {
+          const settingsRef = doc(activeDb, 'site_settings', 'main');
+          const existingSnap = await fetchDocFromServer(settingsRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const updatePayload: Record<string, unknown> = { ...payload };
+            for (const key of Object.keys(existingData)) {
+              if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+                updatePayload[key] = deleteField();
+              }
+            }
+            await updateDoc(settingsRef, updatePayload);
+          } else {
+            await setDoc(settingsRef, payload);
           }
-        }
-        await updateDoc(settingsRef, updatePayload);
-      } else {
-        await setDoc(settingsRef, payload);
+        });
       }
 
       const previousUrls: string[] = [];
@@ -1884,8 +1957,8 @@ export function AdminSettingsPanel() {
         });
       }
 
-      await logAdminActivity('update', 'site_settings', 'main', 'Website Settings');
-      setFeedback({ type: 'ok', text: 'সেটিংস ও ব্র্যান্ড তথ্য আপডেট হয়েছে।' });
+      void logAdminActivity('update', 'site_settings', 'main', 'Website Settings in R2');
+      setFeedback({ type: 'ok', text: 'সেটিংস ও ব্র্যান্ড তথ্য Cloudflare R2-তে আপডেট হয়েছে।' });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -2491,6 +2564,7 @@ export function AdminBannersPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [slides, setSlides] = useState<HeroSlide[]>(allHeroBanners);
   const [saving, setSaving] = useState(false);
@@ -2596,117 +2670,44 @@ export function AdminBannersPanel() {
         }
       }
 
-      const firestore = requireDb();
-      const settingsRef = doc(firestore, 'site_settings', 'main');
-      const existingSettingsSnap = await fetchDocFromServer(settingsRef);
-      if (existingSettingsSnap.exists()) {
-        currentOp = 'UPDATE';
-        const existingSettingsData = existingSettingsSnap.data() as Record<string, unknown>;
-        if (needsSiteSettingsSchemaRepair(existingSettingsData)) {
-          if (isSuperAdmin || hasPermission('settings_view')) {
-            const fullPayload = buildWhitelistedSiteSettingsPayload({
-              ...SEED_SITE_SETTINGS,
-              ...siteSettings,
-              heroSlides: normalized,
-            });
-            for (const key of Object.keys(existingSettingsData)) {
-              if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
-                fullPayload[key] = deleteField();
-              }
-            }
-            await updateDoc(settingsRef, fullPayload);
-          } else {
-            await updateDoc(
-              settingsRef,
-              buildScopedSiteSettingsRepairPatch(
-                existingSettingsData,
-                { heroSlides: normalized, updatedAt: serverTimestamp() },
-                { ...SEED_SITE_SETTINGS, ...siteSettings }
-              )
-            );
-          }
-        } else {
-          await updateDoc(settingsRef, {
-            heroSlides: normalized,
-            updatedAt: serverTimestamp(),
-          });
-        }
-      } else {
-        currentOp = 'CREATE';
-        const fullPayload = buildWhitelistedSiteSettingsPayload({
-          ...SEED_SITE_SETTINGS,
-          ...siteSettings,
-          heroSlides: normalized,
-        });
-        await setDoc(settingsRef, fullPayload);
+      const nowIso = new Date().toISOString();
+      const bannerItemsForR2 = normalized.map((s, i) => ({
+        id: s.id,
+        title: s.title.slice(0, 200),
+        title_bn: (s.title_bn || '').slice(0, 200),
+        title_en: (s.title_en || '').slice(0, 200),
+        subtitle: s.subtitle.slice(0, 400),
+        subtitle_bn: (s.subtitle_bn || '').slice(0, 400),
+        subtitle_en: (s.subtitle_en || '').slice(0, 400),
+        displayLanguage: s.displayLanguage || 'both',
+        ctaLabel: (s.ctaLabel || 'Explore Products').slice(0, 80),
+        ctaLink: (s.ctaLink || '/products').slice(0, 300),
+        image: s.image.slice(0, 500000),
+        ...(s.mobileImage ? { mobileImage: s.mobileImage.slice(0, 500000) } : {}),
+        order: Math.min(100, Math.max(0, Math.round(Number(s.order ?? i + 1)))),
+        active: s.active !== false,
+        visible: s.visible !== false,
+        deleted: false,
+        ...(s.startDate ? { startDate: s.startDate.slice(0, 32) } : {}),
+        ...(s.endDate ? { endDate: s.endDate.slice(0, 32) } : {}),
+        updatedAt: nowIso,
+      }));
+
+      currentPath = 'hero_banners';
+      currentOp = 'UPDATE';
+      if (bannerItemsForR2.length > 0) {
+        const bannerRes = await r2UpsertStoreItems('hero_banners', bannerItemsForR2);
+        applyR2CollectionEnvelope('hero_banners', bannerRes.envelope);
       }
 
       const keptIds = new Set(normalized.map((s) => s.id));
-      for (let i = 0; i < normalized.length; i += 1) {
-        const s = normalized[i];
-        currentPath = `hero_banners/${s.id}`;
-        const bannerRef = doc(firestore, 'hero_banners', s.id);
-        const existingBannerSnap = await fetchDocFromServer(bannerRef);
-        const existingBannerData = existingBannerSnap.exists()
-          ? (existingBannerSnap.data() as Record<string, unknown>)
-          : undefined;
-        const resolvedBannerId =
-          existingBannerData &&
-          typeof existingBannerData.id === 'string' &&
-          isValidFirestoreId(existingBannerData.id)
-            ? existingBannerData.id
-            : s.id;
-        const bannerPayload: Record<string, unknown> = {
-          id: resolvedBannerId,
-          title: s.title.slice(0, 200),
-          title_bn: (s.title_bn || '').slice(0, 200),
-          title_en: (s.title_en || '').slice(0, 200),
-          subtitle: s.subtitle.slice(0, 400),
-          subtitle_bn: (s.subtitle_bn || '').slice(0, 400),
-          subtitle_en: (s.subtitle_en || '').slice(0, 400),
-          displayLanguage: s.displayLanguage || 'both',
-          ctaLabel: (s.ctaLabel || 'Explore Products').slice(0, 80),
-          ctaLink: (s.ctaLink || '/products').slice(0, 300),
-          image: s.image.slice(0, 500000),
-          ...(s.mobileImage ? { mobileImage: s.mobileImage.slice(0, 500000) } : {}),
-          order: Math.min(100, Math.max(0, Math.round(Number(s.order ?? i + 1)))),
-          active: s.active !== false,
-          visible: s.visible !== false,
-          deleted: false,
-          ...(s.startDate ? { startDate: s.startDate.slice(0, 32) } : {}),
-          ...(s.endDate ? { endDate: s.endDate.slice(0, 32) } : {}),
-          updatedAt: serverTimestamp(),
-        };
-        if (existingBannerSnap.exists()) {
-          currentOp = 'UPDATE';
-          const bannerUpdate: Record<string, unknown> = { ...bannerPayload };
-          if (existingBannerData) {
-            for (const key of Object.keys(existingBannerData)) {
-              if (!ALLOWED_HERO_BANNER_KEYS.has(key)) {
-                bannerUpdate[key] = deleteField();
-              }
-            }
-          }
-          await updateDoc(bannerRef, bannerUpdate);
-        } else {
-          currentOp = 'CREATE';
-          await setDoc(bannerRef, {
-            ...bannerPayload,
-            createdAt: serverTimestamp(),
-          });
-        }
-      }
-
       const removedUrls: string[] = [];
       for (const prevSlide of allHeroBanners) {
         if (!keptIds.has(prevSlide.id) && isValidFirestoreId(prevSlide.id)) {
           currentPath = `hero_banners/${prevSlide.id}`;
           currentOp = 'DELETE';
-          const prevRef = doc(firestore, 'hero_banners', prevSlide.id);
-          const prevSnap = await fetchDocFromServer(prevRef);
-          if (prevSnap.exists()) {
-            await deleteDoc(prevRef);
-          }
+          const delRes = await r2DeleteStoreItem('hero_banners', prevSlide.id);
+          applyR2CollectionEnvelope('hero_banners', delRes.envelope);
           if (prevSlide.image) removedUrls.push(prevSlide.image);
           if (prevSlide.mobileImage) removedUrls.push(prevSlide.mobileImage);
         } else if (prevSlide.id) {
@@ -2715,6 +2716,92 @@ export function AdminBannersPanel() {
             removedUrls.push(prevSlide.image);
           }
         }
+      }
+
+      currentPath = 'site_settings/main';
+      currentOp = 'UPDATE';
+      const settingsPayload = buildWhitelistedSiteSettingsPayload({
+        ...SEED_SITE_SETTINGS,
+        ...siteSettings,
+        heroSlides: normalized,
+      });
+      const settingsRes = await r2UpsertStoreItems('site_settings', {
+        ...settingsPayload,
+        id: 'main',
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('site_settings', settingsRes.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror('hero_banners_save', async () => {
+          const settingsRef = doc(activeDb, 'site_settings', 'main');
+          const existingSettingsSnap = await fetchDocFromServer(settingsRef).catch(() => null);
+          if (existingSettingsSnap?.exists()) {
+            const existingSettingsData = existingSettingsSnap.data() as Record<string, unknown>;
+            if (needsSiteSettingsSchemaRepair(existingSettingsData)) {
+              if (isSuperAdmin || hasPermission('settings_view')) {
+                const fullPayload = { ...settingsPayload };
+                for (const key of Object.keys(existingSettingsData)) {
+                  if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+                    fullPayload[key] = deleteField();
+                  }
+                }
+                await updateDoc(settingsRef, fullPayload);
+              } else {
+                await updateDoc(
+                  settingsRef,
+                  buildScopedSiteSettingsRepairPatch(
+                    existingSettingsData,
+                    { heroSlides: normalized, updatedAt: serverTimestamp() },
+                    { ...SEED_SITE_SETTINGS, ...siteSettings }
+                  )
+                );
+              }
+            } else {
+              await updateDoc(settingsRef, {
+                heroSlides: normalized,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          } else {
+            await setDoc(settingsRef, settingsPayload);
+          }
+
+          for (const bannerItem of bannerItemsForR2) {
+            const bId = String(bannerItem.id);
+            const bannerRef = doc(activeDb, 'hero_banners', bId);
+            const existingBannerSnap = await fetchDocFromServer(bannerRef).catch(() => null);
+            const fsPayload: Record<string, unknown> = {
+              ...bannerItem,
+              updatedAt: serverTimestamp(),
+            };
+            if (existingBannerSnap?.exists()) {
+              const existingBannerData = existingBannerSnap.data() as Record<string, unknown>;
+              for (const key of Object.keys(existingBannerData)) {
+                if (!ALLOWED_HERO_BANNER_KEYS.has(key)) {
+                  fsPayload[key] = deleteField();
+                }
+              }
+              await updateDoc(bannerRef, fsPayload);
+            } else {
+              await setDoc(bannerRef, {
+                ...fsPayload,
+                createdAt: serverTimestamp(),
+              });
+            }
+          }
+
+          for (const prevSlide of allHeroBanners) {
+            if (!keptIds.has(prevSlide.id) && isValidFirestoreId(prevSlide.id)) {
+              const prevRef = doc(activeDb, 'hero_banners', prevSlide.id);
+              const prevSnap = await fetchDocFromServer(prevRef).catch(() => null);
+              if (prevSnap?.exists()) {
+                await deleteDoc(prevRef);
+              }
+            }
+          }
+        });
       }
 
       if (removedUrls.length > 0) {
@@ -2732,8 +2819,8 @@ export function AdminBannersPanel() {
         });
       }
 
-      await logAdminActivity('update', 'hero_banners', 'all', `${normalized.length} slides`);
-      setFeedback({ type: 'ok', text: 'হিরো ব্যানার সফলভাবে আপডেট হয়েছে।' });
+      void logAdminActivity('update', 'hero_banners', 'all', `${normalized.length} slides in R2`);
+      setFeedback({ type: 'ok', text: 'হিরো ব্যানার সফলভাবে Cloudflare R2-তে আপডেট হয়েছে।' });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -3020,6 +3107,7 @@ export function AdminLiveChatPanel({
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [subTab, setSubTab] = useState<'inbox' | 'knowledge'>('inbox');
   const [selectedId, setSelectedId] = useState<string>(sessions[0]?.id ?? '');
@@ -3101,52 +3189,60 @@ export function AdminLiveChatPanel({
         hasPermission,
         requiredPermission: 'chat_manage',
       });
-      const firestore = requireDb();
-      const settingsRef = doc(firestore, 'site_settings', 'main');
-      const existingSnap = await fetchDocFromServer(settingsRef);
       const nextOnline = !siteSettings.supportOnline;
-      if (!existingSnap.exists()) {
-        await setDoc(
-          settingsRef,
-          buildWhitelistedSiteSettingsPayload({
-            ...SEED_SITE_SETTINGS,
-            ...siteSettings,
-            supportOnline: nextOnline,
-          })
-        );
-      } else {
-        const existingSettingsData = existingSnap.data() as Record<string, unknown>;
-        if (needsSiteSettingsSchemaRepair(existingSettingsData)) {
-          if (isSuperAdmin || hasPermission('settings_view')) {
-            const fullPayload = buildWhitelistedSiteSettingsPayload({
-              ...SEED_SITE_SETTINGS,
-              ...siteSettings,
-              supportOnline: nextOnline,
-            });
-            for (const key of Object.keys(existingSettingsData)) {
-              if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
-                fullPayload[key] = deleteField();
-              }
-            }
-            await updateDoc(settingsRef, fullPayload);
+      const nowIso = new Date().toISOString();
+      const fullPayload = buildWhitelistedSiteSettingsPayload({
+        ...SEED_SITE_SETTINGS,
+        ...siteSettings,
+        supportOnline: nextOnline,
+      });
+
+      const r2Res = await r2UpsertStoreItems('site_settings', {
+        ...fullPayload,
+        id: 'main',
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('site_settings', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror('chat_toggle_online', async () => {
+          const settingsRef = doc(activeDb, 'site_settings', 'main');
+          const existingSnap = await fetchDocFromServer(settingsRef).catch(() => null);
+          if (!existingSnap?.exists()) {
+            await setDoc(settingsRef, fullPayload);
           } else {
-            await updateDoc(
-              settingsRef,
-              buildScopedSiteSettingsRepairPatch(
-                existingSettingsData,
-                { supportOnline: nextOnline, updatedAt: serverTimestamp() },
-                { ...SEED_SITE_SETTINGS, ...siteSettings }
-              )
-            );
+            const existingSettingsData = existingSnap.data() as Record<string, unknown>;
+            if (needsSiteSettingsSchemaRepair(existingSettingsData)) {
+              if (isSuperAdmin || hasPermission('settings_view')) {
+                const repairPayload = { ...fullPayload };
+                for (const key of Object.keys(existingSettingsData)) {
+                  if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+                    repairPayload[key] = deleteField();
+                  }
+                }
+                await updateDoc(settingsRef, repairPayload);
+              } else {
+                await updateDoc(
+                  settingsRef,
+                  buildScopedSiteSettingsRepairPatch(
+                    existingSettingsData,
+                    { supportOnline: nextOnline, updatedAt: serverTimestamp() },
+                    { ...SEED_SITE_SETTINGS, ...siteSettings }
+                  )
+                );
+              }
+            } else {
+              await updateDoc(settingsRef, {
+                supportOnline: nextOnline,
+                updatedAt: serverTimestamp(),
+              });
+            }
           }
-        } else {
-          await updateDoc(settingsRef, {
-            supportOnline: nextOnline,
-            updatedAt: serverTimestamp(),
-          });
-        }
+        });
       }
-      await logAdminActivity(
+
+      void logAdminActivity(
         'toggle_chat_status',
         'site_settings',
         'main',
@@ -3411,7 +3507,6 @@ export function AdminLiveChatPanel({
         hasPermission,
         requiredPermission: hasPermission('banners_manage') ? 'banners_manage' : 'chat_manage',
       });
-      const firestore = requireDb();
       const entry: Omit<AiKnowledgeEntry, 'id'> = {
         title: kTitle.trim().slice(0, 160),
         category: (kCategory.trim() || 'General').slice(0, 80),
@@ -3424,19 +3519,34 @@ export function AdminLiveChatPanel({
         order: Math.min(1000, allAiKnowledge.length + 1),
         deleted: false,
       };
-      await setDoc(doc(firestore, 'ai_knowledge', id), {
+      const nowIso = new Date().toISOString();
+      const r2Res = await r2UpsertStoreItems('ai_knowledge', {
         id,
         ...entry,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       });
-      await logAdminActivity('create', 'ai_knowledge', id, entry.title);
+      applyR2CollectionEnvelope('ai_knowledge', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`ai_knowledge_create:${id}`, async () => {
+          await setDoc(doc(activeDb, 'ai_knowledge', id), {
+            id,
+            ...entry,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+
+      void logAdminActivity('create', 'ai_knowledge', id, entry.title);
       setKTitle('');
       setKQuestionBn('');
       setKQuestionEn('');
       setKAnswerBn('');
       setKAnswerEn('');
-      setFeedback({ type: 'ok', text: `Saved AI Knowledge entry "${entry.title}".` });
+      setFeedback({ type: 'ok', text: `Saved AI Knowledge entry "${entry.title}" in Cloudflare R2.` });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -3466,46 +3576,64 @@ export function AdminLiveChatPanel({
       if (!isValidFirestoreId(entry.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'অবৈধ AI Knowledge আইডি।');
       }
-      const firestore = requireDb();
-      const ref = doc(firestore, 'ai_knowledge', entry.id);
-      const existingSnap = await fetchDocFromServer(ref);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError('not-found', 'AI Knowledge এন্ট্রিটি আর পাওয়া যায়নি।');
+      const nextActive = entry.active === false;
+      const nowIso = new Date().toISOString();
+      const r2Res = await r2UpsertStoreItems('ai_knowledge', {
+        id: entry.id,
+        title: (entry.title || 'FAQ Entry').trim().slice(0, 160) || 'FAQ Entry',
+        category: (entry.category || 'General').trim().slice(0, 80) || 'General',
+        question_bn: (entry.question_bn || '').slice(0, 400),
+        question_en: (entry.question_en || '').slice(0, 400),
+        answer_bn: (entry.answer_bn || '').slice(0, 2000),
+        answer_en: (entry.answer_en || '').slice(0, 2000),
+        active: nextActive,
+        visible: entry.visible !== false,
+        order: Math.min(1000, Math.max(0, Math.round(Number(entry.order) || 1))),
+        deleted: Boolean(entry.deleted),
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('ai_knowledge', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`ai_knowledge_toggle:${entry.id}`, async () => {
+          const ref = doc(activeDb, 'ai_knowledge', entry.id);
+          const existingSnap = await fetchDocFromServer(ref).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const knowledgeUpdate: Record<string, unknown> = {
+              active: nextActive,
+              updatedAt: serverTimestamp(),
+            };
+            if (existingData.id !== entry.id) knowledgeUpdate.id = entry.id;
+            if (typeof existingData.title !== 'string' || existingData.title.trim().length < 1) {
+              knowledgeUpdate.title = (entry.title || 'FAQ Entry').trim().slice(0, 160) || 'FAQ Entry';
+            }
+            if (typeof existingData.category !== 'string' || existingData.category.trim().length < 1) {
+              knowledgeUpdate.category = (entry.category || 'General').trim().slice(0, 80) || 'General';
+            }
+            if (typeof existingData.visible !== 'boolean') {
+              knowledgeUpdate.visible = entry.visible !== false;
+            }
+            if (
+              typeof existingData.order !== 'number' ||
+              !Number.isInteger(existingData.order) ||
+              existingData.order < 0 ||
+              existingData.order > 1000
+            ) {
+              knowledgeUpdate.order = Math.min(1000, Math.max(0, Math.round(Number(entry.order) || 1)));
+            }
+            for (const key of Object.keys(existingData)) {
+              if (!ALLOWED_AI_KNOWLEDGE_KEYS.has(key)) {
+                knowledgeUpdate[key] = deleteField();
+              }
+            }
+            await updateDoc(ref, knowledgeUpdate);
+          }
+        });
       }
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      const validId =
-        typeof existingData.id === 'string' && isValidFirestoreId(existingData.id)
-          ? existingData.id
-          : entry.id;
-      const knowledgeUpdate: Record<string, unknown> = {
-        active: !entry.active,
-        updatedAt: serverTimestamp(),
-      };
-      if (existingData.id !== validId) knowledgeUpdate.id = validId;
-      if (typeof existingData.title !== 'string' || existingData.title.trim().length < 1) {
-        knowledgeUpdate.title = (entry.title || 'FAQ Entry').trim().slice(0, 160) || 'FAQ Entry';
-      }
-      if (typeof existingData.category !== 'string' || existingData.category.trim().length < 1) {
-        knowledgeUpdate.category = (entry.category || 'General').trim().slice(0, 80) || 'General';
-      }
-      if (typeof existingData.visible !== 'boolean') {
-        knowledgeUpdate.visible = entry.visible !== false;
-      }
-      if (
-        typeof existingData.order !== 'number' ||
-        !Number.isInteger(existingData.order) ||
-        existingData.order < 0 ||
-        existingData.order > 1000
-      ) {
-        knowledgeUpdate.order = Math.min(1000, Math.max(0, Math.round(Number(entry.order) || 1)));
-      }
-      for (const key of Object.keys(existingData)) {
-        if (!ALLOWED_AI_KNOWLEDGE_KEYS.has(key)) {
-          knowledgeUpdate[key] = deleteField();
-        }
-      }
-      await updateDoc(ref, knowledgeUpdate);
-      await logAdminActivity('toggle_active', 'ai_knowledge', entry.id, entry.title);
+
+      void logAdminActivity('toggle_active', 'ai_knowledge', entry.id, entry.title);
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -3535,14 +3663,21 @@ export function AdminLiveChatPanel({
       if (!isValidFirestoreId(entry.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'অবৈধ AI Knowledge আইডি।');
       }
-      const firestore = requireDb();
-      const ref = doc(firestore, 'ai_knowledge', entry.id);
-      const existingSnap = await fetchDocFromServer(ref);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError('not-found', 'AI Knowledge এন্ট্রিটি আর পাওয়া যায়নি।');
+      const r2Res = await r2DeleteStoreItem('ai_knowledge', entry.id);
+      applyR2CollectionEnvelope('ai_knowledge', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`ai_knowledge_delete:${entry.id}`, async () => {
+          const ref = doc(activeDb, 'ai_knowledge', entry.id);
+          const existingSnap = await fetchDocFromServer(ref).catch(() => null);
+          if (existingSnap?.exists()) {
+            await deleteDoc(ref);
+          }
+        });
       }
-      await deleteDoc(ref);
-      await logAdminActivity('delete', 'ai_knowledge', entry.id, entry.title);
+
+      void logAdminActivity('delete', 'ai_knowledge', entry.id, entry.title);
       setConfirmDeleteKnowledgeId(null);
       setFeedback({ type: 'ok', text: `Deleted AI Knowledge entry "${entry.title}".` });
     } catch (err) {
@@ -3959,6 +4094,7 @@ export function AdminAboutContactPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [aboutHeadingEn, setAboutHeadingEn] = useState(siteSettings.aboutHeadingEn || '');
   const [aboutHeadingBn, setAboutHeadingBn] = useState(siteSettings.aboutHeadingBn || '');
@@ -4074,7 +4210,7 @@ export function AdminAboutContactPanel() {
     setSaving(true);
     setFeedback(null);
     let authSession: Awaited<ReturnType<typeof ensureVerifiedAdminWriteSession>> | null = null;
-    let operation: 'CREATE' | 'UPDATE' = 'UPDATE';
+    const operation: 'CREATE' | 'UPDATE' = 'UPDATE';
     try {
       const requiredPerm =
         isSuperAdmin || hasPermission('settings_view') ? 'settings_view' : 'showrooms_manage';
@@ -4091,9 +4227,8 @@ export function AdminAboutContactPanel() {
         );
       }
 
-      const firestore = requireDb();
-      const settingsRef = doc(firestore, 'site_settings', 'main');
-      const aboutContactPayload: Record<string, unknown> = {
+      const nowIso = new Date().toISOString();
+      const aboutContactPatch: Record<string, unknown> = {
         aboutHeadingEn: aboutHeadingEn.trim().slice(0, 200),
         aboutHeadingBn: aboutHeadingBn.trim().slice(0, 200),
         aboutSubtitleEn: aboutSubtitleEn.trim().slice(0, 200),
@@ -4120,49 +4255,58 @@ export function AdminAboutContactPanel() {
         youtubeUrl: youtubeUrl.trim().slice(0, 300),
         messengerUrl: messengerUrl.trim().slice(0, 300),
         whatsappUrl: whatsappUrl.trim().slice(0, 300),
-        updatedAt: serverTimestamp(),
       };
 
-      const existingSnap = await fetchDocFromServer(settingsRef);
-      if (!existingSnap.exists()) {
-        operation = 'CREATE';
-        await setDoc(
-          settingsRef,
-          buildWhitelistedSiteSettingsPayload({
-            ...SEED_SITE_SETTINGS,
-            ...siteSettings,
-            ...aboutContactPayload,
-          } as SiteSettings)
-        );
-      } else {
-        operation = 'UPDATE';
-        const existingData = existingSnap.data() as Record<string, unknown>;
-        if (needsSiteSettingsSchemaRepair(existingData)) {
-          if (isSuperAdmin || hasPermission('settings_view')) {
-            const fullPayload = buildWhitelistedSiteSettingsPayload({
-              ...SEED_SITE_SETTINGS,
-              ...siteSettings,
-              ...aboutContactPayload,
-            } as SiteSettings);
-            for (const key of Object.keys(existingData)) {
-              if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
-                fullPayload[key] = deleteField();
-              }
-            }
-            await updateDoc(settingsRef, fullPayload);
+      const fullPayload = buildWhitelistedSiteSettingsPayload({
+        ...SEED_SITE_SETTINGS,
+        ...siteSettings,
+        ...aboutContactPatch,
+      } as SiteSettings);
+
+      const r2Res = await r2UpsertStoreItems('site_settings', {
+        ...fullPayload,
+        id: 'main',
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('site_settings', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror('about_contact_save', async () => {
+          const settingsRef = doc(activeDb, 'site_settings', 'main');
+          const existingSnap = await fetchDocFromServer(settingsRef).catch(() => null);
+          const fsPatch = {
+            ...aboutContactPatch,
+            updatedAt: serverTimestamp(),
+          };
+          if (!existingSnap?.exists()) {
+            await setDoc(settingsRef, fullPayload);
           } else {
-            await updateDoc(
-              settingsRef,
-              buildScopedSiteSettingsRepairPatch(
-                existingData,
-                aboutContactPayload,
-                { ...SEED_SITE_SETTINGS, ...siteSettings } as SiteSettings
-              )
-            );
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            if (needsSiteSettingsSchemaRepair(existingData)) {
+              if (isSuperAdmin || hasPermission('settings_view')) {
+                const repairPayload = { ...fullPayload };
+                for (const key of Object.keys(existingData)) {
+                  if (!ALLOWED_SITE_SETTINGS_DOC_KEYS.has(key)) {
+                    repairPayload[key] = deleteField();
+                  }
+                }
+                await updateDoc(settingsRef, repairPayload);
+              } else {
+                await updateDoc(
+                  settingsRef,
+                  buildScopedSiteSettingsRepairPatch(
+                    existingData,
+                    fsPatch,
+                    { ...SEED_SITE_SETTINGS, ...siteSettings } as SiteSettings
+                  )
+                );
+              }
+            } else {
+              await updateDoc(settingsRef, fsPatch);
+            }
           }
-        } else {
-          await updateDoc(settingsRef, aboutContactPayload);
-        }
+        });
       }
 
       if (siteSettings.aboutImageUrl && siteSettings.aboutImageUrl !== cleanAboutUrl) {
@@ -4180,8 +4324,8 @@ export function AdminAboutContactPanel() {
         });
       }
 
-      await logAdminActivity('update', 'site_settings', 'about_contact', 'About & Contact CMS');
-      setFeedback({ type: 'ok', text: 'About & Contact page content updated successfully.' });
+      void logAdminActivity('update', 'site_settings', 'about_contact', 'About & Contact CMS in R2');
+      setFeedback({ type: 'ok', text: 'About & Contact page content saved to Cloudflare R2.' });
     } catch (err) {
       setFeedback({
         type: 'err',

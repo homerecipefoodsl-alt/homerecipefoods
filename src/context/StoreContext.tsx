@@ -54,6 +54,18 @@ import {
 } from '../lib/firebase';
 import { fetchCollectionFromServer, fetchDocFromServer } from '../lib/adminDb';
 import {
+  fetchR2StoreSnapshot,
+  r2SyncMissingStoreData,
+  r2UpsertStoreItems,
+  tryFirestoreMirror,
+} from '../lib/r2Store';
+import {
+  timestampToMillis,
+  type R2StoreCollection,
+  type R2StoreCollectionEnvelope,
+  type R2StoreSnapshotPayload,
+} from '../../shared/r2CatalogStore';
+import {
   DEFAULT_ROLE_PERMISSIONS,
   isSuperAdminRole,
   type AccountStatus,
@@ -253,6 +265,11 @@ interface StoreContextValue {
   cmsSyncError: string | null;
   refreshingStoreData: boolean;
   refreshStoreData: () => Promise<void>;
+  refreshR2Store: () => Promise<R2StoreSnapshotPayload | null>;
+  applyR2CollectionEnvelope: (
+    collectionName: R2StoreCollection,
+    envelope: R2StoreCollectionEnvelope
+  ) => void;
 
   // Auth & RBAC state
   user: User | null;
@@ -326,6 +343,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [dbSeoSettings, setDbSeoSettings] = useState<SeoSettings | null>(null);
   const [dbAiKnowledge, setDbAiKnowledge] = useState<AiKnowledgeEntry[]>([]);
   const [dbMediaItems, setDbMediaItems] = useState<MediaItem[]>([]);
+  const [r2Snapshot, setR2Snapshot] = useState<R2StoreSnapshotPayload | null>(null);
+  const [r2Loaded, setR2Loaded] = useState(false);
 
   const [loading, setLoading] = useState(isFirebaseConfigured);
   const [productsLoading, setProductsLoading] = useState(isFirebaseConfigured);
@@ -500,7 +519,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           };
         }
 
-        // Primary Authority: /admins/{uid}
+        const rbacDisabledOrMismatched =
+          rbacDocData !== null &&
+          ((typeof rbacDocData.email === 'string' &&
+            rbacDocData.email.trim() !== '' &&
+            rbacDocData.email.trim().toLowerCase() !== emailLower) ||
+            rbacDocData.status === 'disabled' ||
+            rbacDocData.status === 'suspended');
+
+        if (rbacDisabledOrMismatched) {
+          return {
+            role: 'customer',
+            permissions: [],
+            status: rbacDocData?.status === 'suspended' ? 'suspended' : 'disabled',
+            docMissing: false,
+          };
+        }
+
+        // Primary Authority: /admins/{uid} (with safe fallback to active /rbac_roles/{email} if incomplete)
         if (adminDocData) {
           const docEmail =
             typeof adminDocData.email === 'string'
@@ -519,11 +555,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             adminDocData.isActive === false ||
             adminDocData.status === 'disabled' ||
             adminDocData.status === 'suspended';
-          const isExplicitlyActive =
-            adminDocData.active === true ||
-            adminDocData.isActive === true ||
-            adminDocData.status === 'active';
-          if (isExplicitlyInactive || !isExplicitlyActive) {
+          if (isExplicitlyInactive) {
             return {
               role: 'customer',
               permissions: [],
@@ -531,7 +563,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               docMissing: false,
             };
           }
-          if (!isValidStaffRoleValue(adminDocData.role)) {
+          const isExplicitlyActive =
+            adminDocData.active === true ||
+            adminDocData.isActive === true ||
+            adminDocData.status === 'active';
+          if (isExplicitlyActive && isValidStaffRoleValue(adminDocData.role)) {
+            return {
+              role: adminDocData.role,
+              permissions: Array.isArray(adminDocData.permissions)
+                ? adminDocData.permissions
+                : rbacDocData && Array.isArray(rbacDocData.permissions)
+                ? rbacDocData.permissions
+                : DEFAULT_ROLE_PERMISSIONS[adminDocData.role] ?? [],
+              status: 'active',
+              docMissing: false,
+            };
+          }
+          // Fall through to rbac_roles if admins/{uid} is not explicitly disabled yet lacks role/active
+          if (!rbacDocData) {
             return {
               role: 'customer',
               permissions: [],
@@ -539,43 +588,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               docMissing: false,
             };
           }
-          return {
-            role: adminDocData.role,
-            permissions: Array.isArray(adminDocData.permissions)
-              ? adminDocData.permissions
-              : DEFAULT_ROLE_PERMISSIONS[adminDocData.role] ?? [],
-            status: 'active',
-            docMissing: false,
-          };
         }
 
-        // Fallback Authority: /rbac_roles/{email} ONLY if /admins/{uid} does not exist
+        // Fallback Authority: /rbac_roles/{email}
         if (rbacDocData) {
-          const rbacEmail =
-            typeof rbacDocData.email === 'string'
-              ? rbacDocData.email.trim().toLowerCase()
-              : '';
-          if (rbacEmail && rbacEmail !== emailLower) {
-            return {
-              role: 'customer',
-              permissions: [],
-              status: 'disabled',
-              docMissing: false,
-            };
-          }
-          if (rbacDocData.status !== 'active') {
+          if (rbacDocData.status !== 'active' || !isValidStaffRoleValue(rbacDocData.role)) {
             return {
               role: 'customer',
               permissions: [],
               status: rbacDocData.status === 'suspended' ? 'suspended' : 'disabled',
-              docMissing: false,
-            };
-          }
-          if (!isValidStaffRoleValue(rbacDocData.role)) {
-            return {
-              role: 'customer',
-              permissions: [],
-              status: 'disabled',
               docMissing: false,
             };
           }
@@ -607,27 +628,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         let rbacSnapDataCache: RbacRoleEntry | null = null;
         let userStatusCache: AccountStatus = 'active';
 
-        // 1. Read Primary Authority: admins/{uid}
-        try {
-          const adminSnap = await fetchDocFromServer(adminRef);
-          if (adminSnap.exists()) {
-            adminSnapDataCache = adminSnap.data() as AdminRecord;
-          }
-        } catch {
-          // Will inspect fallback or fail closed cleanly
-        }
-
-        // 2. Fallback read: rbac_roles/{email} only if admins/{uid} does not exist
-        if (!adminSnapDataCache) {
-          try {
-            const activeRbacSnap = await fetchDocFromServer(rbacRef);
-            if (activeRbacSnap.exists()) {
-              rbacSnapDataCache = activeRbacSnap.data() as RbacRoleEntry;
-            }
-          } catch {
-            // Fails closed cleanly
-          }
-        }
+        // 1. Read Primary Authority admins/{uid} and fallback rbac_roles/{email} in parallel
+        await Promise.all([
+          fetchDocFromServer(adminRef)
+            .then((snap) => {
+              if (snap.exists()) {
+                adminSnapDataCache = snap.data() as AdminRecord;
+              }
+            })
+            .catch(() => undefined),
+          fetchDocFromServer(rbacRef)
+            .then((snap) => {
+              if (snap.exists()) {
+                rbacSnapDataCache = snap.data() as RbacRoleEntry;
+              }
+            })
+            .catch(() => undefined),
+        ]);
 
         // 3. Check user profile status (never promotes role; only tracks account suspension/profile)
         try {
@@ -1028,14 +1045,55 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  const applyR2CollectionEnvelope = useCallback(
+    (collectionName: R2StoreCollection, envelope: R2StoreCollectionEnvelope) => {
+      setR2Snapshot((prev) => {
+        const nextCollections = {
+          ...(prev?.collections || {}),
+          [collectionName]: envelope,
+        } as Record<R2StoreCollection, R2StoreCollectionEnvelope>;
+        return {
+          ok: true,
+          updatedAt: envelope.updatedAt || prev?.updatedAt || new Date().toISOString(),
+          collections: nextCollections,
+        };
+      });
+      setR2Loaded(true);
+    },
+    []
+  );
+
+  const refreshR2Store = useCallback(async (): Promise<R2StoreSnapshotPayload | null> => {
+    try {
+      const snap = await fetchR2StoreSnapshot();
+      if (snap) {
+        setR2Snapshot(snap);
+        setLoading(false);
+        setProductsLoading(false);
+        setShowroomsLoading(false);
+      }
+      return snap;
+    } finally {
+      setR2Loaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshR2Store();
+  }, [refreshR2Store]);
+
   const refreshStoreData = useCallback(async () => {
-    if (!isFirebaseConfigured || !db) return;
-    const activeDb = db;
     setRefreshingStoreData(true);
     setCmsSyncError(null);
     const failedCollections: string[] = [];
 
     try {
+      const r2Promise = refreshR2Store();
+      if (!isFirebaseConfigured || !db) {
+        await r2Promise;
+        return;
+      }
+      const activeDb = db;
       const results = await Promise.allSettled([
         fetchCollectionFromServer(query(collection(activeDb, 'categories'), orderBy('order', 'asc'))),
         fetchCollectionFromServer(query(collection(activeDb, 'occasions'), orderBy('order', 'asc'))),
@@ -1049,6 +1107,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         fetchCollectionFromServer(collection(activeDb, 'ai_knowledge')),
         fetchCollectionFromServer(collection(activeDb, 'media')),
       ]);
+
+      const r2Snap = await r2Promise;
 
       const [
         catsRes,
@@ -1069,7 +1129,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setDbCategories(
           catsRes.value.docs.map((d) => ({ ...(d.data() as Category), id: d.id }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.categories?.updatedAt) {
         failedCollections.push('categories');
       }
 
@@ -1077,7 +1137,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setDbOccasions(
           occsRes.value.docs.map((d) => ({ ...(d.data() as Occasion), id: d.id }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.occasions?.updatedAt) {
         failedCollections.push('occasions');
       }
 
@@ -1086,7 +1146,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setDbProducts(
           prodsRes.value.docs.map((d) => ({ ...(d.data() as Product), id: d.id }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.products?.updatedAt) {
         failedCollections.push('products');
       }
 
@@ -1095,7 +1155,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setDbShowrooms(
           showroomsRes.value.docs.map((d) => ({ ...(d.data() as Showroom), id: d.id }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.showrooms?.updatedAt) {
         failedCollections.push('showrooms');
       }
 
@@ -1107,7 +1167,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             .filter((d) => d.id !== 'daily')
             .map((d) => ({ id: d.id, ...(d.data() as Omit<GreetingItem, 'id'>) }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.greetings?.updatedAt) {
         failedCollections.push('greetings');
       }
 
@@ -1115,7 +1175,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setDbSettings(
           settingsRes.value.exists() ? (settingsRes.value.data() as SiteSettings) : null
         );
-      } else {
+      } else if (!r2Snap?.collections?.site_settings?.updatedAt) {
         failedCollections.push('site_settings');
       }
 
@@ -1123,7 +1183,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setDbHeroBanners(
           bannersRes.value.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<HeroSlide, 'id'>) }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.hero_banners?.updatedAt) {
         failedCollections.push('hero_banners');
       }
 
@@ -1134,13 +1194,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...(d.data() as Omit<HomepageSection, 'id'>),
           }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.homepage_sections?.updatedAt) {
         failedCollections.push('homepage_sections');
       }
 
       if (seoRes.status === 'fulfilled') {
         setDbSeoSettings(seoRes.value.exists() ? (seoRes.value.data() as SeoSettings) : null);
-      } else {
+      } else if (!r2Snap?.collections?.seo_settings?.updatedAt) {
         failedCollections.push('seo_settings');
       }
 
@@ -1151,7 +1211,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...(d.data() as Omit<AiKnowledgeEntry, 'id'>),
           }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.ai_knowledge?.updatedAt) {
         failedCollections.push('ai_knowledge');
       }
 
@@ -1162,11 +1222,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...(d.data() as Omit<MediaItem, 'id'>),
           }))
         );
-      } else {
+      } else if (!r2Snap?.collections?.media?.updatedAt) {
         failedCollections.push('media');
       }
 
-      if (failedCollections.length > 0) {
+      if (failedCollections.length > 0 && !r2Snap) {
         setCmsSyncError(
           `সার্ভার থেকে কিছু ডাটা রিফ্রেশ করা যায়নি (${failedCollections.join(', ')})।`
         );
@@ -1174,17 +1234,157 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setRefreshingStoreData(false);
     }
-  }, []);
+  }, [refreshR2Store]);
+
+  const mergeWithR2Envelope = useCallback(
+    <T extends { id: string; updatedAt?: unknown }>(
+      fsItems: T[] | null | undefined,
+      colName: R2StoreCollection
+    ): T[] | null => {
+      const env = r2Snapshot?.collections?.[colName];
+      const hasR2Items = Boolean(env && Object.keys(env.items).length > 0);
+      const hasR2Tombstones = Boolean(env && Object.keys(env.tombstones).length > 0);
+
+      if (!env || (!hasR2Items && !hasR2Tombstones)) {
+        return fsItems ?? null;
+      }
+
+      const merged = new Map<string, T>();
+      const tombstones = env.tombstones || {};
+
+      for (const fsItem of fsItems ?? []) {
+        const deletedAt = tombstones[fsItem.id];
+        if (deletedAt) {
+          const fsUpdatedMs = timestampToMillis(fsItem.updatedAt);
+          const delMs = timestampToMillis(deletedAt);
+          if (delMs >= fsUpdatedMs) {
+            continue;
+          }
+        }
+        merged.set(fsItem.id, fsItem);
+      }
+
+      for (const [id, rawR2Item] of Object.entries(env.items)) {
+        const r2Item = { ...(rawR2Item as unknown as T), id };
+        const existingFs = merged.get(id);
+        if (!existingFs) {
+          merged.set(id, r2Item);
+          continue;
+        }
+        const r2Ms = timestampToMillis(r2Item.updatedAt);
+        const fsMs = timestampToMillis(existingFs.updatedAt);
+        if (r2Ms >= fsMs) {
+          merged.set(id, r2Item);
+        }
+      }
+
+      return Array.from(merged.values());
+    },
+    [r2Snapshot]
+  );
+
+  const mergedDbCategories = useMemo(
+    () => mergeWithR2Envelope(dbCategories, 'categories'),
+    [dbCategories, mergeWithR2Envelope]
+  );
+  const mergedDbOccasions = useMemo(
+    () => mergeWithR2Envelope(dbOccasions, 'occasions'),
+    [dbOccasions, mergeWithR2Envelope]
+  );
+  const mergedDbProducts = useMemo(
+    () => mergeWithR2Envelope(dbProducts, 'products'),
+    [dbProducts, mergeWithR2Envelope]
+  );
+  const mergedDbShowrooms = useMemo(
+    () => mergeWithR2Envelope(dbShowrooms, 'showrooms'),
+    [dbShowrooms, mergeWithR2Envelope]
+  );
+  const mergedDbHeroBanners = useMemo(
+    () => mergeWithR2Envelope(dbHeroBanners, 'hero_banners'),
+    [dbHeroBanners, mergeWithR2Envelope]
+  );
+  const mergedDbHomepageSections = useMemo(
+    () => mergeWithR2Envelope(dbHomepageSections, 'homepage_sections'),
+    [dbHomepageSections, mergeWithR2Envelope]
+  );
+  const mergedDbGreetingItems = useMemo(() => {
+    const r2Items = r2Snapshot?.collections?.greetings?.items || {};
+    const filteredEnv: R2StoreCollectionEnvelope | undefined = r2Snapshot?.collections?.greetings
+      ? {
+          ...r2Snapshot.collections.greetings,
+          items: Object.fromEntries(
+            Object.entries(r2Items).filter(([id]) => id !== 'daily')
+          ),
+        }
+      : undefined;
+    if (!filteredEnv) return dbGreetingItems;
+    const merged = new Map<string, GreetingItem>();
+    const tombstones = filteredEnv.tombstones || {};
+    for (const item of dbGreetingItems) {
+      const delAt = tombstones[item.id];
+      if (delAt && timestampToMillis(delAt) >= timestampToMillis(item.updatedAt)) continue;
+      merged.set(item.id, item);
+    }
+    for (const [id, rawItem] of Object.entries(filteredEnv.items)) {
+      const r2Item = { ...(rawItem as unknown as GreetingItem), id };
+      const fsItem = merged.get(id);
+      if (!fsItem || timestampToMillis(r2Item.updatedAt) >= timestampToMillis(fsItem.updatedAt)) {
+        merged.set(id, r2Item);
+      }
+    }
+    return Array.from(merged.values());
+  }, [dbGreetingItems, r2Snapshot]);
+  const mergedDbGreeting = useMemo<GreetingConfig | null>(() => {
+    const r2Daily = r2Snapshot?.collections?.greetings?.items?.daily as
+      | (GreetingConfig & { updatedAt?: unknown })
+      | undefined;
+    if (!r2Daily) return dbGreeting;
+    if (!dbGreeting) return r2Daily;
+    return timestampToMillis(r2Daily.updatedAt) >=
+      timestampToMillis((dbGreeting as { updatedAt?: unknown }).updatedAt)
+      ? r2Daily
+      : dbGreeting;
+  }, [dbGreeting, r2Snapshot]);
+  const mergedDbSettings = useMemo<SiteSettings | null>(() => {
+    const r2Main = r2Snapshot?.collections?.site_settings?.items?.main as
+      | (SiteSettings & { updatedAt?: unknown })
+      | undefined;
+    if (!r2Main) return dbSettings;
+    if (!dbSettings) return r2Main;
+    return timestampToMillis(r2Main.updatedAt) >=
+      timestampToMillis((dbSettings as { updatedAt?: unknown }).updatedAt)
+      ? r2Main
+      : dbSettings;
+  }, [dbSettings, r2Snapshot]);
+  const mergedDbSeoSettings = useMemo<SeoSettings | null>(() => {
+    const r2Main = r2Snapshot?.collections?.seo_settings?.items?.main as
+      | (SeoSettings & { updatedAt?: unknown })
+      | undefined;
+    if (!r2Main) return dbSeoSettings;
+    if (!dbSeoSettings) return r2Main;
+    return timestampToMillis(r2Main.updatedAt) >=
+      timestampToMillis((dbSeoSettings as { updatedAt?: unknown }).updatedAt)
+      ? r2Main
+      : dbSeoSettings;
+  }, [dbSeoSettings, r2Snapshot]);
+  const mergedDbAiKnowledge = useMemo(
+    () => mergeWithR2Envelope(dbAiKnowledge, 'ai_knowledge') ?? [],
+    [dbAiKnowledge, mergeWithR2Envelope]
+  );
+  const mergedDbMediaItems = useMemo(
+    () => mergeWithR2Envelope(dbMediaItems, 'media') ?? [],
+    [dbMediaItems, mergeWithR2Envelope]
+  );
 
   const firestoreEmpty = useMemo(() => {
     return (
       isFirebaseConfigured &&
-      dbCategories !== null &&
-      dbProducts !== null &&
-      dbCategories.length === 0 &&
-      dbProducts.length === 0
+      mergedDbCategories !== null &&
+      mergedDbProducts !== null &&
+      mergedDbCategories.length === 0 &&
+      mergedDbProducts.length === 0
     );
-  }, [dbCategories, dbProducts]);
+  }, [mergedDbCategories, mergedDbProducts]);
 
   const [languageOverride, setLanguageOverride] = useState<DisplayLanguage | null>(null);
   const [masterImportRunning, setMasterImportRunning] = useState(false);
@@ -1194,8 +1394,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const allCategories = useMemo(() => {
     const seedList = [...SEED_CATEGORIES, MAHALLABIA_CATEGORY];
-    if (!dbCategories || dbCategories.length === 0) return seedList;
-    return dbCategories
+    if (!mergedDbCategories || mergedDbCategories.length === 0) return seedList;
+    return mergedDbCategories
       .map((docItem) => {
         const seed = seedList.find(
           (s) => s.id === docItem.id || s.slug === docItem.slug
@@ -1217,7 +1417,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         } as Category;
       })
       .sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
-  }, [dbCategories]);
+  }, [mergedDbCategories]);
 
   const categories = useMemo(
     () =>
@@ -1228,8 +1428,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const allOccasions = useMemo(() => {
-    if (!dbOccasions || dbOccasions.length === 0) return SEED_OCCASIONS;
-    return dbOccasions
+    if (!mergedDbOccasions || mergedDbOccasions.length === 0) return SEED_OCCASIONS;
+    return mergedDbOccasions
       .map((docItem) => {
         const seed = SEED_OCCASIONS.find(
           (s) => s.id === docItem.id || s.slug === docItem.slug
@@ -1250,7 +1450,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         } as Occasion;
       })
       .sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
-  }, [dbOccasions]);
+  }, [mergedDbOccasions]);
 
   const occasions = useMemo(
     () => allOccasions.filter((o) => o.visible !== false && !o.deleted),
@@ -1261,8 +1461,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const safeStr = (val: unknown): string =>
       typeof val === 'string' ? val.trim() : val != null ? String(val).trim() : '';
 
-    if (productsError && !dbProducts) return [];
-    if (!dbProducts || dbProducts.length === 0) {
+    if (productsError && (!mergedDbProducts || mergedDbProducts.length === 0)) return [];
+    if (!mergedDbProducts || mergedDbProducts.length === 0) {
       if (isFirebaseConfigured) return [];
       return SEED_PRODUCTS.map((seed) => {
         const studioPhotos = getCatalogStudioPhotos({
@@ -1279,7 +1479,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         };
       });
     }
-    return dbProducts
+    return mergedDbProducts
       .map((docItem) => {
         const docCategory = safeStr(docItem.category || docItem.categorySlug);
         const seed = SEED_PRODUCTS.find(
@@ -1423,7 +1623,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         } as Product;
       })
       .sort((a, b) => (a.display_order ?? 999) - (b.display_order ?? 999));
-  }, [dbProducts, productsError, allCategories]);
+  }, [mergedDbProducts, productsError, allCategories]);
 
   const products = useMemo(
     () =>
@@ -1439,13 +1639,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const legacyDemoShowrooms = useMemo(() => {
-    if (!dbShowrooms || dbShowrooms.length === 0) return [];
-    return dbShowrooms.filter((docItem) => isDemoOrDummyShowroom(docItem));
-  }, [dbShowrooms]);
+    if (!mergedDbShowrooms || mergedDbShowrooms.length === 0) return [];
+    return mergedDbShowrooms.filter((docItem) => isDemoOrDummyShowroom(docItem));
+  }, [mergedDbShowrooms]);
 
   const firestoreShowrooms = useMemo(() => {
-    if (!dbShowrooms || dbShowrooms.length === 0) return [];
-    return dbShowrooms
+    if (!mergedDbShowrooms || mergedDbShowrooms.length === 0) return [];
+    return mergedDbShowrooms
       .filter((docItem) => !isDemoOrDummyShowroom(docItem))
       .map((docItem) => {
         return {
@@ -1471,11 +1671,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         } as Showroom;
       })
       .sort((a, b) => (a.display_order ?? 99) - (b.display_order ?? 99));
-  }, [dbShowrooms]);
+  }, [mergedDbShowrooms]);
 
   const allShowrooms = useMemo(() => {
     const mergedMap = new Map<string, Showroom>();
     CANONICAL_OUTLET_SHOWROOMS.forEach((outlet) => mergedMap.set(outlet.id, outlet));
+    const showroomTombstones = r2Snapshot?.collections?.showrooms?.tombstones || {};
+    for (const id of Object.keys(showroomTombstones)) {
+      mergedMap.delete(id);
+    }
     firestoreShowrooms.forEach((fsSr) => {
       const base = mergedMap.get(fsSr.id);
       mergedMap.set(fsSr.id, base ? { ...base, ...fsSr } : fsSr);
@@ -1483,7 +1687,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return Array.from(mergedMap.values()).sort(
       (a, b) => (a.display_order ?? 99) - (b.display_order ?? 99)
     );
-  }, [firestoreShowrooms]);
+  }, [firestoreShowrooms, r2Snapshot]);
 
   const showrooms = useMemo(
     () =>
@@ -1494,38 +1698,50 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const greeting = useMemo<GreetingConfig>(() => {
-    if (!dbGreeting) return SEED_GREETING;
+    if (!mergedDbGreeting) return SEED_GREETING;
     return {
       ...SEED_GREETING,
-      ...dbGreeting,
+      ...mergedDbGreeting,
       greetingTextEn:
-        dbGreeting.greetingTextEn || dbGreeting.greeting_en || SEED_GREETING.greetingTextEn,
+        mergedDbGreeting.greetingTextEn ||
+        mergedDbGreeting.greeting_en ||
+        SEED_GREETING.greetingTextEn,
       greeting_bn:
-        dbGreeting.greeting_bn || dbGreeting.greetingText || SEED_GREETING.greeting_bn,
+        mergedDbGreeting.greeting_bn ||
+        mergedDbGreeting.greetingText ||
+        SEED_GREETING.greeting_bn,
       greeting_en:
-        dbGreeting.greeting_en || dbGreeting.greetingTextEn || SEED_GREETING.greeting_en,
+        mergedDbGreeting.greeting_en ||
+        mergedDbGreeting.greetingTextEn ||
+        SEED_GREETING.greeting_en,
       dailyMessageEn:
-        dbGreeting.dailyMessageEn || dbGreeting.message_en || SEED_GREETING.dailyMessageEn,
+        mergedDbGreeting.dailyMessageEn ||
+        mergedDbGreeting.message_en ||
+        SEED_GREETING.dailyMessageEn,
       message_bn:
-        dbGreeting.message_bn || dbGreeting.dailyMessage || SEED_GREETING.message_bn,
+        mergedDbGreeting.message_bn ||
+        mergedDbGreeting.dailyMessage ||
+        SEED_GREETING.message_bn,
       message_en:
-        dbGreeting.message_en || dbGreeting.dailyMessageEn || SEED_GREETING.message_en,
+        mergedDbGreeting.message_en ||
+        mergedDbGreeting.dailyMessageEn ||
+        SEED_GREETING.message_en,
       specialMessageEn:
-        dbGreeting.specialMessageEn ||
-        dbGreeting.special_message_en ||
+        mergedDbGreeting.specialMessageEn ||
+        mergedDbGreeting.special_message_en ||
         SEED_GREETING.specialMessageEn,
       announcementEn:
-        dbGreeting.announcementEn ||
-        dbGreeting.announcement_en ||
+        mergedDbGreeting.announcementEn ||
+        mergedDbGreeting.announcement_en ||
         SEED_GREETING.announcementEn,
     };
-  }, [dbGreeting]);
+  }, [mergedDbGreeting]);
 
   const allGreetingItems = useMemo(() => {
-    return [...dbGreetingItems].sort(
+    return [...mergedDbGreetingItems].sort(
       (a, b) => (a.display_order ?? 99) - (b.display_order ?? 99)
     );
-  }, [dbGreetingItems]);
+  }, [mergedDbGreetingItems]);
 
   const greetingItems = useMemo(() => {
     return allGreetingItems.filter(
@@ -1538,7 +1754,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [allGreetingItems]);
 
   const siteSettings = useMemo(() => {
-    const merged = { ...SEED_SITE_SETTINGS, ...(dbSettings ?? {}) };
+    const merged = { ...SEED_SITE_SETTINGS, ...(mergedDbSettings ?? {}) };
     merged.heroSlides = (merged.heroSlides || SEED_SITE_SETTINGS.heroSlides).map(
       (slide, idx) => {
         const seedSlide =
@@ -1552,15 +1768,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       }
     );
     return merged;
-  }, [dbSettings]);
+  }, [mergedDbSettings]);
 
   const allHeroBanners = useMemo(() => {
     const source =
-      dbHeroBanners && dbHeroBanners.length > 0
-        ? dbHeroBanners
+      mergedDbHeroBanners && mergedDbHeroBanners.length > 0
+        ? mergedDbHeroBanners
         : siteSettings.heroSlides;
     return [...source].sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
-  }, [dbHeroBanners, siteSettings.heroSlides]);
+  }, [mergedDbHeroBanners, siteSettings.heroSlides]);
 
   const heroBanners = useMemo(() => {
     const active = allHeroBanners.filter(
@@ -1575,16 +1791,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [allHeroBanners, siteSettings.heroSlides]);
 
   const allHomepageSections = useMemo(() => {
-    if (!dbHomepageSections || dbHomepageSections.length === 0) {
+    if (!mergedDbHomepageSections || mergedDbHomepageSections.length === 0) {
       return SEED_HOMEPAGE_SECTIONS;
     }
     const mergedMap = new Map<string, HomepageSection>();
     SEED_HOMEPAGE_SECTIONS.forEach((sec) => mergedMap.set(sec.sectionKey, sec));
-    dbHomepageSections.forEach((sec) => mergedMap.set(sec.sectionKey, sec));
+    mergedDbHomepageSections.forEach((sec) => mergedMap.set(sec.sectionKey, sec));
     return Array.from(mergedMap.values()).sort(
       (a, b) => (a.display_order ?? 99) - (b.display_order ?? 99)
     );
-  }, [dbHomepageSections]);
+  }, [mergedDbHomepageSections]);
 
   const homepageSections = useMemo(
     () => allHomepageSections.filter((s) => s.enabled !== false && s.visible !== false),
@@ -1592,23 +1808,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const seoSettings = useMemo<SeoSettings>(() => {
-    return { ...SEED_SEO_SETTINGS, ...(dbSeoSettings ?? {}) };
-  }, [dbSeoSettings]);
+    return { ...SEED_SEO_SETTINGS, ...(mergedDbSeoSettings ?? {}) };
+  }, [mergedDbSeoSettings]);
 
   const allAiKnowledge = useMemo(() => {
-    return [...dbAiKnowledge].sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
-  }, [dbAiKnowledge]);
+    return [...mergedDbAiKnowledge].sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
+  }, [mergedDbAiKnowledge]);
 
   const aiKnowledge = useMemo(
     () => allAiKnowledge.filter((k) => !k.deleted && k.active !== false && k.visible !== false),
     [allAiKnowledge]
   );
 
-  const allMediaItems = useMemo(() => dbMediaItems, [dbMediaItems]);
+  const allMediaItems = useMemo(() => mergedDbMediaItems, [mergedDbMediaItems]);
 
   const mediaItems = useMemo(
-    () => dbMediaItems.filter((m) => !m.deleted),
-    [dbMediaItems]
+    () => mergedDbMediaItems.filter((m) => !m.deleted),
+    [mergedDbMediaItems]
   );
 
   // Sync global SEO & Favicon dynamically from Firestore
@@ -2160,7 +2376,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   const masterImportStats = useMemo(() => {
-    const sourceProducts = isFirebaseConfigured ? dbProducts ?? [] : allProducts;
+    const sourceProducts = isFirebaseConfigured ? mergedDbProducts ?? [] : allProducts;
     const syncedCount = PRODUCT_MASTER_LIST.filter((item) =>
       sourceProducts.some((p) => {
         if (p.id === item.id || p.masterKey === item.masterKey) return true;
@@ -2184,7 +2400,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         (!p.images || p.images.length === 0)
     ).length;
 
-    const unsyncedStudioPhotoCount = (dbProducts ?? []).filter((p) => {
+    const unsyncedStudioPhotoCount = (mergedDbProducts ?? []).filter((p) => {
       if (p.deleted || p.imageKey === 'no-photo') return false;
       const hasDocImage =
         Boolean(typeof p.imageUrl === 'string' && p.imageUrl.trim()) ||
@@ -2207,11 +2423,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       missingImageCount,
       unsyncedStudioPhotoCount,
     };
-  }, [dbProducts, allProducts, allCategories]);
+  }, [mergedDbProducts, allProducts, allCategories]);
 
-  // Duplicate-safe & Idempotent Admin-only Product Master List Import
+  // Duplicate-safe & Idempotent Admin-only Product Master List Import (R2 Primary + Best-Effort Firestore Mirror)
   const importProductMasterList = useCallback(async (): Promise<MasterImportSummary> => {
-    if (!db) throw new Error('Firestore not configured');
     if (!isAdmin || !hasPermission('products_add')) {
       throw new Error('Admin permission required to import product master list.');
     }
@@ -2228,16 +2443,26 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setMasterImportRunning(true);
     try {
       const firestore = db;
-      const now = serverTimestamp();
+      const nowIso = new Date().toISOString();
 
-      // 1. Inspect live categories without overwriting any existing category
-      const catSnap = await fetchCollectionFromServer(collection(firestore, 'categories'));
-      const existingCategories: Category[] = [];
+      // 1. Inspect existing categories (merged R2 + Firestore) without overwriting existing categories
+      const existingCategories: Category[] = [...allCategories];
+      if (firestore) {
+        try {
+          const catSnap = await fetchCollectionFromServer(collection(firestore, 'categories'));
+          catSnap.docs.forEach((d) => {
+            if (!existingCategories.some((c) => c.id === d.id)) {
+              existingCategories.push({ ...(d.data() as Category), id: d.id });
+            }
+          });
+        } catch {
+          // Proceed with merged R2 categories
+        }
+      }
+
       const existingCategorySlugs = new Set<string>();
       const existingCategoryByNormName = new Map<string, Category>();
-      catSnap.docs.forEach((d) => {
-        const c = { ...(d.data() as Category), id: d.id };
-        existingCategories.push(c);
+      existingCategories.forEach((c) => {
         if (c.slug) {
           existingCategorySlugs.add(c.slug);
           existingCategoryByNormName.set(normalizeMasterText(c.slug), c);
@@ -2248,7 +2473,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         if (c.name_en) existingCategoryByNormName.set(normalizeMasterText(c.name_en), c);
       });
 
-      // Also index known category aliases against any matching live Firestore category
       for (const def of MASTER_CATEGORY_DEFINITIONS) {
         const matchedLive =
           existingCategoryByNormName.get(normalizeMasterText(def.slug)) ||
@@ -2294,8 +2518,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 ...cat,
                 visible: true,
                 deleted: false,
-                createdAt: now,
-                updatedAt: now,
+                createdAt: nowIso,
+                updatedAt: nowIso,
               },
             });
             existingCategories.push(cat);
@@ -2312,18 +2536,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // 2. Inspect ALL existing products in Firestore before writing
-      const prodSnap = await fetchCollectionFromServer(collection(firestore, 'products'));
-      const existingProductCount = prodSnap.size;
+      // 2. Inspect ALL existing products (R2 + Firestore) before writing
+      const existingProductsList: Product[] = [...allProducts];
+      if (firestore) {
+        try {
+          const prodSnap = await fetchCollectionFromServer(collection(firestore, 'products'));
+          prodSnap.docs.forEach((d) => {
+            if (!existingProductsList.some((p) => p.id === d.id)) {
+              existingProductsList.push({ ...(d.data() as Product), id: d.id });
+            }
+          });
+        } catch {
+          // Proceed with merged R2 products
+        }
+      }
+
+      const existingProductCount = existingProductsList.length;
       const existingIds = new Set<string>();
       const existingSlugs = new Set<string>();
       const existingMasterKeys = new Set<string>();
       const existingMatchKeys = new Set<string>();
 
-      prodSnap.docs.forEach((d) => {
-        const p = d.data() as Product;
-        existingIds.add(d.id);
-        if (p.id) existingIds.add(p.id);
+      existingProductsList.forEach((p) => {
+        existingIds.add(p.id);
         if (p.slug) existingSlugs.add(p.slug);
         if (p.masterKey) existingMasterKeys.add(p.masterKey);
         const resolvedCatSlug =
@@ -2439,26 +2674,55 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             display_order: item.displayOrder,
             createdBy: activeAuthUser.uid,
             updatedBy: activeAuthUser.uid,
-            createdAt: now,
-            updatedAt: now,
+            createdAt: nowIso,
+            updatedAt: nowIso,
           },
         });
       }
 
-      // 3. Commit missing categories + missing products in safe chunked batches
-      const BATCH_CHUNK_SIZE = 100;
-      const allOps: Array<{ col: 'categories' | 'products'; id: string; data: Record<string, unknown> }> = [
-        ...categoryWrites.map((w) => ({ col: 'categories' as const, ...w })),
-        ...productWrites.map((w) => ({ col: 'products' as const, ...w })),
-      ];
+      // 3. Commit missing categories + products to Cloudflare R2 PRIMARY
+      if (categoryWrites.length > 0) {
+        const catRes = await r2UpsertStoreItems(
+          'categories',
+          categoryWrites.map((w) => w.data)
+        );
+        applyR2CollectionEnvelope('categories', catRes.envelope);
+      }
+      if (productWrites.length > 0) {
+        const prodRes = await r2UpsertStoreItems(
+          'products',
+          productWrites.map((w) => w.data)
+        );
+        applyR2CollectionEnvelope('products', prodRes.envelope);
+      }
 
-      for (let i = 0; i < allOps.length; i += BATCH_CHUNK_SIZE) {
-        const chunk = allOps.slice(i, i + BATCH_CHUNK_SIZE);
-        const batch = writeBatch(firestore);
-        for (const op of chunk) {
-          batch.set(doc(firestore, op.col, op.id), op.data);
-        }
-        await batch.commit();
+      // 4. Best-effort Firestore mirror (never fails if Firestore hits AI SHARED QUOTA or rules)
+      if (firestore && (categoryWrites.length > 0 || productWrites.length > 0)) {
+        const nowFs = serverTimestamp();
+        const BATCH_CHUNK_SIZE = 100;
+        const allOps: Array<{ col: 'categories' | 'products'; id: string; data: Record<string, unknown> }> = [
+          ...categoryWrites.map((w) => ({
+            col: 'categories' as const,
+            id: w.id,
+            data: { ...w.data, createdAt: nowFs, updatedAt: nowFs },
+          })),
+          ...productWrites.map((w) => ({
+            col: 'products' as const,
+            id: w.id,
+            data: { ...w.data, createdAt: nowFs, updatedAt: nowFs },
+          })),
+        ];
+
+        void tryFirestoreMirror('master_import', async () => {
+          for (let i = 0; i < allOps.length; i += BATCH_CHUNK_SIZE) {
+            const chunk = allOps.slice(i, i + BATCH_CHUNK_SIZE);
+            const batch = writeBatch(firestore);
+            for (const op of chunk) {
+              batch.set(doc(firestore, op.col, op.id), op.data);
+            }
+            await batch.commit();
+          }
+        });
       }
 
       const summary: MasterImportSummary = {
@@ -2476,26 +2740,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           'products',
           'product_master_list',
           'Product Master List Sync',
-          `Added ${productWrites.length} products and ${categoriesCreated} categories; skipped ${skippedExistingCount} existing.`
+          `Added ${productWrites.length} products and ${categoriesCreated} categories to R2; skipped ${skippedExistingCount} existing.`
         );
       }
 
       return summary;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'products/master_import');
-      throw err;
     } finally {
       masterSyncInFlightRef.current = false;
       setMasterImportRunning(false);
     }
-  }, [hasPermission, isAdmin, logAdminActivity]);
+  }, [allCategories, allProducts, applyR2CollectionEnvelope, hasPermission, isAdmin, logAdminActivity]);
 
-  // Non-destructive Admin sync: populates studio photos ONLY on live docs that still have zero images and were not intentionally cleared
+  // Non-destructive Admin sync: populates studio photos ONLY on items that still have zero images and were not intentionally cleared
   const assignMissingStudioPhotos = useCallback(async (): Promise<{
     updatedCount: number;
     skippedCount: number;
   }> => {
-    if (!db) throw new Error('Firestore not configured');
     if (!isAdmin || !hasPermission('products_edit')) {
       throw new Error('Admin permission required to sync studio product photos.');
     }
@@ -2512,204 +2772,222 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setMasterImportRunning(true);
     try {
       const firestore = db;
-      const now = serverTimestamp();
-      const prodSnap = await fetchCollectionFromServer(collection(firestore, 'products'));
-      const REQUIRED_KEYS = [
-        'id', 'name', 'nameEn', 'slug', 'category', 'categoryName', 'productType',
-        'price', 'priceUnit', 'shortDescription', 'description', 'images', 'ingredients',
-        'sizes', 'weight', 'occasions', 'showrooms', 'availability', 'importantNotes',
-        'featured', 'popular', 'createdAt', 'updatedAt',
-      ];
-      const ALLOWED_KEYS = new Set([
-        'id', 'name', 'nameBn', 'nameEn', 'name_bn', 'name_en', 'slug',
-        'category', 'categorySlug', 'categoryName', 'categoryNameEn', 'productType',
-        'price', 'old_price', 'discount', 'price_label', 'priceUnit', 'unit',
-        'shortDescription', 'shortDescriptionEn', 'short_description_bn', 'short_description_en',
-        'description', 'descriptionEn', 'description_bn', 'description_en',
-        'image', 'imageUrl', 'imageKey', 'images', 'masterKey', 'rating', 'stock', 'sku',
-        'ingredients', 'ingredients_bn', 'ingredients_en', 'sizes', 'weight', 'occasions', 'showrooms',
-        'availability', 'importantNotes', 'featured', 'popular',
-        'visible', 'active', 'isActive', 'deleted', 'status', 'display_order', 'archivedAt',
-        'seoTitle', 'seoDescription', 'seoImage', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt',
-      ]);
-
-      const updates: Array<{ id: string; photos: string[] }> = [];
+      const nowIso = new Date().toISOString();
+      const updates: Array<{ id: string; photos: string[]; updatedRecord: Record<string, unknown> }> = [];
       let skippedCount = 0;
 
-      for (const d of prodSnap.docs) {
-        const data = d.data() as Record<string, unknown>;
+      for (const p of allProducts) {
         const existingImages = [
-          data.imageUrl,
-          data.image,
-          ...(Array.isArray(data.images) ? data.images : []),
+          p.imageUrl,
+          p.image,
+          ...(Array.isArray(p.images) ? p.images : []),
         ].filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
 
-        if (existingImages.length > 0 || data.imageKey === 'no-photo') {
-          skippedCount += 1;
-          continue;
-        }
-
-        const validAvailabilities = new Set([
-          'In Showroom',
-          'Pre-Order at Showroom',
-          'Seasonal',
-          'Out of Stock',
-        ]);
-        const validStatuses = new Set(['draft', 'published', 'archived']);
-        const hasValidCreated = Boolean(
-          data.createdAt &&
-            typeof data.createdAt === 'object' &&
-            'toMillis' in data.createdAt
-        );
-        const isInlineDataOrBlob = (v: unknown) =>
-          typeof v === 'string' && /^(data:|blob:)/i.test(v.trim());
-        const docRuleReady =
-          hasValidCreated &&
-          typeof data.id === 'string' &&
-          /^[a-zA-Z0-9_-]{1,128}$/.test(data.id) &&
-          data.id === d.id &&
-          REQUIRED_KEYS.every((k) => k in data) &&
-          Object.keys(data).every((k) => ALLOWED_KEYS.has(k)) &&
-          typeof data.name === 'string' &&
-          data.name.length >= 1 &&
-          data.name.length <= 160 &&
-          typeof data.nameEn === 'string' &&
-          data.nameEn.length >= 1 &&
-          data.nameEn.length <= 160 &&
-          typeof data.slug === 'string' &&
-          /^[a-z0-9-]{1,160}$/.test(data.slug) &&
-          typeof data.category === 'string' &&
-          /^[a-z0-9-]{1,160}$/.test(data.category) &&
-          typeof data.categoryName === 'string' &&
-          data.categoryName.length >= 1 &&
-          data.categoryName.length <= 120 &&
-          typeof data.productType === 'string' &&
-          data.productType.length >= 1 &&
-          data.productType.length <= 120 &&
-          typeof data.price === 'number' &&
-          Number.isFinite(data.price) &&
-          data.price >= 0 &&
-          data.price <= 1000000 &&
-          typeof data.priceUnit === 'string' &&
-          data.priceUnit.length >= 1 &&
-          data.priceUnit.length <= 60 &&
-          typeof data.shortDescription === 'string' &&
-          data.shortDescription.length >= 1 &&
-          data.shortDescription.length <= 300 &&
-          typeof data.description === 'string' &&
-          data.description.length >= 1 &&
-          data.description.length <= 4000 &&
-          typeof data.weight === 'string' &&
-          data.weight.length <= 80 &&
-          typeof data.importantNotes === 'string' &&
-          data.importantNotes.length <= 800 &&
-          typeof data.availability === 'string' &&
-          validAvailabilities.has(data.availability) &&
-          typeof data.featured === 'boolean' &&
-          typeof data.popular === 'boolean' &&
-          Array.isArray(data.images) &&
-          data.images.length <= 6 &&
-          data.images.every(
-            (u) => typeof u === 'string' && u.length <= 400000 && !isInlineDataOrBlob(u)
-          ) &&
-          Array.isArray(data.ingredients) &&
-          data.ingredients.length <= 25 &&
-          Array.isArray(data.sizes) &&
-          data.sizes.length <= 10 &&
-          Array.isArray(data.occasions) &&
-          data.occasions.length <= 15 &&
-          Array.isArray(data.showrooms) &&
-          data.showrooms.length <= 20 &&
-          (!('seoImage' in data) ||
-            (typeof data.seoImage === 'string' &&
-              data.seoImage.length <= 400000 &&
-              !isInlineDataOrBlob(data.seoImage))) &&
-          (!('display_order' in data) ||
-            (typeof data.display_order === 'number' &&
-              Number.isInteger(data.display_order) &&
-              data.display_order >= 0 &&
-              data.display_order <= 10000)) &&
-          (!('status' in data) ||
-            (typeof data.status === 'string' && validStatuses.has(data.status)));
-
-        if (!docRuleReady) {
+        if (existingImages.length > 0 || p.imageKey === 'no-photo') {
           skippedCount += 1;
           continue;
         }
 
         const studioPhotos = getCatalogStudioPhotos({
-          id: d.id,
-          slug: typeof data.slug === 'string' ? data.slug : '',
-          nameEn:
-            (typeof data.nameEn === 'string' && data.nameEn) ||
-            (typeof data.name_en === 'string' && data.name_en) ||
-            '',
+          id: p.id,
+          slug: typeof p.slug === 'string' ? p.slug : '',
+          nameEn: p.nameEn || p.name_en || '',
         });
         if (studioPhotos.length === 0) {
           skippedCount += 1;
           continue;
         }
 
-        updates.push({ id: d.id, photos: studioPhotos });
-      }
-
-      const CHUNK = 100;
-      for (let i = 0; i < updates.length; i += CHUNK) {
-        const chunk = updates.slice(i, i + CHUNK);
-        const batch = writeBatch(firestore);
-        for (const u of chunk) {
-          batch.update(doc(firestore, 'products', u.id), {
-            image: u.photos[0],
-            imageUrl: u.photos[0],
+        updates.push({
+          id: p.id,
+          photos: studioPhotos,
+          updatedRecord: {
+            ...(p as unknown as Record<string, unknown>),
+            id: p.id,
+            image: studioPhotos[0],
+            imageUrl: studioPhotos[0],
             imageKey: '',
-            images: u.photos,
+            images: studioPhotos,
             updatedBy: activeAuthUser.uid,
-            updatedAt: now,
-          });
-        }
-        await batch.commit();
+            updatedAt: nowIso,
+          },
+        });
       }
 
       if (updates.length > 0) {
+        const r2Res = await r2UpsertStoreItems(
+          'products',
+          updates.map((u) => u.updatedRecord)
+        );
+        applyR2CollectionEnvelope('products', r2Res.envelope);
+
+        if (firestore) {
+          const nowFs = serverTimestamp();
+          const CHUNK = 100;
+          void tryFirestoreMirror('studio_photo_sync', async () => {
+            for (let i = 0; i < updates.length; i += CHUNK) {
+              const chunk = updates.slice(i, i + CHUNK);
+              const batch = writeBatch(firestore);
+              for (const u of chunk) {
+                batch.update(doc(firestore, 'products', u.id), {
+                  image: u.photos[0],
+                  imageUrl: u.photos[0],
+                  imageKey: '',
+                  images: u.photos,
+                  updatedBy: activeAuthUser.uid,
+                  updatedAt: nowFs,
+                });
+              }
+              await batch.commit();
+            }
+          });
+        }
+
         await logAdminActivity(
           'studio_photo_sync',
           'products',
           'studio_photo_map',
           'Studio Photo Sync',
-          `Assigned studio photos to ${updates.length} products without overwriting existing photos (${skippedCount} skipped).`
+          `Assigned studio photos to ${updates.length} products in R2 without overwriting existing photos (${skippedCount} skipped).`
         );
       }
 
       return { updatedCount: updates.length, skippedCount };
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'products/studio_photo_sync');
-      throw err;
     } finally {
       masterSyncInFlightRef.current = false;
       setMasterImportRunning(false);
     }
-  }, [hasPermission, isAdmin, logAdminActivity]);
+  }, [allProducts, applyR2CollectionEnvelope, hasPermission, isAdmin, logAdminActivity]);
 
-  // Safe one-time Admin auto-import: runs ONLY once per Admin session when 0 master items exist in Firestore
+  // Safe non-destructive Admin sync: mirrors any Firestore catalog & CMS records missing in R2 into Cloudflare R2
+  const r2BootstrapSyncAttemptedRef = useRef(false);
+  useEffect(() => {
+    if (r2BootstrapSyncAttemptedRef.current) return;
+    if (
+      !r2Loaded ||
+      !authReady ||
+      adminCheckLoading ||
+      !isAdmin ||
+      !isCatalogAdmin ||
+      !auth?.currentUser?.emailVerified
+    ) {
+      return;
+    }
+
+    const r2Cols = r2Snapshot?.collections;
+    const filterMissing = <T extends { id: string }>(
+      col: R2StoreCollection,
+      source: T[] | null | undefined
+    ): Array<Record<string, unknown>> => {
+      if (!source || source.length === 0) return [];
+      const existing = r2Cols?.[col]?.items || {};
+      const tombstones = r2Cols?.[col]?.tombstones || {};
+      return source
+        .filter((item) => Boolean(item?.id) && !(item.id in existing) && !(item.id in tombstones))
+        .map((item) => item as unknown as Record<string, unknown>);
+    };
+
+    const greetingSync: Array<Record<string, unknown>> = [];
+    const r2Greetings = r2Cols?.greetings?.items || {};
+    const r2GreetingTombs = r2Cols?.greetings?.tombstones || {};
+    if (dbGreeting && !('daily' in r2Greetings) && !('daily' in r2GreetingTombs)) {
+      greetingSync.push({ ...(dbGreeting as unknown as Record<string, unknown>), id: 'daily' });
+    }
+    for (const item of dbGreetingItems) {
+      if (item.id && !(item.id in r2Greetings) && !(item.id in r2GreetingTombs)) {
+        greetingSync.push(item as unknown as Record<string, unknown>);
+      }
+    }
+
+    const siteSettingsSync: Array<Record<string, unknown>> = [];
+    if (
+      dbSettings &&
+      !('main' in (r2Cols?.site_settings?.items || {})) &&
+      !('main' in (r2Cols?.site_settings?.tombstones || {}))
+    ) {
+      siteSettingsSync.push({ ...(dbSettings as unknown as Record<string, unknown>), id: 'main' });
+    }
+
+    const seoSettingsSync: Array<Record<string, unknown>> = [];
+    if (
+      dbSeoSettings &&
+      !('main' in (r2Cols?.seo_settings?.items || {})) &&
+      !('main' in (r2Cols?.seo_settings?.tombstones || {}))
+    ) {
+      seoSettingsSync.push({ ...(dbSeoSettings as unknown as Record<string, unknown>), id: 'main' });
+    }
+
+    const payload: Partial<Record<R2StoreCollection, Array<Record<string, unknown>>>> = {
+      products: filterMissing('products', dbProducts),
+      categories: filterMissing('categories', dbCategories),
+      occasions: filterMissing('occasions', dbOccasions),
+      showrooms: filterMissing('showrooms', dbShowrooms),
+      hero_banners: filterMissing('hero_banners', dbHeroBanners),
+      homepage_sections: filterMissing('homepage_sections', dbHomepageSections),
+      greetings: greetingSync,
+      site_settings: siteSettingsSync,
+      seo_settings: seoSettingsSync,
+      ai_knowledge: filterMissing('ai_knowledge', dbAiKnowledge),
+      media: filterMissing('media', dbMediaItems),
+    };
+
+    const hasPending = Object.values(payload).some((arr) => Array.isArray(arr) && arr.length > 0);
+    if (!hasPending) return;
+
+    r2BootstrapSyncAttemptedRef.current = true;
+    void r2SyncMissingStoreData(payload)
+      .then((res) => {
+        if (res.collections) {
+          for (const [col, env] of Object.entries(res.collections)) {
+            if (env) {
+              applyR2CollectionEnvelope(col as R2StoreCollection, env);
+            }
+          }
+        }
+      })
+      .catch((err) => {
+        console.warn('Non-destructive Firestore->R2 sync skipped:', err);
+      });
+  }, [
+    r2Loaded,
+    r2Snapshot,
+    authReady,
+    adminCheckLoading,
+    isAdmin,
+    isCatalogAdmin,
+    dbProducts,
+    dbCategories,
+    dbOccasions,
+    dbShowrooms,
+    dbHeroBanners,
+    dbHomepageSections,
+    dbGreeting,
+    dbGreetingItems,
+    dbSettings,
+    dbSeoSettings,
+    dbAiKnowledge,
+    dbMediaItems,
+    applyR2CollectionEnvelope,
+  ]);
+
+  // Safe one-time Admin auto-import: runs ONLY once per Admin session when 0 master items exist in both R2 & Firestore
   const autoMasterImportAttemptedRef = useRef(false);
   useEffect(() => {
     if (autoMasterImportAttemptedRef.current) return;
     if (
-      !isFirebaseConfigured ||
-      !db ||
+      !r2Loaded ||
       !authReady ||
       adminCheckLoading ||
       !isAdmin ||
       !hasPermission('products_add') ||
-      dbCategories === null ||
-      dbProducts === null
+      mergedDbProducts === null
     ) {
       return;
     }
 
     autoMasterImportAttemptedRef.current = true;
     const syncedCount = PRODUCT_MASTER_LIST.filter((item) =>
-      dbProducts.some((p) => {
+      mergedDbProducts.some((p) => {
         if (p.id === item.id || p.masterKey === item.masterKey) return true;
         const resolvedCatSlug = resolveProductCategorySlug(p, allCategories) || p.category || '';
         return (
@@ -2729,12 +3007,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       });
     }
   }, [
+    r2Loaded,
     authReady,
     adminCheckLoading,
     isAdmin,
     hasPermission,
-    dbCategories,
-    dbProducts,
+    mergedDbProducts,
     allCategories,
     importProductMasterList,
   ]);
@@ -2777,6 +3055,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         cmsSyncError,
         refreshingStoreData,
         refreshStoreData,
+        refreshR2Store,
+        applyR2CollectionEnvelope,
         user,
         authReady,
         userRole,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bot,
@@ -67,8 +67,7 @@ export function LiveChatWidget({
   onOpen,
   onClose,
 }: LiveChatWidgetProps) {
-  const { products, categories, occasions, showrooms, aiKnowledge, siteSettings, user } =
-    useStore();
+  const { siteSettings, user } = useStore();
   const [mode, setMode] = useState<'select' | 'ai' | 'human'>(initialMode);
 
   // AI State
@@ -101,12 +100,29 @@ export function LiveChatWidget({
   const [humanError, setHumanError] = useState<string | null>(null);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiInFlightRef = useRef(false);
 
   useEffect(() => {
     if (open && initialMode) {
       setMode(initialMode);
     }
+    if (!open && aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+      aiInFlightRef.current = false;
+      setAiLoading(false);
+    }
   }, [open, initialMode]);
+
+  useEffect(() => {
+    return () => {
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+        aiAbortRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -155,130 +171,14 @@ export function LiveChatWidget({
     };
   }, [sessionId]);
 
-  const catalogContext = useMemo(() => {
-    return {
-      brand: siteSettings.brandName || 'Home Recipe Foods',
-      tagline:
-        siteSettings.tagline || 'খাঁটি স্বাদ, সুন্দর মুহূর্তের বিশ্বস্ত সঙ্গী',
-      note: 'Showcase only. No online ordering, cart, or online checkout. Customers visit or call our showrooms to purchase or reserve custom items.',
-      aboutInfo: {
-        storyBn:
-          siteSettings.footerTextBn ||
-          'খাঁটি উপাদান, ঘরোয়া যত্ন ও আধুনিক বেকিং শিল্পের সমন্বয়ে তৈরি বাংলাদেশের অন্যতম প্রিমিয়াম ফুড ব্র্যান্ড। আমাদের নিজস্ব পেস্ট্রি ও সুইটস কিচেনে প্রতিদিন সকালে তৈরি হয় তাজা ব্রেড, বেলজিয়ান চকলেট কেক, স্পেশ্যাল জাফরান রসমালাই, শাহী আকদ বক্স এবং গরম ফাস্টফুড।',
-        storyEn:
-          siteSettings.footerTextEn ||
-          'Home Recipe Foods is a premier Bangladeshi artisanal bakery, traditional sweets, custom celebration cake, and luxury Akd gift box brand crafted fresh daily with pure ingredients.',
-        highlights: [
-          'নিউজিল্যান্ড বাটার, বেলজিয়ান চকলেট ও খাঁটি দুধের ছানা ব্যবহার',
-          'প্রতিদিন তাজা প্রস্তুতি ও পরিচ্ছন্ন রান্নাঘর',
-          'বিয়ে, আকদ ও জন্মদিনের বিশেষ আয়োজনের জন্য শোরুম প্রতিনিধির পরামর্শ',
-        ],
-      },
-      contactInfo: {
-        supportPhone: siteSettings.supportPhone,
-        brandEmail: siteSettings.brandEmail || '',
-        supportHours:
-          siteSettings.chatSupportHours || 'প্রতিদিন সকাল ৮:০০ – রাত ১১:০০',
-        whatsappUrl: siteSettings.whatsappUrl || '',
-        messengerUrl: siteSettings.messengerUrl || '',
-        facebookUrl: siteSettings.facebookUrl || '',
-        instagramUrl: siteSettings.instagramUrl || '',
-        youtubeUrl: siteSettings.youtubeUrl || '',
-        complaintBox:
-          'গ্রাহকরা ওয়েবসাইটের Complaint Box (/complaint) পেজ থেকে ১০০% গোপনীয়ভাবে মতামত বা অভিযোগ জানাতে পারেন।',
-      },
-      supportPhone: siteSettings.supportPhone,
-      supportHours: siteSettings.chatSupportHours || 'প্রতিদিন সকাল ৮:০০ – রাত ১১:০০',
-      knowledgeBase: aiKnowledge.map((k) => ({
-        title: k.title,
-        category: k.category,
-        question_bn: k.question_bn,
-        question_en: k.question_en,
-        answer_bn: k.answer_bn,
-        answer_en: k.answer_en,
-      })),
-      categories: categories.map((c) => ({
-        slug: c.slug,
-        nameBn: c.name_bn || c.name,
-        nameEn: c.name_en || c.nameEn,
-        descriptionBn: c.description_bn || c.description,
-        descriptionEn: c.description_en || c.descriptionEn || '',
-      })),
-      occasions: occasions.map((o) => ({
-        slug: o.slug,
-        nameBn: o.name_bn || o.name,
-        nameEn: o.name_en || o.nameEn,
-        descriptionBn: o.description_bn || o.description,
-        descriptionEn: o.description_en || o.descriptionEn || '',
-      })),
-      showrooms: showrooms.map((s) => ({
-        id: s.id,
-        nameBn: s.name_bn || s.name,
-        nameEn: s.name_en || s.nameEn || s.name,
-        isMain: Boolean(s.isMain),
-        areaBn: s.area,
-        areaEn: s.areaEn || s.area,
-        addressBn: s.address_bn || s.address,
-        addressEn: s.address_en || s.addressEn || s.address,
-        phone: s.phone,
-        openingHoursBn: s.openingHours,
-        openingHoursEn: s.openingHoursEn || s.openingHours,
-      })),
-      products: products.map((p) => {
-        const nameBn = (p.name_bn || p.name || '').trim();
-        const nameEn = (p.name_en || p.nameEn || '').trim();
-        const descBn = (p.short_description_bn || p.shortDescription || '').trim();
-        const descEn = (p.short_description_en || p.shortDescriptionEn || '').trim();
-        const ingredients = Array.isArray(p.ingredients)
-          ? p.ingredients.map((s) => s.trim()).filter(Boolean)
-          : [];
-        const sizes = Array.isArray(p.sizes)
-          ? p.sizes.map((s) => s.trim()).filter(Boolean)
-          : [];
-        const occs = Array.isArray(p.occasions)
-          ? p.occasions.map((s) => s.trim()).filter(Boolean)
-          : [];
-        const srIds = Array.isArray(p.showrooms)
-          ? p.showrooms.filter((sid) => showrooms.some((s) => s.id === sid))
-          : [];
-        const isGenericBoilerplate = (txt: string) =>
-          !txt || txt.startsWith(`${nameBn} — `) || txt.startsWith(`${nameEn} — `);
-
-        return {
-          slug: p.slug,
-          nameBn,
-          nameEn,
-          cat: p.categoryNameEn || p.categoryName,
-          priceBDT: p.price,
-          ...(p.price_label ? { priceLabel: p.price_label } : {}),
-          ...(typeof p.old_price === 'number' ? { oldPriceBDT: p.old_price } : {}),
-          ...(p.discount ? { discount: p.discount } : {}),
-          unit: p.unit || p.priceUnit,
-          avail: p.availability,
-          ...(!isGenericBoilerplate(descEn) ? { descEn: descEn.slice(0, 180) } : {}),
-          ...(!isGenericBoilerplate(descBn) ? { descBn: descBn.slice(0, 180) } : {}),
-          ...(ingredients.length > 0 ? { ingredients } : {}),
-          ...(sizes.length > 1 || (sizes.length === 1 && sizes[0] !== (p.unit || p.priceUnit))
-            ? { sizes }
-            : {}),
-          ...(p.weight && p.weight !== (p.unit || p.priceUnit) ? { weight: p.weight } : {}),
-          ...(occs.length > 0 ? { occasions: occs } : {}),
-          ...(srIds.length > 0 && srIds.length < showrooms.length
-            ? { showroomIds: srIds }
-            : {}),
-          ...(p.importantNotes ? { notes: p.importantNotes } : {}),
-        };
-      }),
-    };
-  }, [products, categories, occasions, showrooms, aiKnowledge, siteSettings]);
-
   const submitAiPrompt = async (promptText: string, appendUserMessage: boolean) => {
     const trimmed = promptText.trim();
-    if (!trimmed || aiLoading) return;
+    if (!trimmed || aiLoading || aiInFlightRef.current) return;
 
     const priorHistory = aiMessages
       .slice(1)
       .filter((m) => !m.isError)
+      .slice(-6)
       .map((m) => ({ role: m.role, text: m.text }));
 
     if (appendUserMessage) {
@@ -287,18 +187,28 @@ export function LiveChatWidget({
       setAiInput('');
     }
     setAiLoading(true);
+    aiInFlightRef.current = true;
+
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    const timeoutId = window.setTimeout(() => {
+      controller.abort();
+    }, 22000);
 
     try {
-      const resp = await fetch('/api/chat/ai', {
+      // Send only query + bounded recent history + assistant config; Worker retrieves selective non-PII context server-side
+      const resp = await fetch('/api/chat/ai?stream=1', {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
           'X-Chat-Client-Id': getOrCreateAiClientId(),
         },
         body: JSON.stringify({
           message: trimmed,
           history: priorHistory,
-          catalogContext,
+          stream: true,
           aiConfig: {
             aiSupportEnabled: siteSettings.aiSupportEnabled !== false,
             aiAssistantName: siteSettings.aiAssistantName,
@@ -308,7 +218,92 @@ export function LiveChatWidget({
         }),
       });
 
-      const contentType = resp.headers.get('content-type') || '';
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+
+      if (resp.ok && contentType.includes('text/event-stream') && resp.body) {
+        const streamMsgId = `a-${Date.now()}`;
+        let createdStreamBubble = false;
+        let accumulatedReply = '';
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const jsonPart = line.slice(5).trim();
+            if (!jsonPart || jsonPart === '[DONE]') continue;
+
+            try {
+              const evt = JSON.parse(jsonPart) as {
+                delta?: string;
+                reply?: string;
+                done?: boolean;
+                error?: string;
+                message?: string;
+              };
+              if (evt.error) {
+                throw new Error(evt.message || 'Assistant response interrupted.');
+              }
+              if (typeof evt.delta === 'string' && evt.delta) {
+                accumulatedReply += evt.delta;
+                if (!createdStreamBubble) {
+                  createdStreamBubble = true;
+                  setAiMessages((prev) => [
+                    ...prev,
+                    { id: streamMsgId, role: 'assistant', text: accumulatedReply },
+                  ]);
+                } else {
+                  setAiMessages((prev) =>
+                    prev.map((m) => (m.id === streamMsgId ? { ...m, text: accumulatedReply } : m))
+                  );
+                }
+              } else if (evt.done && typeof evt.reply === 'string' && evt.reply.trim()) {
+                accumulatedReply = evt.reply.trim();
+                if (!createdStreamBubble) {
+                  createdStreamBubble = true;
+                  setAiMessages((prev) => [
+                    ...prev,
+                    { id: streamMsgId, role: 'assistant', text: accumulatedReply },
+                  ]);
+                } else {
+                  setAiMessages((prev) =>
+                    prev.map((m) => (m.id === streamMsgId ? { ...m, text: accumulatedReply } : m))
+                  );
+                }
+              }
+            } catch (parseOrStreamErr) {
+              if (parseOrStreamErr instanceof Error && parseOrStreamErr.message !== 'Unexpected end of JSON input') {
+                throw parseOrStreamErr;
+              }
+            }
+          }
+        }
+
+        if (!accumulatedReply.trim()) {
+          setAiMessages((prev) => [
+            ...prev,
+            {
+              id: `e-${Date.now()}`,
+              role: 'assistant',
+              text: 'No response was received. Please try again.',
+              isError: true,
+              retryPrompt: trimmed,
+            },
+          ]);
+        }
+        return;
+      }
+
       if (!contentType.includes('application/json')) {
         throw new Error('NON_JSON_RESPONSE');
       }
@@ -426,7 +421,10 @@ export function LiveChatWidget({
           text: replyText,
         },
       ]);
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       setAiMessages((prev) => [
         ...prev,
         {
@@ -438,6 +436,11 @@ export function LiveChatWidget({
         },
       ]);
     } finally {
+      window.clearTimeout(timeoutId);
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
+      aiInFlightRef.current = false;
       setAiLoading(false);
     }
   };
@@ -448,7 +451,7 @@ export function LiveChatWidget({
   };
 
   const handleRetryAi = async (errorMsgId: string, promptText: string) => {
-    if (aiLoading) return;
+    if (aiLoading || aiInFlightRef.current) return;
     setAiMessages((prev) => prev.filter((m) => m.id !== errorMsgId));
     await submitAiPrompt(promptText, false);
   };

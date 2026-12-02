@@ -48,7 +48,7 @@ export interface VerifiedWriteSession {
   tokenEmail: string;
   claimsRole: string | null;
   hrfStaffClaim: boolean;
-  rbacSource: 'admins' | 'rbac_roles';
+  rbacSource: 'admins' | 'rbac_roles' | 'claims';
   rbacRole: string | null;
   rbacStatus: string | null;
 }
@@ -218,17 +218,54 @@ export async function ensureVerifiedAdminWriteSession(params: {
 
   const firestore = requireDb();
 
-  let adminSnap: DocumentSnapshot;
+  let adminSnap: DocumentSnapshot | null = null;
+  let adminReadQuotaOrOffline = false;
   try {
     adminSnap = await fetchDocFromServer(doc(firestore, 'admins', refreshedUser.uid));
-  } catch {
+  } catch (err) {
+    const errCode = extractFirestoreErrorCode(err);
+    if (errCode === 'resource-exhausted' || errCode === 'unavailable') {
+      adminReadQuotaOrOffline = true;
+    } else {
+      throw new AdminAuthError(
+        'rbac/read-failed',
+        `Firestore থেকে admins/${refreshedUser.uid} ডকুমেন্ট পড়া যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।`
+      );
+    }
+  }
+
+  let rbacRoleDoc: Record<string, unknown> | null = null;
+  if (!adminReadQuotaOrOffline) {
+    try {
+      const rbacSnap = await fetchDocFromServer(doc(firestore, 'rbac_roles', emailLower));
+      if (rbacSnap.exists()) {
+        rbacRoleDoc = rbacSnap.data() as Record<string, unknown>;
+      }
+    } catch {
+      // Optional secondary lookup
+    }
+  }
+
+  const rbacDocStatus =
+    typeof rbacRoleDoc?.status === 'string' ? rbacRoleDoc.status.trim().toLowerCase() : '';
+  const rbacDocEmail =
+    typeof rbacRoleDoc?.email === 'string' ? rbacRoleDoc.email.trim().toLowerCase() : '';
+  const rbacDocExplicitlyInactive =
+    rbacRoleDoc !== null &&
+    (rbacDocStatus === 'disabled' ||
+      rbacDocStatus === 'suspended' ||
+      rbacDocStatus === 'inactive' ||
+      rbacDocStatus === 'revoked' ||
+      (Boolean(rbacDocEmail) && rbacDocEmail !== emailLower));
+
+  if (rbacDocExplicitlyInactive) {
     throw new AdminAuthError(
-      'rbac/read-failed',
-      `Firestore থেকে admins/${refreshedUser.uid} ডকুমেন্ট পড়া যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।`
+      'rbac/account-inactive',
+      'আপনার স্টাফ অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় বা সাসপেন্ড অবস্থায় আছে।'
     );
   }
 
-  if (adminSnap.exists()) {
+  if (adminSnap?.exists()) {
     const adminData = adminSnap.data() as Record<string, unknown>;
     const adminUid =
       typeof adminData.uid === 'string' ? adminData.uid.trim() : '';
@@ -241,7 +278,11 @@ export async function ensureVerifiedAdminWriteSession(params: {
     const hasActiveTrue =
       adminData.active === true ||
       adminData.isActive === true ||
-      rawAdminStatus === 'active';
+      rawAdminStatus === 'active' ||
+      (adminData.active === undefined &&
+        adminData.isActive === undefined &&
+        rawAdminStatus === '' &&
+        adminData.isOnline === true);
     const hasExplicitInactive =
       adminData.active === false ||
       adminData.isActive === false ||
@@ -249,10 +290,6 @@ export async function ensureVerifiedAdminWriteSession(params: {
       rawAdminStatus === 'suspended' ||
       rawAdminStatus === 'inactive' ||
       rawAdminStatus === 'revoked';
-    const isAdminFlagActive = hasActiveTrue && !hasExplicitInactive;
-    const adminStatus = isAdminFlagActive
-      ? rawAdminStatus || 'active'
-      : rawAdminStatus || 'disabled';
 
     if (adminUid && adminUid !== refreshedUser.uid) {
       throw new AdminAuthError(
@@ -266,26 +303,29 @@ export async function ensureVerifiedAdminWriteSession(params: {
         'অ্যাডমিন অ্যাকাউন্টের ইমেইল রেকর্ডের সাথে মেলেনি। অনুগ্রহ করে সুপার অ্যাডমিনের সাথে যোগাযোগ করুন।'
       );
     }
-    if (!isAdminFlagActive) {
+    if (hasExplicitInactive) {
       throw new AdminAuthError(
         'rbac/account-inactive',
         'আপনার অ্যাডমিন অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় বা সাসপেন্ড অবস্থায় আছে।'
       );
     }
 
-    let rbacRoleDoc: Record<string, unknown> | null = null;
-    try {
-      const rbacSnap = await fetchDocFromServer(doc(firestore, 'rbac_roles', emailLower));
-      if (rbacSnap.exists()) {
-        rbacRoleDoc = rbacSnap.data() as Record<string, unknown>;
-      }
-    } catch {
-      // admins/{uid} already verified
+    const rbacActiveFallback =
+      rbacRoleDoc !== null && (rbacDocStatus === '' || rbacDocStatus === 'active');
+    const isAdminFlagActive = (hasActiveTrue && Boolean(adminRole)) || rbacActiveFallback;
+    if (!isAdminFlagActive) {
+      throw new AdminAuthError(
+        'rbac/account-inactive',
+        'আপনার অ্যাডমিন অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় বা অসম্পূর্ণ অবস্থায় আছে।'
+      );
     }
 
-    const effectiveRole =
-      adminRole ||
-      (typeof rbacRoleDoc?.role === 'string' ? rbacRoleDoc.role.trim().toLowerCase() : undefined);
+    const rbacFallbackRole =
+      typeof rbacRoleDoc?.role === 'string' ? rbacRoleDoc.role.trim().toLowerCase() : undefined;
+    const effectiveRole = adminRole || rbacFallbackRole;
+    const effectiveSource: VerifiedWriteSession['rbacSource'] =
+      hasActiveTrue && adminRole ? 'admins' : 'rbac_roles';
+    const adminStatus = rawAdminStatus || rbacDocStatus || 'active';
 
     if (params.superAdminOnly && !isSuperAdminRole(effectiveRole)) {
       throw new AdminAuthError(
@@ -323,30 +363,76 @@ export async function ensureVerifiedAdminWriteSession(params: {
       tokenEmail,
       claimsRole,
       hrfStaffClaim,
-      rbacSource: 'admins',
+      rbacSource: effectiveSource,
       rbacRole: effectiveRole ?? null,
       rbacStatus: adminStatus,
     };
   }
 
-  let rbacSnap: DocumentSnapshot;
-  try {
-    rbacSnap = await fetchDocFromServer(doc(firestore, 'rbac_roles', emailLower));
-  } catch {
-    throw new AdminAuthError(
-      'rbac/read-failed',
-      `Firestore থেকে rbac_roles/${emailLower} ডকুমেন্ট পড়া যায়নি।`
-    );
+  if (adminReadQuotaOrOffline) {
+    // Allow R2-backed routes to fall back cleanly to server-side Firebase JWT + RBAC verification
+    if (!params.hasPermission(params.requiredPermission) && !(params.superAdminOnly ? isSuperAdminRole(claimsRole ?? undefined) : hrfStaffClaim)) {
+      throw new AdminAuthError(
+        'rbac/read-failed',
+        'Firestore কোটা সীমিত থাকায় সরাসরি সেশন যাচাই করা যায়নি। আবার চেষ্টা করুন।'
+      );
+    }
+    return {
+      uid: refreshedUser.uid,
+      email: emailLower,
+      emailVerified: refreshedUser.emailVerified,
+      tokenEmailVerified,
+      tokenEmail,
+      claimsRole,
+      hrfStaffClaim,
+      rbacSource: claimsRole ? 'claims' : 'rbac_roles',
+      rbacRole: claimsRole ?? null,
+      rbacStatus: 'active',
+    };
   }
 
-  if (!rbacSnap.exists()) {
+  if (!rbacRoleDoc) {
+    try {
+      const rbacSnap = await fetchDocFromServer(doc(firestore, 'rbac_roles', emailLower));
+      if (rbacSnap.exists()) {
+        rbacRoleDoc = rbacSnap.data() as Record<string, unknown>;
+      }
+    } catch (err) {
+      const errCode = extractFirestoreErrorCode(err);
+      if (errCode === 'resource-exhausted' || errCode === 'unavailable') {
+        if (
+          params.hasPermission(params.requiredPermission) ||
+          (params.superAdminOnly ? isSuperAdminRole(claimsRole ?? undefined) : hrfStaffClaim)
+        ) {
+          return {
+            uid: refreshedUser.uid,
+            email: emailLower,
+            emailVerified: refreshedUser.emailVerified,
+            tokenEmailVerified,
+            tokenEmail,
+            claimsRole,
+            hrfStaffClaim,
+            rbacSource: claimsRole ? 'claims' : 'rbac_roles',
+            rbacRole: claimsRole ?? null,
+            rbacStatus: 'active',
+          };
+        }
+      }
+      throw new AdminAuthError(
+        'rbac/read-failed',
+        `Firestore থেকে rbac_roles/${emailLower} ডকুমেন্ট পড়া যায়নি।`
+      );
+    }
+  }
+
+  if (!rbacRoleDoc) {
     throw new AdminAuthError(
       'rbac/admin-record-missing',
       `Firestore-এ আপনার অ্যাডমিন ডকুমেন্ট (admins/${refreshedUser.uid} বা rbac_roles/${emailLower}) পাওয়া যায়নি। সুপার অ্যাডমিনকে আপনার অ্যাকাউন্ট সক্রিয় করতে বলুন।`
     );
   }
 
-  const rbacData = rbacSnap.data() as Record<string, unknown>;
+  const rbacData = rbacRoleDoc;
   const rbacStatus =
     typeof rbacData.status === 'string' ? rbacData.status.trim().toLowerCase() : 'active';
   const rbacRole =

@@ -52,6 +52,7 @@ import {
 import {
   OperationType,
   auth,
+  db,
   handleFirestoreError,
   requireDb,
 } from '../../lib/firebase';
@@ -72,6 +73,16 @@ import {
   safeDeleteUnreferencedR2Urls,
   type VerifiedWriteSession,
 } from '../../lib/adminDb';
+import {
+  r2DeleteStoreItem,
+  r2UpsertStoreItems,
+  tryFirestoreMirror,
+} from '../../lib/r2Store';
+import {
+  matchImageFilenameToProducts,
+  validateBulkProductImageFile,
+  type ProductImageMatchResult,
+} from '../../lib/productImageMatcher';
 import { formatBdtPrice, toSlug } from '../../lib/utils';
 import {
   ALLOWED_CATEGORY_KEYS,
@@ -114,6 +125,19 @@ interface EditorImageSlot {
   isSessionUpload?: boolean;
 }
 
+interface BulkUploadQueueRow {
+  rowId: string;
+  file: File;
+  previewUrl: string;
+  validationError: string | null;
+  matchResult: ProductImageMatchResult;
+  selectedProductId: string;
+  uploadState: 'pending' | 'uploading' | 'saving' | 'completed' | 'failed' | 'skipped';
+  progress: number;
+  errorMessage?: string;
+  uploadedUrl?: string;
+}
+
 // ========================
 // 1. PRODUCT MANAGEMENT
 // ========================
@@ -137,6 +161,7 @@ export function AdminProductsPanel() {
     lastMasterImportSummary,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const canAdd = hasPermission('products_add');
   const canEdit = hasPermission('products_edit');
@@ -177,6 +202,31 @@ export function AdminProductsPanel() {
     message: string;
   } | null>(null);
 
+  const [bulkUploadOpen, setBulkUploadOpen] = useState(false);
+  const [bulkRows, setBulkRows] = useState<BulkUploadQueueRow[]>([]);
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [bulkDragActive, setBulkDragActive] = useState(false);
+  const [bulkModalError, setBulkModalError] = useState<string | null>(null);
+  const [bulkSummary, setBulkSummary] = useState<{
+    uploaded: number;
+    failed: number;
+    skipped: number;
+  } | null>(null);
+  const bulkRowsRef = useRef<BulkUploadQueueRow[]>([]);
+  bulkRowsRef.current = bulkRows;
+
+  const revokeAllBulkPreviews = (rowsToRevoke: BulkUploadQueueRow[]) => {
+    for (const row of rowsToRevoke) {
+      if (row.previewUrl) {
+        try {
+          URL.revokeObjectURL(row.previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
   const cleanupUncommittedSessionUploads = async () => {
     const keys = Array.from(sessionUploadedR2KeysRef.current);
     sessionUploadedR2KeysRef.current.clear();
@@ -189,6 +239,7 @@ export function AdminProductsPanel() {
       if (copyTimerRef.current) {
         window.clearTimeout(copyTimerRef.current);
       }
+      revokeAllBulkPreviews(bulkRowsRef.current);
       void cleanupUncommittedSessionUploads();
     };
   }, []);
@@ -621,158 +672,6 @@ export function AdminProductsPanel() {
     });
   };
 
-  const createNewProductDoc = async (params: {
-    draft: Product;
-    ingredientsList: string[];
-    sizesList: string[];
-    cleanImages: string[];
-    authSession: VerifiedWriteSession;
-    preflightIssuesOut?: string[];
-    onOperation?: (op: 'CREATE' | 'UPDATE') => void;
-    onDocumentId?: (id: string) => void;
-  }) => {
-    const {
-      draft,
-      ingredientsList,
-      sizesList,
-      cleanImages,
-      authSession,
-      preflightIssuesOut,
-      onOperation,
-      onDocumentId,
-    } = params;
-    const firestore = requireDb();
-    let targetId = draft.id;
-    let productRef = doc(firestore, 'products', targetId);
-    let existingSnap = await fetchDocFromServer(productRef);
-
-    if (existingSnap.exists()) {
-      const altId = `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const altRef = doc(firestore, 'products', altId);
-      const altSnap = await fetchDocFromServer(altRef);
-      if (altSnap.exists()) {
-        throw new AdminAuthError(
-          'validation/duplicate-product-id',
-          `পণ্যের আইডি ("${targetId}") ইতিমধ্যে Firestore-এ রয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।`
-        );
-      }
-      targetId = altId;
-      productRef = altRef;
-      existingSnap = altSnap;
-    }
-
-    onDocumentId?.(targetId);
-    onOperation?.('CREATE');
-
-    const payload = buildNormalizedProductPayload({
-      source: { ...draft, id: targetId },
-      allCategories,
-      ingredientsList,
-      sizesList,
-      cleanImages,
-      forFullSet: true,
-      actorUid: authSession.uid,
-    });
-    const createPayload: Record<string, unknown> = {
-      ...payload,
-      createdAt: serverTimestamp(),
-    };
-    assertValidProductWritePreflight(
-      {
-        docId: targetId,
-        payload: createPayload,
-        isCreate: true,
-      },
-      preflightIssuesOut
-    );
-    logProductSaveDebug({
-      mode: 'CREATE',
-      documentId: targetId,
-      method: 'setDoc',
-      authSession,
-      editingExistingDocument: false,
-      existingDocument: existingSnap.exists(),
-      payload: createPayload,
-    });
-    await setDoc(productRef, createPayload);
-    return { id: targetId, productRef, existingSnap };
-  };
-
-  const updateExistingProductDoc = async (params: {
-    draft: Product;
-    original: Product | null;
-    ingredientsList: string[];
-    sizesList: string[];
-    cleanImages: string[];
-    authSession: VerifiedWriteSession;
-    preflightIssuesOut?: string[];
-    existingIssuesOut?: string[];
-    onOperation?: (op: 'CREATE' | 'UPDATE') => void;
-  }) => {
-    const {
-      draft,
-      original,
-      ingredientsList,
-      sizesList,
-      cleanImages,
-      authSession,
-      preflightIssuesOut,
-      existingIssuesOut,
-      onOperation,
-    } = params;
-    const firestore = requireDb();
-    const targetId = draft.id;
-    const productRef = doc(firestore, 'products', targetId);
-    const existingSnap = await fetchDocFromServer(productRef);
-
-    onOperation?.('UPDATE');
-
-    if (!existingSnap.exists()) {
-      throw new AdminAuthError(
-        'not-found',
-        'The product no longer exists. Refresh the page and try again.'
-      );
-    }
-
-    const existingData = existingSnap.data() as Record<string, unknown>;
-    if (existingIssuesOut) {
-      const issues = inspectExistingProductIssues(existingData);
-      existingIssuesOut.splice(0, existingIssuesOut.length, ...issues);
-    }
-
-    const updatePayload = buildPartialProductUpdatePayload({
-      draft,
-      original,
-      allCategories,
-      existingData,
-      ingredientsList,
-      sizesList,
-      cleanImages,
-      actorUid: authSession.uid,
-    });
-
-    assertValidProductWritePreflight(
-      {
-        docId: targetId,
-        payload: updatePayload,
-        existingData,
-        isCreate: false,
-      },
-      preflightIssuesOut
-    );
-    logProductSaveDebug({
-      mode: 'UPDATE',
-      documentId: targetId,
-      method: 'updateDoc',
-      authSession,
-      editingExistingDocument: true,
-      existingDocument: true,
-      payload: updatePayload,
-    });
-    await updateDoc(productRef, updatePayload);
-    return { id: targetId, productRef, existingData };
-  };
-
   const handleQuickRowImageUpload = async (
     prod: Product,
     e: React.ChangeEvent<HTMLInputElement>
@@ -793,7 +692,7 @@ export function AdminProductsPanel() {
 
     let authSession: VerifiedWriteSession | null = null;
     let uploadedResult: { downloadUrl: string; storagePath: string } | null = null;
-    let existingIssues: string[] = [];
+    const existingIssues: string[] = [];
     const preflightIssues: string[] = [];
 
     try {
@@ -801,19 +700,6 @@ export function AdminProductsPanel() {
         hasPermission,
         requiredPermission: 'products_edit',
       });
-
-      const firestore = requireDb();
-      const productRef = doc(firestore, 'products', prod.id);
-      const existingSnap = await fetchDocFromServer(productRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          'The product no longer exists. Refresh the page and try again.'
-        );
-      }
-
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      existingIssues = inspectExistingProductIssues(existingData);
 
       const uploaded = await uploadCatalogImageToStorage({
         folder: 'products',
@@ -831,84 +717,95 @@ export function AdminProductsPanel() {
       };
 
       const existingImages = sanitizeStoredImageUrls(
-        Array.isArray(existingData.images) ? existingData.images : prod.images
+        Array.isArray(prod.images) && prod.images.length > 0
+          ? prod.images
+          : prod.imageUrl || prod.image
+          ? [prod.imageUrl || prod.image]
+          : []
       );
-      const previousR2Urls = collectProductR2ImageUrls(existingData);
+      const previousR2Urls = collectProductR2ImageUrls(prod);
       const nextImages = [
         uploadedResult.downloadUrl,
         ...existingImages.filter((u) => u !== uploadedResult!.downloadUrl),
       ].slice(0, 6);
 
-      const ingList = Array.isArray(existingData.ingredients)
-        ? (existingData.ingredients as string[])
-        : Array.isArray(prod.ingredients)
-        ? prod.ingredients
-        : [];
-      const szList = Array.isArray(existingData.sizes)
-        ? (existingData.sizes as string[])
-        : Array.isArray(prod.sizes)
-        ? prod.sizes
-        : [];
+      const ingList = Array.isArray(prod.ingredients) ? prod.ingredients : [];
+      const szList = Array.isArray(prod.sizes) ? prod.sizes : [];
 
-      const updatePayload = isExistingProductDocRuleReady(existingData)
-        ? {
-            image: uploadedResult.downloadUrl,
-            imageUrl: uploadedResult.downloadUrl,
-            imageKey: uploadedResult.storagePath.slice(0, 320),
-            images: nextImages,
-            updatedBy: authSession.uid.slice(0, 254),
-            updatedAt: serverTimestamp(),
-          }
-        : buildPartialProductUpdatePayload({
-            draft: {
-              ...prod,
-              image: uploadedResult.downloadUrl,
-              imageUrl: uploadedResult.downloadUrl,
-              imageKey: uploadedResult.storagePath.slice(0, 320),
-              images: nextImages,
-            },
-            original: prod,
-            allCategories,
-            existingData,
-            ingredientsList: ingList,
-            sizesList: szList,
-            cleanImages: nextImages,
-            actorUid: authSession.uid,
-          });
-
-      assertValidProductWritePreflight(
-        {
-          docId: productRef.id,
-          payload: updatePayload,
-          existingData,
-          isCreate: false,
+      const fullR2Payload = buildNormalizedProductPayload({
+        source: {
+          ...prod,
+          image: uploadedResult.downloadUrl,
+          imageUrl: uploadedResult.downloadUrl,
+          imageKey: uploadedResult.storagePath.slice(0, 320),
+          images: nextImages,
         },
-        preflightIssues
-      );
-      logProductSaveDebug({
-        mode: 'UPDATE',
-        documentId: productRef.id,
-        method: 'updateDoc',
-        authSession,
-        editingExistingDocument: true,
-        existingDocument: true,
-        payload: updatePayload,
+        existingData: prod as unknown as Record<string, unknown>,
+        allCategories,
+        ingredientsList: ingList,
+        sizesList: szList,
+        cleanImages: nextImages,
+        forFullSet: true,
+        actorUid: authSession.uid,
       });
-      await updateDoc(productRef, updatePayload);
 
-      // Verify Firestore server state before marking upload committed & cleaning replaced R2 files
-      const verifiedSnap = await fetchDocFromServer(productRef);
-      if (!verifiedSnap.exists()) {
-        throw new Error('Firestore-এ ছবির তথ্য সংরক্ষণ যাচাই করা যায়নি।');
+      const nowIso = new Date().toISOString();
+      const r2Res = await r2UpsertStoreItems('products', {
+        ...fullR2Payload,
+        id: prod.id,
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('products', r2Res.envelope);
+
+      const committedResult = uploadedResult;
+      uploadedResult = null; // Committed in R2 Primary; never roll back
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`quick_image_save:${prod.id}`, async () => {
+          const productRef = doc(activeDb, 'products', prod.id);
+          const existingSnap = await fetchDocFromServer(productRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const updatePayload = isExistingProductDocRuleReady(existingData)
+              ? {
+                  image: committedResult.downloadUrl,
+                  imageUrl: committedResult.downloadUrl,
+                  imageKey: committedResult.storagePath.slice(0, 320),
+                  images: nextImages,
+                  updatedBy: authSession!.uid.slice(0, 254),
+                  updatedAt: serverTimestamp(),
+                }
+              : buildPartialProductUpdatePayload({
+                  draft: {
+                    ...prod,
+                    image: committedResult.downloadUrl,
+                    imageUrl: committedResult.downloadUrl,
+                    imageKey: committedResult.storagePath.slice(0, 320),
+                    images: nextImages,
+                  },
+                  original: prod,
+                  allCategories,
+                  existingData,
+                  ingredientsList: ingList,
+                  sizesList: szList,
+                  cleanImages: nextImages,
+                  actorUid: authSession!.uid,
+                });
+            await updateDoc(productRef, updatePayload);
+          } else {
+            await setDoc(productRef, {
+              ...fullR2Payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        });
       }
 
-      uploadedResult = null; // Persisted & verified in Firestore; do not roll back
-
-      // Best-effort delete any R2 images that fell off the 6-image list AFTER Firestore verification
-      // while ensuring images shared by other products, categories, showrooms, banners, or media library stay intact
       const evictedR2Urls = previousR2Urls.filter((oldUrl) => !nextImages.includes(oldUrl));
       if (evictedR2Urls.length > 0) {
-        await safeDeleteUnreferencedR2Urls({
+        void safeDeleteUnreferencedR2Urls({
           urls: evictedR2Urls,
           exclude: { collection: 'products', docId: prod.id },
           snapshot: {
@@ -923,20 +820,16 @@ export function AdminProductsPanel() {
         });
       }
 
-      try {
-        await logAdminActivity(
-          'image_upload',
-          'products',
-          prod.id,
-          prod.nameEn || prod.name,
-          `Uploaded product photo for ${prod.nameBn || prod.name}`
-        );
-      } catch {
-        // Non-blocking audit log
-      }
+      void logAdminActivity(
+        'image_upload',
+        'products',
+        prod.id,
+        prod.nameEn || prod.name,
+        `Uploaded product photo to Cloudflare R2 for ${prod.nameBn || prod.name}`
+      );
       setFeedback({
         type: 'success',
-        message: `"${prod.nameBn || prod.name}"-এর ছবি সফলভাবে সংরক্ষণ হয়েছে।`,
+        message: `"${prod.nameBn || prod.name}"-এর ছবি সফলভাবে R2-তে সংরক্ষণ হয়েছে।`,
       });
     } catch (err) {
       if (uploadedResult) {
@@ -962,13 +855,6 @@ export function AdminProductsPanel() {
           authSession,
         }),
       });
-      if (import.meta.env.DEV) {
-        try {
-          handleFirestoreError(err, OperationType.WRITE, `products/${prod.id}`);
-        } catch {
-          // Logged for console diagnostics
-        }
-      }
     } finally {
       setUploadingRowId(null);
       setRowUploadProgress(null);
@@ -1027,11 +913,374 @@ export function AdminProductsPanel() {
     }
   };
 
+  const sortedBulkProductOptions = useMemo(() => {
+    return allProducts
+      .filter((p) => !p.deleted)
+      .slice()
+      .sort((a, b) => {
+        const aName = (a.nameEn || a.name_en || a.name || a.id).toLowerCase();
+        const bName = (b.nameEn || b.name_en || b.name || b.id).toLowerCase();
+        return aName.localeCompare(bName);
+      });
+  }, [allProducts]);
+
+  const addFilesToBulkQueue = (files: File[]) => {
+    if (!files.length || bulkRunning) return;
+    setBulkModalError(null);
+    setBulkSummary(null);
+
+    const newRows: BulkUploadQueueRow[] = files.slice(0, 120).map((file, idx) => {
+      const validationError = validateBulkProductImageFile(file);
+      const matchResult = validationError
+        ? {
+            fileName: file.name,
+            normalizedBase: '',
+            status: 'invalid' as const,
+            confidence: 'none' as const,
+            matchedProductId: null,
+            candidates: [],
+            statusLabel: 'Invalid image file',
+            error: validationError,
+          }
+        : matchImageFilenameToProducts(file.name, allProducts);
+
+      const autoAssignedId =
+        !validationError &&
+        matchResult.status === 'matched' &&
+        matchResult.matchedProductId
+          ? matchResult.matchedProductId
+          : '';
+
+      return {
+        rowId: `bulk-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+        validationError,
+        matchResult,
+        selectedProductId: autoAssignedId,
+        uploadState: validationError ? 'skipped' : 'pending',
+        progress: 0,
+        errorMessage: validationError || undefined,
+      };
+    });
+
+    setBulkRows((prev) => [...prev, ...newRows]);
+  };
+
+  const removeBulkRow = (rowId: string) => {
+    if (bulkRunning) return;
+    setBulkRows((prev) => {
+      const target = prev.find((r) => r.rowId === rowId);
+      if (target?.previewUrl) {
+        try {
+          URL.revokeObjectURL(target.previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+      return prev.filter((r) => r.rowId !== rowId);
+    });
+  };
+
+  const closeBulkModal = () => {
+    if (bulkRunning) return;
+    revokeAllBulkPreviews(bulkRows);
+    setBulkRows([]);
+    setBulkModalError(null);
+    setBulkSummary(null);
+    setBulkUploadOpen(false);
+  };
+
+  const updateBulkRowProduct = (rowId: string, nextProductId: string) => {
+    if (bulkRunning) return;
+    setBulkRows((prev) =>
+      prev.map((row) => {
+        if (row.rowId !== rowId) return row;
+        return {
+          ...row,
+          selectedProductId: nextProductId,
+          uploadState: row.validationError
+            ? 'skipped'
+            : nextProductId
+            ? 'pending'
+            : row.uploadState === 'completed'
+            ? 'completed'
+            : 'pending',
+          errorMessage: row.validationError || undefined,
+        };
+      })
+    );
+  };
+
+  const runBulkUploadQueue = async (onlyFailed = false) => {
+    if (bulkRunning || !canEdit) return;
+    const rowsSnapshot = bulkRowsRef.current;
+    const targetRows = rowsSnapshot.filter((row) => {
+      if (row.validationError) return false;
+      if (!row.selectedProductId) return false;
+      if (onlyFailed) return row.uploadState === 'failed';
+      return row.uploadState === 'pending' || row.uploadState === 'failed';
+    });
+
+    if (targetRows.length === 0) {
+      setBulkModalError(
+        onlyFailed
+          ? 'পুনরায় চেষ্টা করার জন্য কোনো ব্যর্থ ফাইল নেই।'
+          : 'আপলোড করার জন্য অন্তত একটি বৈধ এবং পণ্য-নির্ধারিত ছবি নির্বাচন করুন।'
+      );
+      return;
+    }
+
+    setBulkRunning(true);
+    setBulkModalError(null);
+    setBulkSummary(null);
+
+    let authSession: VerifiedWriteSession | null = null;
+    try {
+      authSession = await ensureVerifiedAdminWriteSession({
+        hasPermission,
+        requiredPermission: 'products_edit',
+      });
+    } catch (err) {
+      setBulkRunning(false);
+      setBulkModalError(
+        mapCatalogSaveError(err, 'bulk_image_upload_auth', {
+          staffRole,
+          authSession,
+        })
+      );
+      return;
+    }
+
+    const latestProductMap = new Map<string, Product>(allProducts.map((p) => [p.id, p]));
+    let uploadedCount = 0;
+    let failedCount = 0;
+
+    for (const row of targetRows) {
+      const targetProd = latestProductMap.get(row.selectedProductId);
+      if (!targetProd) {
+        failedCount += 1;
+        setBulkRows((prev) =>
+          prev.map((r) =>
+            r.rowId === row.rowId
+              ? {
+                  ...r,
+                  uploadState: 'failed',
+                  errorMessage: 'নির্বাচিত পণ্যটি পাওয়া যায়নি।',
+                }
+              : r
+          )
+        );
+        continue;
+      }
+
+      let uncommittedUpload: { imageUrl: string; imageKey: string } | null = null;
+      try {
+        setBulkRows((prev) =>
+          prev.map((r) =>
+            r.rowId === row.rowId
+              ? { ...r, uploadState: 'uploading', progress: 0, errorMessage: undefined }
+              : r
+          )
+        );
+
+        const uploaded = await uploadCatalogImageToStorage({
+          folder: 'products',
+          entityId: targetProd.id,
+          file: row.file,
+          isPrimary: true,
+          onProgress: (pct) => {
+            setBulkRows((prev) =>
+              prev.map((r) => (r.rowId === row.rowId ? { ...r, progress: pct } : r))
+            );
+          },
+        });
+
+        if (!uploaded.imageUrl || !uploaded.imageKey || isForbiddenInlineImageUrl(uploaded.imageUrl)) {
+          throw new Error('ছবি আপলোড হয়েছে কিন্তু বৈধ R2 URL পাওয়া যায়নি।');
+        }
+        uncommittedUpload = {
+          imageUrl: uploaded.imageUrl,
+          imageKey: uploaded.imageKey,
+        };
+
+        setBulkRows((prev) =>
+          prev.map((r) =>
+            r.rowId === row.rowId ? { ...r, uploadState: 'saving', progress: 100 } : r
+          )
+        );
+
+        const existingImages = sanitizeStoredImageUrls(
+          Array.isArray(targetProd.images) && targetProd.images.length > 0
+            ? targetProd.images
+            : targetProd.imageUrl || targetProd.image
+            ? [targetProd.imageUrl || targetProd.image]
+            : []
+        );
+        const nextImages = [
+          uploaded.imageUrl,
+          ...existingImages.filter((u) => u !== uploaded.imageUrl),
+        ].slice(0, 6);
+
+        const ingList = Array.isArray(targetProd.ingredients) ? targetProd.ingredients : [];
+        const szList = Array.isArray(targetProd.sizes) ? targetProd.sizes : [];
+
+        const fullR2Payload = buildNormalizedProductPayload({
+          source: {
+            ...targetProd,
+            image: uploaded.imageUrl,
+            imageUrl: uploaded.imageUrl,
+            imageKey: uploaded.imageKey.slice(0, 320),
+            images: nextImages,
+          },
+          existingData: targetProd as unknown as Record<string, unknown>,
+          allCategories,
+          ingredientsList: ingList,
+          sizesList: szList,
+          cleanImages: nextImages,
+          forFullSet: true,
+          actorUid: authSession.uid,
+        });
+
+        const nowIso = new Date().toISOString();
+        const r2Res = await r2UpsertStoreItems('products', {
+          ...fullR2Payload,
+          id: targetProd.id,
+          updatedAt: nowIso,
+        });
+        applyR2CollectionEnvelope('products', r2Res.envelope);
+
+        latestProductMap.set(targetProd.id, {
+          ...targetProd,
+          image: uploaded.imageUrl,
+          imageUrl: uploaded.imageUrl,
+          imageKey: uploaded.imageKey.slice(0, 320),
+          images: nextImages,
+        });
+
+        const committedUrl = uploaded.imageUrl;
+        const committedKey = uploaded.imageKey.slice(0, 320);
+        uncommittedUpload = null;
+
+        if (db) {
+          const activeDb = db;
+          const actorUid = authSession.uid;
+          void tryFirestoreMirror(`bulk_image_save:${targetProd.id}`, async () => {
+            const productRef = doc(activeDb, 'products', targetProd.id);
+            const existingSnap = await fetchDocFromServer(productRef).catch(() => null);
+            if (existingSnap?.exists()) {
+              const existingData = existingSnap.data() as Record<string, unknown>;
+              const updatePayload = isExistingProductDocRuleReady(existingData)
+                ? {
+                    image: committedUrl,
+                    imageUrl: committedUrl,
+                    imageKey: committedKey,
+                    images: nextImages,
+                    updatedBy: actorUid.slice(0, 254),
+                    updatedAt: serverTimestamp(),
+                  }
+                : buildPartialProductUpdatePayload({
+                    draft: {
+                      ...targetProd,
+                      image: committedUrl,
+                      imageUrl: committedUrl,
+                      imageKey: committedKey,
+                      images: nextImages,
+                    },
+                    original: targetProd,
+                    allCategories,
+                    existingData,
+                    ingredientsList: ingList,
+                    sizesList: szList,
+                    cleanImages: nextImages,
+                    actorUid,
+                  });
+              await updateDoc(productRef, updatePayload);
+            } else {
+              await setDoc(productRef, {
+                ...fullR2Payload,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          });
+        }
+
+        uploadedCount += 1;
+        setBulkRows((prev) =>
+          prev.map((r) =>
+            r.rowId === row.rowId
+              ? {
+                  ...r,
+                  uploadState: 'completed',
+                  progress: 100,
+                  uploadedUrl: committedUrl,
+                }
+              : r
+          )
+        );
+      } catch (err) {
+        if (uncommittedUpload) {
+          void deleteCatalogImageFromStorage({
+            imageKey: uncommittedUpload.imageKey,
+            imageUrl: uncommittedUpload.imageUrl,
+          }).catch(() => undefined);
+        }
+        failedCount += 1;
+        setBulkRows((prev) =>
+          prev.map((r) =>
+            r.rowId === row.rowId
+              ? {
+                  ...r,
+                  uploadState: 'failed',
+                  errorMessage:
+                    err instanceof Error && err.message
+                      ? err.message
+                      : 'ছবি আপলোড/সংরক্ষণ ব্যর্থ হয়েছে।',
+                }
+              : r
+          )
+        );
+      }
+    }
+
+    const totalCompletedNow = bulkRowsRef.current.filter(
+      (r) => r.uploadState === 'completed'
+    ).length;
+    const totalSkippedNow = bulkRowsRef.current.filter(
+      (r) => !r.selectedProductId || Boolean(r.validationError)
+    ).length;
+
+    setBulkSummary({
+      uploaded: totalCompletedNow,
+      failed: failedCount,
+      skipped: totalSkippedNow,
+    });
+    setBulkRunning(false);
+
+    if (uploadedCount > 0) {
+      void logAdminActivity(
+        'bulk_image_upload',
+        'products',
+        'bulk-upload',
+        `Bulk uploaded ${uploadedCount} product photos`,
+        `Bulk uploaded ${uploadedCount} product image(s) to Cloudflare R2`
+      );
+      setFeedback({
+        type: failedCount > 0 ? 'error' : 'success',
+        message:
+          failedCount > 0
+            ? `বাল্ক আপলোড আংশিক সম্পন্ন: ${uploadedCount}টি সফল, ${failedCount}টি ব্যর্থ (মডাল থেকে Retry করুন)।`
+            : `বাল্ক আপলোড সম্পন্ন: ${uploadedCount}টি পণ্যের ছবি সফলভাবে R2 ও ডাটাবেসে সংরক্ষণ হয়েছে।`,
+      });
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editing || saving || editorUploadProgress !== null) return;
 
-    // 1. Product data validation BEFORE any Firestore write
+    // 1. Product data validation BEFORE any write
     const nameBn = editing.name.trim();
     const nameEn = editing.nameEn.trim();
     if (!nameBn) {
@@ -1098,7 +1347,14 @@ export function AdminProductsPanel() {
       });
       return;
     }
+
     let resolvedTargetId = isCreateMode ? editing.id : editTargetId;
+    if (isCreateMode) {
+      const existingIds = new Set(allProducts.map((p) => p.id));
+      if (existingIds.has(resolvedTargetId)) {
+        resolvedTargetId = `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      }
+    }
 
     setSaving(true);
     setFeedback(null);
@@ -1107,7 +1363,7 @@ export function AdminProductsPanel() {
     let authSession: VerifiedWriteSession | null = null;
     const existingIssues: string[] = [];
     const preflightIssues: string[] = [];
-    let operationLabel: 'CREATE' | 'UPDATE' = isCreateMode ? 'CREATE' : 'UPDATE';
+    const operationLabel: 'CREATE' | 'UPDATE' = isCreateMode ? 'CREATE' : 'UPDATE';
 
     try {
       // 2. Firebase Auth + Admin authorization verification
@@ -1116,7 +1372,7 @@ export function AdminProductsPanel() {
         requiredPermission: isCreateMode ? 'products_add' : 'products_edit',
       });
 
-      // 3. Build final image list (prioritizing validated primary Image URL input + gallery slots)
+      // 3. Build final image list
       const slotUrls = editorImageSlots
         .filter((slot) => !isForbiddenInlineImageUrl(slot.url))
         .map((slot) => slot.url);
@@ -1162,62 +1418,113 @@ export function AdminProductsPanel() {
         images: nextImages,
       };
 
-      // 4. Explicit Product Create vs Update (never silently fall back from Edit to Create)
-      let previousR2Urls: string[] = [];
-      let committedRef: ReturnType<typeof doc>;
-      if (isCreateMode) {
-        const created = await createNewProductDoc({
-          draft: draftProduct,
-          ingredientsList: ingredients,
-          sizesList: sizes,
-          cleanImages: nextImages,
-          authSession,
-          preflightIssuesOut: preflightIssues,
-          onOperation: (op) => {
-            operationLabel = op;
-          },
-          onDocumentId: (id) => {
-            resolvedTargetId = id;
-          },
-        });
-        committedRef = created.productRef;
-      } else {
-        const updated = await updateExistingProductDoc({
-          draft: draftProduct,
-          original: editingOriginal?.product ?? null,
-          ingredientsList: ingredients,
-          sizesList: sizes,
-          cleanImages: nextImages,
-          authSession,
-          preflightIssuesOut: preflightIssues,
-          existingIssuesOut: existingIssues,
-          onOperation: (op) => {
-            operationLabel = op;
-          },
-        });
-        committedRef = updated.productRef;
-        previousR2Urls = collectProductR2ImageUrls(updated.existingData);
+      const existingDataObj = editingOriginal?.product as unknown as Record<string, unknown> | undefined;
+      const fullPayload = buildNormalizedProductPayload({
+        source: draftProduct,
+        existingData: isCreateMode ? undefined : existingDataObj,
+        allCategories,
+        ingredientsList: ingredients,
+        sizesList: sizes,
+        cleanImages: nextImages,
+        forFullSet: true,
+        actorUid: authSession.uid,
+      });
+
+      const nowIso = new Date().toISOString();
+      const r2Payload: Record<string, unknown> = {
+        ...fullPayload,
+        id: resolvedTargetId,
+        old_price:
+          typeof draftProduct.old_price === 'number' &&
+          Number.isFinite(draftProduct.old_price) &&
+          draftProduct.old_price > 0
+            ? Math.min(1000000, Math.max(0, Number(draftProduct.old_price)))
+            : 0,
+        archivedAt: draftProduct.deleted ? draftProduct.archivedAt || nowIso : '',
+        updatedAt: nowIso,
+      };
+      if (isCreateMode && !r2Payload.createdAt) {
+        r2Payload.createdAt = nowIso;
       }
 
-      // 5. Verify Firestore write persisted before cleaning replaced R2 files
-      const verifiedSnap = await fetchDocFromServer(committedRef);
-      if (!verifiedSnap.exists()) {
-        throw new Error('Firestore-এ পণ্য সংরক্ষণ যাচাই করা যায়নি।');
+      assertValidProductWritePreflight(
+        {
+          docId: resolvedTargetId,
+          payload: { ...fullPayload, updatedAt: serverTimestamp(), ...(isCreateMode ? { createdAt: serverTimestamp() } : {}) },
+          existingData: isCreateMode ? undefined : existingDataObj,
+          isCreate: isCreateMode,
+        },
+        preflightIssues
+      );
+
+      logProductSaveDebug({
+        mode: operationLabel,
+        documentId: resolvedTargetId,
+        method: isCreateMode ? 'setDoc' : 'updateDoc',
+        authSession,
+        editingExistingDocument: !isCreateMode,
+        existingDocument: !isCreateMode,
+        payload: r2Payload,
+      });
+
+      // 4. Commit to Cloudflare R2 Primary
+      const r2Res = await r2UpsertStoreItems('products', r2Payload);
+      applyR2CollectionEnvelope('products', r2Res.envelope);
+
+      const previousR2Urls = !isCreateMode && editingOriginal
+        ? collectProductR2ImageUrls(editingOriginal.product)
+        : [];
+
+      // 5. Non-blocking Firestore mirror (skipped gracefully if Firestore hits quota or permissions)
+      if (db) {
+        const activeDb = db;
+        const actorUid = authSession.uid;
+        void tryFirestoreMirror(`product_save:${resolvedTargetId}`, async () => {
+          const productRef = doc(activeDb, 'products', resolvedTargetId);
+          if (isCreateMode) {
+            await setDoc(productRef, {
+              ...fullPayload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            const existingSnap = await fetchDocFromServer(productRef).catch(() => null);
+            if (existingSnap?.exists()) {
+              const fsExisting = existingSnap.data() as Record<string, unknown>;
+              const updatePayload = buildPartialProductUpdatePayload({
+                draft: draftProduct,
+                original: editingOriginal?.product ?? null,
+                allCategories,
+                existingData: fsExisting,
+                ingredientsList: ingredients,
+                sizesList: sizes,
+                cleanImages: nextImages,
+                actorUid,
+              });
+              await updateDoc(productRef, updatePayload);
+            } else {
+              await setDoc(productRef, {
+                ...fullPayload,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+        });
       }
 
-      // Identify any session-uploaded R2 keys that were NOT saved into nextImages (e.g., user uploaded A then replaced with B before Save)
+      // 6. Clean up discarded/evicted R2 images now that R2 catalog state is persisted
       const retainedR2Keys = new Set(nextImages.map((u) => extractR2ImageKey(u)).filter(Boolean));
       const discardedSessionKeys = Array.from(sessionUploadedR2KeysRef.current).filter(
         (key) => !retainedR2Keys.has(key)
       );
       sessionUploadedR2KeysRef.current.clear();
 
-      // Safe cleanup: delete unreferenced replaced/removed old R2 images + discarded session uploads ONLY AFTER Firestore verify succeeds
       const replacedOrRemovedR2Urls = previousR2Urls.filter(
         (oldUrl) => !nextImages.includes(oldUrl)
       );
       if (replacedOrRemovedR2Urls.length > 0) {
-        await safeDeleteUnreferencedR2Urls({
+        void safeDeleteUnreferencedR2Urls({
           urls: replacedOrRemovedR2Urls,
           exclude: { collection: 'products', docId: resolvedTargetId },
           snapshot: {
@@ -1232,7 +1539,7 @@ export function AdminProductsPanel() {
         });
       }
       if (discardedSessionKeys.length > 0) {
-        await Promise.allSettled(
+        void Promise.allSettled(
           discardedSessionKeys.map((key) =>
             deleteCatalogImageFromStorage({ imageKey: key })
           )
@@ -1240,21 +1547,16 @@ export function AdminProductsPanel() {
       }
 
       const committedOperation = isCreateMode ? 'create' : 'update';
-      try {
-        await logAdminActivity(
-          committedOperation,
-          'products',
-          resolvedTargetId,
-          nameEn,
-          `${committedOperation === 'create' ? 'Created' : 'Updated'} product ${nameBn}`
-        );
-      } catch {
-        // Non-blocking audit log
-      }
+      void logAdminActivity(
+        committedOperation,
+        'products',
+        resolvedTargetId,
+        nameEn,
+        `${committedOperation === 'create' ? 'Created' : 'Updated'} product ${nameBn} in R2`
+      );
 
-      // 6. Save Success only after real Firestore write & verification complete
       closeEditor({ skipUncommittedCleanup: true });
-      setFeedback({ type: 'success', message: 'পণ্য সফলভাবে সংরক্ষণ হয়েছে।' });
+      setFeedback({ type: 'success', message: 'পণ্য সফলভাবে Cloudflare R2-তে সংরক্ষণ হয়েছে।' });
     } catch (err) {
       const mappedMessage = mapCatalogSaveError(err, 'product_save', {
         collection: 'products',
@@ -1271,13 +1573,6 @@ export function AdminProductsPanel() {
         type: 'error',
         message: mappedMessage,
       });
-      if (import.meta.env.DEV) {
-        try {
-          handleFirestoreError(err, OperationType.WRITE, `products/${resolvedTargetId}`);
-        } catch {
-          // Logged for console diagnostics
-        }
-      }
     } finally {
       setSaving(false);
     }
@@ -1287,82 +1582,83 @@ export function AdminProductsPanel() {
     if (busyProductId) return;
     setBusyProductId(prod.id);
     let authSession: VerifiedWriteSession | null = null;
-    let existingIssues: string[] = [];
+    const existingIssues: string[] = [];
     const preflightIssues: string[] = [];
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'products_edit',
       });
-      const firestore = requireDb();
-      const productRef = doc(firestore, 'products', prod.id);
-      const existingSnap = await fetchDocFromServer(productRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          'The product no longer exists. Refresh the page and try again.'
-        );
-      }
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      existingIssues = inspectExistingProductIssues(existingData);
       const nextVis = prod.visible === false;
       const cleanImages = sanitizeStoredImageUrls(
-        Array.isArray(existingData.images) && existingData.images.length > 0
-          ? existingData.images
-          : Array.isArray(prod.images) && prod.images.length > 0
+        Array.isArray(prod.images) && prod.images.length > 0
           ? prod.images
-          : prod.image
-          ? [prod.image]
+          : prod.imageUrl || prod.image
+          ? [prod.imageUrl || prod.image]
           : []
       );
-      const ingList = Array.isArray(existingData.ingredients)
-        ? (existingData.ingredients as string[])
-        : Array.isArray(prod.ingredients)
-        ? prod.ingredients
-        : [];
-      const szList = Array.isArray(existingData.sizes)
-        ? (existingData.sizes as string[])
-        : Array.isArray(prod.sizes)
-        ? prod.sizes
-        : [];
+      const ingList = Array.isArray(prod.ingredients) ? prod.ingredients : [];
+      const szList = Array.isArray(prod.sizes) ? prod.sizes : [];
 
-      const updatePayload = isExistingProductDocRuleReady(existingData)
-        ? {
-            visible: nextVis,
-            status: nextVis ? 'published' : 'draft',
-            updatedBy: authSession.uid.slice(0, 254),
-            updatedAt: serverTimestamp(),
-          }
-        : buildPartialProductUpdatePayload({
-            draft: { ...prod, visible: nextVis },
-            original: prod,
-            allCategories,
-            existingData,
-            ingredientsList: ingList,
-            sizesList: szList,
-            cleanImages,
-            actorUid: authSession.uid,
-          });
-      assertValidProductWritePreflight(
-        {
-          docId: productRef.id,
-          payload: updatePayload,
-          existingData,
-          isCreate: false,
+      const fullPayload = buildNormalizedProductPayload({
+        source: {
+          ...prod,
+          visible: nextVis,
+          status: nextVis ? 'published' : 'draft',
         },
-        preflightIssues
-      );
-      logProductSaveDebug({
-        mode: 'UPDATE',
-        documentId: productRef.id,
-        method: 'updateDoc',
-        authSession,
-        editingExistingDocument: true,
-        existingDocument: true,
-        payload: updatePayload,
+        existingData: prod as unknown as Record<string, unknown>,
+        allCategories,
+        ingredientsList: ingList,
+        sizesList: szList,
+        cleanImages,
+        forFullSet: true,
+        actorUid: authSession.uid,
       });
-      await updateDoc(productRef, updatePayload);
-      await logAdminActivity(
+
+      const r2Res = await r2UpsertStoreItems('products', {
+        ...fullPayload,
+        id: prod.id,
+        updatedAt: new Date().toISOString(),
+      });
+      applyR2CollectionEnvelope('products', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        const actorUid = authSession.uid;
+        void tryFirestoreMirror(`product_visibility:${prod.id}`, async () => {
+          const productRef = doc(activeDb, 'products', prod.id);
+          const existingSnap = await fetchDocFromServer(productRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const updatePayload = isExistingProductDocRuleReady(existingData)
+              ? {
+                  visible: nextVis,
+                  status: nextVis ? 'published' : 'draft',
+                  updatedBy: actorUid.slice(0, 254),
+                  updatedAt: serverTimestamp(),
+                }
+              : buildPartialProductUpdatePayload({
+                  draft: { ...prod, visible: nextVis },
+                  original: prod,
+                  allCategories,
+                  existingData,
+                  ingredientsList: ingList,
+                  sizesList: szList,
+                  cleanImages,
+                  actorUid,
+                });
+            await updateDoc(productRef, updatePayload);
+          } else {
+            await setDoc(productRef, {
+              ...fullPayload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        });
+      }
+
+      void logAdminActivity(
         nextVis ? 'show' : 'hide',
         'products',
         prod.id,
@@ -1391,82 +1687,81 @@ export function AdminProductsPanel() {
     if (busyProductId) return;
     setBusyProductId(prod.id);
     let authSession: VerifiedWriteSession | null = null;
-    let existingIssues: string[] = [];
+    const existingIssues: string[] = [];
     const preflightIssues: string[] = [];
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'products_edit',
       });
-      const firestore = requireDb();
-      const productRef = doc(firestore, 'products', prod.id);
-      const existingSnap = await fetchDocFromServer(productRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          'The product no longer exists. Refresh the page and try again.'
-        );
-      }
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      existingIssues = inspectExistingProductIssues(existingData);
       const nextDeleted = !prod.deleted;
+      const nowIso = new Date().toISOString();
       const cleanImages = sanitizeStoredImageUrls(
-        Array.isArray(existingData.images) && existingData.images.length > 0
-          ? existingData.images
-          : Array.isArray(prod.images) && prod.images.length > 0
+        Array.isArray(prod.images) && prod.images.length > 0
           ? prod.images
-          : prod.image
-          ? [prod.image]
+          : prod.imageUrl || prod.image
+          ? [prod.imageUrl || prod.image]
           : []
       );
-      const ingList = Array.isArray(existingData.ingredients)
-        ? (existingData.ingredients as string[])
-        : Array.isArray(prod.ingredients)
-        ? prod.ingredients
-        : [];
-      const szList = Array.isArray(existingData.sizes)
-        ? (existingData.sizes as string[])
-        : Array.isArray(prod.sizes)
-        ? prod.sizes
-        : [];
+      const ingList = Array.isArray(prod.ingredients) ? prod.ingredients : [];
+      const szList = Array.isArray(prod.sizes) ? prod.sizes : [];
 
-      const updatePayload = isExistingProductDocRuleReady(existingData)
-        ? {
-            deleted: nextDeleted,
-            status: nextDeleted ? 'archived' : 'published',
-            updatedBy: authSession.uid.slice(0, 254),
-            updatedAt: serverTimestamp(),
-          }
-        : buildPartialProductUpdatePayload({
-            draft: { ...prod, deleted: nextDeleted },
-            original: prod,
-            allCategories,
-            existingData,
-            ingredientsList: ingList,
-            sizesList: szList,
-            cleanImages,
-            actorUid: authSession.uid,
-          });
-      assertValidProductWritePreflight(
-        {
-          docId: productRef.id,
-          payload: updatePayload,
-          existingData,
-          isCreate: false,
+      const fullPayload = buildNormalizedProductPayload({
+        source: {
+          ...prod,
+          deleted: nextDeleted,
+          status: nextDeleted ? 'archived' : 'published',
         },
-        preflightIssues
-      );
-      logProductSaveDebug({
-        mode: 'UPDATE',
-        documentId: productRef.id,
-        method: 'updateDoc',
-        authSession,
-        editingExistingDocument: true,
-        existingDocument: true,
-        payload: updatePayload,
+        existingData: prod as unknown as Record<string, unknown>,
+        allCategories,
+        ingredientsList: ingList,
+        sizesList: szList,
+        cleanImages,
+        forFullSet: true,
+        actorUid: authSession.uid,
       });
-      await updateDoc(productRef, updatePayload);
-      await logAdminActivity(
+
+      const r2Res = await r2UpsertStoreItems('products', {
+        ...fullPayload,
+        id: prod.id,
+        deleted: nextDeleted,
+        status: nextDeleted ? 'archived' : 'published',
+        archivedAt: nextDeleted ? nowIso : '',
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('products', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        const actorUid = authSession.uid;
+        void tryFirestoreMirror(`product_archive:${prod.id}`, async () => {
+          const productRef = doc(activeDb, 'products', prod.id);
+          const existingSnap = await fetchDocFromServer(productRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const updatePayload = isExistingProductDocRuleReady(existingData)
+              ? {
+                  deleted: nextDeleted,
+                  status: nextDeleted ? 'archived' : 'published',
+                  updatedBy: actorUid.slice(0, 254),
+                  updatedAt: serverTimestamp(),
+                }
+              : buildPartialProductUpdatePayload({
+                  draft: { ...prod, deleted: nextDeleted },
+                  original: prod,
+                  allCategories,
+                  existingData,
+                  ingredientsList: ingList,
+                  sizesList: szList,
+                  cleanImages,
+                  actorUid,
+                });
+            await updateDoc(productRef, updatePayload);
+          }
+        });
+      }
+
+      void logAdminActivity(
         nextDeleted ? 'archive' : 'restore',
         'products',
         prod.id,
@@ -1505,24 +1800,24 @@ export function AdminProductsPanel() {
         hasPermission,
         requiredPermission: 'products_delete',
       });
-      const firestore = requireDb();
-      const productRef = doc(firestore, 'products', target.id);
-      const existingSnap = await fetchDocFromServer(productRef).catch(() => null);
-      const r2UrlsToDelete = Array.from(
-        new Set([
-          ...collectProductR2ImageUrls(target),
-          ...collectProductR2ImageUrls(
-            existingSnap && existingSnap.exists()
-              ? (existingSnap.data() as Record<string, unknown>)
-              : undefined
-          ),
-        ])
-      );
+      const r2UrlsToDelete = collectProductR2ImageUrls(target);
 
-      await deleteDoc(productRef);
+      const r2Res = await r2DeleteStoreItem('products', target.id);
+      applyR2CollectionEnvelope('products', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`product_delete:${target.id}`, async () => {
+          const productRef = doc(activeDb, 'products', target.id);
+          const existingSnap = await fetchDocFromServer(productRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            await deleteDoc(productRef);
+          }
+        });
+      }
 
       if (r2UrlsToDelete.length > 0) {
-        await safeDeleteUnreferencedR2Urls({
+        void safeDeleteUnreferencedR2Urls({
           urls: r2UrlsToDelete,
           exclude: { collection: 'products', docId: target.id },
           snapshot: {
@@ -1537,7 +1832,7 @@ export function AdminProductsPanel() {
         });
       }
 
-      await logAdminActivity('delete', 'products', target.id, target.nameEn || target.name);
+      void logAdminActivity('delete', 'products', target.id, target.nameEn || target.name);
       if (editing?.id === target.id) {
         closeEditor();
       }
@@ -1555,11 +1850,6 @@ export function AdminProductsPanel() {
           authSession,
         }),
       });
-      try {
-        handleFirestoreError(err, OperationType.DELETE, `products/${target.id}`);
-      } catch {
-        // Logged
-      }
     } finally {
       setDeletingProduct(false);
     }
@@ -1569,80 +1859,70 @@ export function AdminProductsPanel() {
     if (busyProductId) return;
     setBusyProductId(prod.id);
     let authSession: VerifiedWriteSession | null = null;
-    let existingIssues: string[] = [];
+    const existingIssues: string[] = [];
     const preflightIssues: string[] = [];
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'products_edit',
       });
-      const firestore = requireDb();
-      const productRef = doc(firestore, 'products', prod.id);
-      const existingSnap = await fetchDocFromServer(productRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          'The product no longer exists. Refresh the page and try again.'
-        );
-      }
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      existingIssues = inspectExistingProductIssues(existingData);
       const nextFeatured = !prod.featured;
       const cleanImages = sanitizeStoredImageUrls(
-        Array.isArray(existingData.images) && existingData.images.length > 0
-          ? existingData.images
-          : Array.isArray(prod.images) && prod.images.length > 0
+        Array.isArray(prod.images) && prod.images.length > 0
           ? prod.images
-          : prod.image
-          ? [prod.image]
+          : prod.imageUrl || prod.image
+          ? [prod.imageUrl || prod.image]
           : []
       );
-      const ingList = Array.isArray(existingData.ingredients)
-        ? (existingData.ingredients as string[])
-        : Array.isArray(prod.ingredients)
-        ? prod.ingredients
-        : [];
-      const szList = Array.isArray(existingData.sizes)
-        ? (existingData.sizes as string[])
-        : Array.isArray(prod.sizes)
-        ? prod.sizes
-        : [];
+      const ingList = Array.isArray(prod.ingredients) ? prod.ingredients : [];
+      const szList = Array.isArray(prod.sizes) ? prod.sizes : [];
 
-      const updatePayload = isExistingProductDocRuleReady(existingData)
-        ? {
-            featured: nextFeatured,
-            updatedBy: authSession.uid.slice(0, 254),
-            updatedAt: serverTimestamp(),
-          }
-        : buildPartialProductUpdatePayload({
-            draft: { ...prod, featured: nextFeatured },
-            original: prod,
-            allCategories,
-            existingData,
-            ingredientsList: ingList,
-            sizesList: szList,
-            cleanImages,
-            actorUid: authSession.uid,
-          });
-      assertValidProductWritePreflight(
-        {
-          docId: productRef.id,
-          payload: updatePayload,
-          existingData,
-          isCreate: false,
-        },
-        preflightIssues
-      );
-      logProductSaveDebug({
-        mode: 'UPDATE',
-        documentId: productRef.id,
-        method: 'updateDoc',
-        authSession,
-        editingExistingDocument: true,
-        existingDocument: true,
-        payload: updatePayload,
+      const fullPayload = buildNormalizedProductPayload({
+        source: { ...prod, featured: nextFeatured },
+        existingData: prod as unknown as Record<string, unknown>,
+        allCategories,
+        ingredientsList: ingList,
+        sizesList: szList,
+        cleanImages,
+        forFullSet: true,
+        actorUid: authSession.uid,
       });
-      await updateDoc(productRef, updatePayload);
+
+      const r2Res = await r2UpsertStoreItems('products', {
+        ...fullPayload,
+        id: prod.id,
+        updatedAt: new Date().toISOString(),
+      });
+      applyR2CollectionEnvelope('products', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        const actorUid = authSession.uid;
+        void tryFirestoreMirror(`product_featured:${prod.id}`, async () => {
+          const productRef = doc(activeDb, 'products', prod.id);
+          const existingSnap = await fetchDocFromServer(productRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const updatePayload = isExistingProductDocRuleReady(existingData)
+              ? {
+                  featured: nextFeatured,
+                  updatedBy: actorUid.slice(0, 254),
+                  updatedAt: serverTimestamp(),
+                }
+              : buildPartialProductUpdatePayload({
+                  draft: { ...prod, featured: nextFeatured },
+                  original: prod,
+                  allCategories,
+                  existingData,
+                  ingredientsList: ingList,
+                  sizesList: szList,
+                  cleanImages,
+                  actorUid,
+                });
+            await updateDoc(productRef, updatePayload);
+          }
+        });
+      }
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -1718,6 +1998,16 @@ export function AdminProductsPanel() {
             <RefreshCw className={`h-3.5 w-3.5 ${refreshingStoreData ? 'animate-spin' : ''}`} />
             <span>{refreshingStoreData ? 'Refreshing...' : 'Refresh'}</span>
           </button>
+          {canEdit && (
+            <button
+              type="button"
+              onClick={() => setBulkUploadOpen(true)}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-[#1C1917] bg-white px-4 py-2.5 text-xs font-semibold text-[#1C1917] transition-colors hover:bg-[#1C1917] hover:text-white"
+            >
+              <Upload className="h-4 w-4" />
+              <span>Bulk Upload Photos</span>
+            </button>
+          )}
           {canAdd && (
             <button
               type="button"
@@ -3049,6 +3339,368 @@ export function AdminProductsPanel() {
           </div>
         </div>
       )}
+
+      {/* Smart Bulk Product Image Upload Modal */}
+      {bulkUploadOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Bulk Product Image Upload"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5"
+        >
+          <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#E7E5E4] bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#E7E5E4] px-5 py-4">
+              <div>
+                <h3 className="font-display text-xl font-bold text-[#1C1917]">
+                  Bulk Product Image Upload
+                </h3>
+                <p className="text-xs text-[#57534E]">
+                  Select multiple JPG, JPEG, PNG, or WEBP product photos (max 5 MB each). Filenames are auto-matched safely and require confirmation for ambiguous names.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={bulkRunning}
+                onClick={closeBulkModal}
+                className="cursor-pointer rounded-lg p-1.5 text-[#78716C] hover:bg-[#F5F4F0] disabled:opacity-40"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-5">
+              {/* Dropzone */}
+              <label
+                onDragOver={(ev) => {
+                  ev.preventDefault();
+                  setBulkDragActive(true);
+                }}
+                onDragLeave={() => setBulkDragActive(false)}
+                onDrop={(ev) => {
+                  ev.preventDefault();
+                  setBulkDragActive(false);
+                  if (bulkRunning) return;
+                  const dropped = ev.dataTransfer.files ? Array.from(ev.dataTransfer.files) : [];
+                  addFilesToBulkQueue(dropped);
+                }}
+                className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-4 py-6 text-center transition-colors ${
+                  bulkDragActive
+                    ? 'border-[#DC1F26] bg-red-50/40 text-[#DC1F26]'
+                    : 'border-[#D6D3D1] bg-[#FAFAF8] text-[#44403C] hover:border-[#DC1F26]'
+                }`}
+              >
+                <ImagePlus className="h-7 w-7 text-[#DC1F26]" />
+                <div className="text-xs font-semibold text-[#1C1917]">
+                  Click to choose product photos or drag &amp; drop files here
+                </div>
+                <div className="text-[11px] text-[#78716C]">
+                  Examples: <span className="font-mono">chicken-burger.jpg</span>,{' '}
+                  <span className="font-mono">pm-cherry-sendwich.webp</span>,{' '}
+                  <span className="font-mono">চিকেন বার্গার.png</span>
+                </div>
+                <input
+                  type="file"
+                  multiple
+                  disabled={bulkRunning}
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                  onChange={(ev) => {
+                    const list = ev.target.files ? Array.from(ev.target.files) : [];
+                    ev.target.value = '';
+                    addFilesToBulkQueue(list);
+                  }}
+                  className="hidden"
+                />
+              </label>
+
+              {bulkModalError && (
+                <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{bulkModalError}</span>
+                </div>
+              )}
+
+              {bulkSummary && (
+                <div className="rounded-xl border border-[#E7E5E4] bg-[#FAFAF8] px-4 py-3 text-xs text-[#1C1917]">
+                  <span className="font-bold">Run Summary: </span>
+                  <span className="text-emerald-700 font-semibold">
+                    {bulkSummary.uploaded} Uploaded
+                  </span>{' '}
+                  ·{' '}
+                  <span className="text-red-700 font-semibold">
+                    {bulkSummary.failed} Failed
+                  </span>{' '}
+                  ·{' '}
+                  <span className="text-amber-700 font-semibold">
+                    {bulkSummary.skipped} Unmatched / Skipped
+                  </span>
+                </div>
+              )}
+
+              {/* Queue Summary Bar */}
+              {bulkRows.length > 0 && (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E7E5E4] bg-[#FAFAF8] px-3.5 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-3 tabular-nums">
+                      <span>
+                        Total: <strong>{bulkRows.length}</strong>
+                      </span>
+                      <span className="text-emerald-700">
+                        Confirmed:{' '}
+                        <strong>
+                          {bulkRows.filter((r) => !r.validationError && Boolean(r.selectedProductId)).length}
+                        </strong>
+                      </span>
+                      <span className="text-amber-700">
+                        Needs Confirm:{' '}
+                        <strong>
+                          {
+                            bulkRows.filter(
+                              (r) =>
+                                !r.validationError &&
+                                r.matchResult.status === 'ambiguous' &&
+                                !r.selectedProductId
+                            ).length
+                          }
+                        </strong>
+                      </span>
+                      <span className="text-[#57534E]">
+                        Unmatched/Invalid:{' '}
+                        <strong>
+                          {
+                            bulkRows.filter(
+                              (r) =>
+                                Boolean(r.validationError) ||
+                                (!r.selectedProductId && r.matchResult.status === 'unmatched')
+                            ).length
+                          }
+                        </strong>
+                      </span>
+                    </div>
+                    {!bulkRunning && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          revokeAllBulkPreviews(bulkRows);
+                          setBulkRows([]);
+                          setBulkSummary(null);
+                          setBulkModalError(null);
+                        }}
+                        className="cursor-pointer text-[11px] font-semibold text-red-700 hover:underline"
+                      >
+                        Clear Queue
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Preview Table */}
+                  <div className="divide-y divide-[#F5F4F0] rounded-xl border border-[#E7E5E4]">
+                    {bulkRows.map((row) => {
+                      const matchedProduct = row.selectedProductId
+                        ? sortedBulkProductOptions.find((p) => p.id === row.selectedProductId)
+                        : undefined;
+                      const candidateIds = new Set(
+                        row.matchResult.candidates.map((c) => c.productId)
+                      );
+                      return (
+                        <div
+                          key={row.rowId}
+                          className="flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="flex min-w-0 items-center gap-3">
+                            <img
+                              src={row.previewUrl}
+                              alt={row.file.name}
+                              className="h-14 w-16 shrink-0 rounded-lg border border-[#E7E5E4] object-cover bg-[#F5F4F0]"
+                            />
+                            <div className="min-w-0 space-y-1">
+                              <p className="truncate font-mono text-xs font-semibold text-[#1C1917]">
+                                {row.file.name}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                <span
+                                  className={`inline-flex items-center rounded px-1.5 py-0.5 font-semibold ${
+                                    row.validationError
+                                      ? 'bg-red-50 text-red-700'
+                                      : row.matchResult.status === 'matched'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : row.matchResult.status === 'ambiguous'
+                                      ? 'bg-amber-50 text-amber-800'
+                                      : 'bg-[#F5F4F0] text-[#57534E]'
+                                  }`}
+                                >
+                                  {row.validationError
+                                    ? 'Invalid file'
+                                    : row.matchResult.status === 'matched'
+                                    ? row.matchResult.statusLabel
+                                    : row.matchResult.status === 'ambiguous'
+                                    ? 'Possible match — please confirm'
+                                    : 'Unmatched'}
+                                </span>
+                                <span className="font-mono text-[#78716C] tabular-nums">
+                                  {(row.file.size / 1024).toFixed(0)} KB
+                                </span>
+                              </div>
+                              {row.errorMessage && (
+                                <p className="text-[11px] font-medium text-red-700">
+                                  {row.errorMessage}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-1 flex-col gap-2 sm:max-w-sm">
+                            <select
+                              disabled={
+                                bulkRunning ||
+                                Boolean(row.validationError) ||
+                                row.uploadState === 'completed'
+                              }
+                              value={row.selectedProductId}
+                              onChange={(ev) => updateBulkRowProduct(row.rowId, ev.target.value)}
+                              className={`w-full rounded-lg border px-2.5 py-1.5 text-xs focus:outline-none ${
+                                !row.selectedProductId && !row.validationError
+                                  ? 'border-amber-400 bg-amber-50/40 text-[#1C1917]'
+                                  : 'border-[#D6D3D1] bg-white text-[#1C1917]'
+                              }`}
+                            >
+                              <option value="">
+                                {row.matchResult.status === 'ambiguous'
+                                  ? '-- Select / Confirm Product --'
+                                  : '-- Select Product Manually (or Skip) --'}
+                              </option>
+                              {row.matchResult.candidates.length > 0 && (
+                                <optgroup label="Suggested Matches">
+                                  {row.matchResult.candidates.map((cand) => (
+                                    <option key={`cand-${cand.productId}`} value={cand.productId}>
+                                      {cand.nameEn} {cand.nameBn ? `(${cand.nameBn})` : ''} —{' '}
+                                      {cand.matchReason}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              <optgroup label="All Products">
+                                {sortedBulkProductOptions
+                                  .filter((p) => !candidateIds.has(p.id))
+                                  .map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.nameEn || p.name}
+                                      {p.nameBn || p.name ? ` (${p.nameBn || p.name})` : ''} · ৳
+                                      {p.price}
+                                    </option>
+                                  ))}
+                              </optgroup>
+                            </select>
+
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="truncate text-[#57534E]">
+                                {matchedProduct
+                                  ? `Target: ${matchedProduct.nameEn || matchedProduct.name} (৳${matchedProduct.price})`
+                                  : 'Will be skipped unless a product is confirmed'}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-2">
+                                {row.uploadState === 'uploading' && (
+                                  <span className="inline-flex items-center gap-1 font-semibold text-[#DC1F26] tabular-nums">
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                    Uploading {row.progress}%
+                                  </span>
+                                )}
+                                {row.uploadState === 'saving' && (
+                                  <span className="inline-flex items-center gap-1 font-semibold text-[#DC1F26]">
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                    Saving...
+                                  </span>
+                                )}
+                                {row.uploadState === 'completed' && (
+                                  <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    Saved
+                                  </span>
+                                )}
+                                {row.uploadState === 'failed' && (
+                                  <span className="font-semibold text-red-700">Failed</span>
+                                )}
+                                {!bulkRunning && (
+                                  <button
+                                    type="button"
+                                    title="Remove from queue"
+                                    onClick={() => removeBulkRow(row.rowId)}
+                                    className="cursor-pointer rounded p-1 text-[#78716C] hover:bg-[#F5F4F0] hover:text-red-700"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E7E5E4] bg-[#FAFAF8] px-5 py-3.5">
+              <p className="text-[11px] text-[#57534E]">
+                Existing product price, category, unit, Bengali/English names, and gallery photos are preserved automatically.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={bulkRunning}
+                  onClick={closeBulkModal}
+                  className="cursor-pointer rounded-lg border border-[#D6D3D1] bg-white px-4 py-2 text-xs font-semibold text-[#44403C] hover:border-[#1C1917] disabled:opacity-50"
+                >
+                  Close
+                </button>
+                {bulkRows.some((r) => r.uploadState === 'failed' && Boolean(r.selectedProductId)) && (
+                  <button
+                    type="button"
+                    disabled={bulkRunning}
+                    onClick={() => void runBulkUploadQueue(true)}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>
+                      Retry Failed (
+                      {bulkRows.filter((r) => r.uploadState === 'failed' && Boolean(r.selectedProductId)).length}
+                      )
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={
+                    bulkRunning ||
+                    bulkRows.filter(
+                      (r) =>
+                        !r.validationError &&
+                        Boolean(r.selectedProductId) &&
+                        (r.uploadState === 'pending' || r.uploadState === 'failed')
+                    ).length === 0
+                  }
+                  onClick={() => void runBulkUploadQueue(false)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#DC1F26] px-4 py-2 text-xs font-semibold text-white hover:bg-[#B91C1C] disabled:opacity-50"
+                >
+                  {bulkRunning && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>
+                    {bulkRunning
+                      ? 'Uploading to Cloudflare R2...'
+                      : `Upload Confirmed Images (${
+                          bulkRows.filter(
+                            (r) =>
+                              !r.validationError &&
+                              Boolean(r.selectedProductId) &&
+                              (r.uploadState === 'pending' || r.uploadState === 'failed')
+                          ).length
+                        })`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -3089,6 +3741,7 @@ export function AdminCategoriesPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [editing, setEditing] = useState<Category | null>(null);
   const [originalCategoryImage, setOriginalCategoryImage] = useState<string>('');
@@ -3269,12 +3922,11 @@ export function AdminCategoriesPanel() {
         hasPermission,
         requiredPermission: 'categories_manage',
       });
-      const firestore = requireDb();
+      const existingIds = new Set(allCategories.map((c) => c.id));
 
       if (isNew) {
         const rawCandidate = slug.startsWith('cat-') ? slug : `cat-${slug}`;
         const cleanCandidate = rawCandidate.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
-        const existingIds = new Set(allCategories.map((c) => c.id));
         if (
           cleanCandidate &&
           /^[a-zA-Z0-9_-]{1,128}$/.test(cleanCandidate) &&
@@ -3282,9 +3934,10 @@ export function AdminCategoriesPanel() {
         ) {
           targetDocId = cleanCandidate;
         } else {
-          targetDocId = /^[a-zA-Z0-9_-]{1,128}$/.test(editing.id)
-            ? editing.id
-            : `cat-${Date.now()}`;
+          targetDocId =
+            /^[a-zA-Z0-9_-]{1,128}$/.test(editing.id) && !existingIds.has(editing.id)
+              ? editing.id
+              : `cat-${Date.now()}`;
         }
       }
 
@@ -3295,34 +3948,6 @@ export function AdminCategoriesPanel() {
         );
       }
 
-      let catRef = doc(firestore, 'categories', targetDocId);
-      let existingSnap = await fetchDocFromServer(catRef);
-
-      if (isNew && existingSnap.exists()) {
-        targetDocId = `${targetDocId.slice(0, 110)}-${Date.now().toString(36)}`;
-        catRef = doc(firestore, 'categories', targetDocId);
-        existingSnap = await fetchDocFromServer(catRef);
-        if (existingSnap.exists()) {
-          throw new Error('A category with this ID already exists. Please retry.');
-        }
-      }
-
-      if (!isNew && !existingSnap.exists()) {
-        throw new CatalogAuthError(
-          'not-found',
-          `ক্যাটাগরি ডকুমেন্ট ("categories/${targetDocId}") Firestore-এ পাওয়া যায়নি। পেজ রিফ্রেশ করে আবার চেষ্টা করুন।`
-        );
-      }
-
-      const existingData = existingSnap.exists()
-        ? (existingSnap.data() as Record<string, unknown>)
-        : undefined;
-      const preservedValidId =
-        existingData &&
-        typeof existingData.id === 'string' &&
-        /^[a-zA-Z0-9_-]{1,128}$/.test(existingData.id)
-          ? existingData.id
-          : targetDocId;
       const nextImage = (
         editing.image || '/src/assets/images/hero_bakery_clean_1794746110066.jpg'
       ).trim();
@@ -3333,8 +3958,9 @@ export function AdminCategoriesPanel() {
         );
       }
 
+      const nowIso = new Date().toISOString();
       const payload: Record<string, unknown> = {
-        id: preservedValidId,
+        id: targetDocId,
         name: nameBn,
         nameEn,
         name_bn: nameBn,
@@ -3350,29 +3976,46 @@ export function AdminCategoriesPanel() {
         visible: isVisible,
         active: isVisible,
         deleted: Boolean(editing.deleted),
-        updatedAt: serverTimestamp(),
       };
 
-      if (isNew) {
-        await setDoc(catRef, {
-          ...payload,
-          createdAt: serverTimestamp(),
-        });
-        await logAdminActivity('create', 'categories', targetDocId, nameEn);
-      } else {
-        const updatePayload: Record<string, unknown> = {
-          ...payload,
-          ...(!hasValidTimestamp(existingData?.createdAt) ? { createdAt: serverTimestamp() } : {}),
-        };
-        for (const unknownKey of getUnknownKeys(existingData!, ALLOWED_CATEGORY_KEYS)) {
-          updatePayload[unknownKey] = deleteField();
-        }
-        await updateDoc(catRef, updatePayload);
-        await logAdminActivity('update', 'categories', targetDocId, nameEn);
+      const r2Res = await r2UpsertStoreItems('categories', {
+        ...payload,
+        ...(isNew ? { createdAt: nowIso } : {}),
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('categories', r2Res.envelope);
 
-        const prevImg = originalCategoryImage || (typeof existingData?.image === 'string' ? existingData.image : '');
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`category_save:${targetDocId}`, async () => {
+          const catRef = doc(activeDb, 'categories', targetDocId);
+          const existingSnap = await fetchDocFromServer(catRef).catch(() => null);
+          if (!existingSnap?.exists()) {
+            await setDoc(catRef, {
+              ...payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const updatePayload: Record<string, unknown> = {
+              ...payload,
+              updatedAt: serverTimestamp(),
+              ...(!hasValidTimestamp(existingData.createdAt) ? { createdAt: serverTimestamp() } : {}),
+            };
+            for (const unknownKey of getUnknownKeys(existingData, ALLOWED_CATEGORY_KEYS)) {
+              updatePayload[unknownKey] = deleteField();
+            }
+            await updateDoc(catRef, updatePayload);
+          }
+        });
+      }
+
+      void logAdminActivity(isNew ? 'create' : 'update', 'categories', targetDocId, nameEn);
+      if (!isNew) {
+        const prevImg = originalCategoryImage;
         if (prevImg && prevImg !== nextImage && isR2ImageUrl(prevImg)) {
-          await safeDeleteUnreferencedR2Urls({
+          void safeDeleteUnreferencedR2Urls({
             urls: [prevImg],
             exclude: { collection: 'categories', docId: targetDocId },
             snapshot: {
@@ -3390,7 +4033,7 @@ export function AdminCategoriesPanel() {
       setEditing(null);
       setOriginalCategoryImage('');
       setFormMode('create');
-      setMsg({ type: 'success', text: 'ক্যাটাগরি সফলভাবে সংরক্ষণ হয়েছে।' });
+      setMsg({ type: 'success', text: 'ক্যাটাগরি সফলভাবে R2-তে সংরক্ষণ হয়েছে।' });
     } catch (err) {
       setMsg({
         type: 'error',
@@ -3403,13 +4046,6 @@ export function AdminCategoriesPanel() {
           authSession,
         }),
       });
-      if (import.meta.env.DEV) {
-        try {
-          handleFirestoreError(err, OperationType.WRITE, `categories/${targetDocId}`);
-        } catch {
-          // Logged for console diagnostics
-        }
-      }
     } finally {
       setCatSaving(false);
     }
@@ -3425,57 +4061,63 @@ export function AdminCategoriesPanel() {
         hasPermission,
         requiredPermission: 'categories_manage',
       });
-      const firestore = requireDb();
-      const catRef = doc(firestore, 'categories', cat.id);
-      const existingSnap = await fetchDocFromServer(catRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `ক্যাটাগরি ("categories/${cat.id}") Firestore-এ পাওয়া যায়নি। রিফ্রেশ করে চেষ্টা করুন।`
-        );
-      }
-      const existingData = existingSnap.data() as Record<string, unknown>;
       const currentlyVisible = cat.visible !== false && cat.active !== false;
       const nextVisible = !currentlyVisible;
-      if (isExistingCategoryDocRuleReady(existingData)) {
-        await updateDoc(catRef, {
-          visible: nextVisible,
-          active: nextVisible,
-          updatedAt: serverTimestamp(),
+      const ct = getCategoryText(cat);
+      const fullCatPayload: Record<string, unknown> = {
+        id: cat.id,
+        name: ct.nameBn.slice(0, 120),
+        nameEn: (ct.nameEn || ct.nameBn).slice(0, 120),
+        name_bn: ct.nameBn.slice(0, 120),
+        name_en: (ct.nameEn || ct.nameBn).slice(0, 120),
+        slug: toSlug(cat.slug || ct.nameEn || ct.nameBn),
+        icon: (cat.icon ?? '').trim().slice(0, 40),
+        description: (ct.descriptionBn || ct.nameBn || ct.nameEn).slice(0, 600),
+        descriptionEn: ct.descriptionEn.slice(0, 600),
+        description_bn: (ct.descriptionBn || ct.nameBn || ct.nameEn).slice(0, 600),
+        description_en: ct.descriptionEn.slice(0, 600),
+        image: cat.image || '/src/assets/images/hero_bakery_clean_1794746110066.jpg',
+        order: Math.min(1000, Math.max(0, Math.round(Number(cat.order) || 1))),
+        visible: nextVisible,
+        active: nextVisible,
+        deleted: Boolean(cat.deleted),
+      };
+
+      const r2Res = await r2UpsertStoreItems('categories', {
+        ...fullCatPayload,
+        updatedAt: new Date().toISOString(),
+      });
+      applyR2CollectionEnvelope('categories', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`category_visibility:${cat.id}`, async () => {
+          const catRef = doc(activeDb, 'categories', cat.id);
+          const existingSnap = await fetchDocFromServer(catRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            if (isExistingCategoryDocRuleReady(existingData)) {
+              await updateDoc(catRef, {
+                visible: nextVisible,
+                active: nextVisible,
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              const fsPayload: Record<string, unknown> = {
+                ...fullCatPayload,
+                ...(!hasValidTimestamp(existingData.createdAt) ? { createdAt: serverTimestamp() } : {}),
+                updatedAt: serverTimestamp(),
+              };
+              for (const unknownKey of getUnknownKeys(existingData, ALLOWED_CATEGORY_KEYS)) {
+                fsPayload[unknownKey] = deleteField();
+              }
+              await updateDoc(catRef, fsPayload);
+            }
+          }
         });
-      } else {
-        const ct = getCategoryText(cat);
-        const preservedValidId =
-          typeof existingData.id === 'string' &&
-          /^[a-zA-Z0-9_-]{1,128}$/.test(existingData.id)
-            ? existingData.id
-            : cat.id;
-        const fullCatPayload: Record<string, unknown> = {
-          id: preservedValidId,
-          name: ct.nameBn.slice(0, 120),
-          nameEn: (ct.nameEn || ct.nameBn).slice(0, 120),
-          name_bn: ct.nameBn.slice(0, 120),
-          name_en: (ct.nameEn || ct.nameBn).slice(0, 120),
-          slug: toSlug(cat.slug || ct.nameEn || ct.nameBn),
-          icon: (cat.icon ?? '').trim().slice(0, 40),
-          description: (ct.descriptionBn || ct.nameBn || ct.nameEn).slice(0, 600),
-          descriptionEn: ct.descriptionEn.slice(0, 600),
-          description_bn: (ct.descriptionBn || ct.nameBn || ct.nameEn).slice(0, 600),
-          description_en: ct.descriptionEn.slice(0, 600),
-          image: cat.image || '/src/assets/images/hero_bakery_clean_1794746110066.jpg',
-          order: Math.min(1000, Math.max(0, Math.round(Number(cat.order) || 1))),
-          visible: nextVisible,
-          active: nextVisible,
-          deleted: Boolean(cat.deleted),
-          ...(!hasValidTimestamp(existingData.createdAt) ? { createdAt: serverTimestamp() } : {}),
-          updatedAt: serverTimestamp(),
-        };
-        for (const unknownKey of getUnknownKeys(existingData, ALLOWED_CATEGORY_KEYS)) {
-          fullCatPayload[unknownKey] = deleteField();
-        }
-        await updateDoc(catRef, fullCatPayload);
       }
-      await logAdminActivity(
+
+      void logAdminActivity(
         nextVisible ? 'show' : 'hide',
         'categories',
         cat.id,
@@ -3512,23 +4154,23 @@ export function AdminCategoriesPanel() {
         hasPermission,
         requiredPermission: 'categories_manage',
       });
-      const firestore = requireDb();
-      const catRef = doc(firestore, 'categories', cat.id);
-      const existingSnap = await fetchDocFromServer(catRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `ক্যাটাগরি ("categories/${cat.id}") ইতিমধ্যে ডিলিট হয়ে গেছে বা Firestore-এ নেই।`
-        );
+      const r2Res = await r2DeleteStoreItem('categories', cat.id);
+      applyR2CollectionEnvelope('categories', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`category_delete:${cat.id}`, async () => {
+          const catRef = doc(activeDb, 'categories', cat.id);
+          const existingSnap = await fetchDocFromServer(catRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            await deleteDoc(catRef);
+          }
+        });
       }
-      const existingImg =
-        typeof existingSnap.data()?.image === 'string'
-          ? (existingSnap.data().image as string)
-          : cat.image;
-      await deleteDoc(catRef);
-      if (existingImg && isR2ImageUrl(existingImg)) {
-        await safeDeleteUnreferencedR2Urls({
-          urls: [existingImg],
+
+      if (cat.image && isR2ImageUrl(cat.image)) {
+        void safeDeleteUnreferencedR2Urls({
+          urls: [cat.image],
           exclude: { collection: 'categories', docId: cat.id },
           snapshot: {
             allProducts,
@@ -3541,7 +4183,7 @@ export function AdminCategoriesPanel() {
           },
         });
       }
-      await logAdminActivity('delete', 'categories', cat.id, cat.nameEn || cat.name);
+      void logAdminActivity('delete', 'categories', cat.id, cat.nameEn || cat.name);
       if (editing?.id === cat.id) {
         setEditing(null);
         setOriginalCategoryImage('');
@@ -3955,6 +4597,7 @@ export function AdminOccasionsPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [editing, setEditing] = useState<Occasion | null>(null);
   const [formMode, setFormMode] = useState<'create' | 'edit'>('create');
@@ -4024,13 +4667,14 @@ export function AdminOccasionsPanel() {
         hasPermission,
         requiredPermission: 'categories_manage',
       });
-      const firestore = requireDb();
+      const existingIds = new Set(allOccasions.map((o) => o.id));
 
       if (isNew) {
         const candidate = `occ-${slug}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
-        const existingIds = new Set(allOccasions.map((o) => o.id));
         if (candidate && /^[a-zA-Z0-9_-]{1,128}$/.test(candidate) && !existingIds.has(candidate)) {
           targetDocId = candidate;
+        } else if (existingIds.has(targetDocId)) {
+          targetDocId = `${targetDocId.slice(0, 110)}-${Date.now().toString(36)}`;
         }
       }
 
@@ -4041,37 +4685,9 @@ export function AdminOccasionsPanel() {
         );
       }
 
-      let occRef = doc(firestore, 'occasions', targetDocId);
-      let existingSnap = await fetchDocFromServer(occRef);
-
-      if (isNew && existingSnap.exists()) {
-        targetDocId = `${targetDocId.slice(0, 110)}-${Date.now().toString(36)}`;
-        occRef = doc(firestore, 'occasions', targetDocId);
-        existingSnap = await fetchDocFromServer(occRef);
-        if (existingSnap.exists()) {
-          throw new Error('এই আইডির উপলক্ষ ইতিমধ্যে বিদ্যমান। অনুগ্রহ করে আবার চেষ্টা করুন।');
-        }
-      }
-
-      if (!isNew && !existingSnap.exists()) {
-        throw new CatalogAuthError(
-          'not-found',
-          `উপলক্ষ ডকুমেন্ট ("occasions/${targetDocId}") Firestore-এ পাওয়া যায়নি। পেজ রিফ্রেশ করে আবার চেষ্টা করুন।`
-        );
-      }
-
-      const existingData = existingSnap.exists()
-        ? (existingSnap.data() as Record<string, unknown>)
-        : undefined;
-      const preservedValidId =
-        existingData &&
-        typeof existingData.id === 'string' &&
-        /^[a-zA-Z0-9_-]{1,128}$/.test(existingData.id)
-          ? existingData.id
-          : targetDocId;
-
+      const nowIso = new Date().toISOString();
       const payload = {
-        id: preservedValidId,
+        id: targetDocId,
         name: nameBn,
         nameEn,
         name_bn: nameBn,
@@ -4085,29 +4701,45 @@ export function AdminOccasionsPanel() {
         order: safeOrder,
         visible: editing.visible !== false,
         deleted: Boolean(editing.deleted),
-        updatedAt: serverTimestamp(),
       };
 
-      if (isNew) {
-        await setDoc(occRef, {
-          ...payload,
-          createdAt: serverTimestamp(),
+      const r2Res = await r2UpsertStoreItems('occasions', {
+        ...payload,
+        ...(isNew ? { createdAt: nowIso } : {}),
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('occasions', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`occasion_save:${targetDocId}`, async () => {
+          const occRef = doc(activeDb, 'occasions', targetDocId);
+          const existingSnap = await fetchDocFromServer(occRef).catch(() => null);
+          if (!existingSnap?.exists()) {
+            await setDoc(occRef, {
+              ...payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const updatePayload: Record<string, unknown> = {
+              ...payload,
+              updatedAt: serverTimestamp(),
+              ...(!hasValidTimestamp(existingData.createdAt) ? { createdAt: serverTimestamp() } : {}),
+            };
+            for (const unknownKey of getUnknownKeys(existingData, ALLOWED_OCCASION_KEYS)) {
+              updatePayload[unknownKey] = deleteField();
+            }
+            await updateDoc(occRef, updatePayload);
+          }
         });
-        await logAdminActivity('create', 'occasions', targetDocId, nameEn);
-      } else {
-        const updatePayload: Record<string, unknown> = {
-          ...payload,
-          ...(!hasValidTimestamp(existingData?.createdAt) ? { createdAt: serverTimestamp() } : {}),
-        };
-        for (const unknownKey of getUnknownKeys(existingData!, ALLOWED_OCCASION_KEYS)) {
-          updatePayload[unknownKey] = deleteField();
-        }
-        await updateDoc(occRef, updatePayload);
-        await logAdminActivity('update', 'occasions', targetDocId, nameEn);
       }
+
+      void logAdminActivity(isNew ? 'create' : 'update', 'occasions', targetDocId, nameEn);
       setEditing(null);
       setFormMode('create');
-      setMsg({ type: 'success', text: 'উপলক্ষ সফলভাবে সেভ হয়েছে।' });
+      setMsg({ type: 'success', text: 'উপলক্ষ সফলভাবে R2-তে সেভ হয়েছে।' });
     } catch (err) {
       setMsg({
         type: 'error',
@@ -4134,17 +4766,21 @@ export function AdminOccasionsPanel() {
         hasPermission,
         requiredPermission: 'categories_manage',
       });
-      const firestore = requireDb();
-      const occRef = doc(firestore, 'occasions', occ.id);
-      const existingSnap = await fetchDocFromServer(occRef);
-      if (!existingSnap.exists()) {
-        throw new CatalogAuthError(
-          'not-found',
-          `উপলক্ষ ডকুমেন্ট ("occasions/${occ.id}") ইতিমধ্যে ডিলিট হয়েছে বা Firestore-এ নেই।`
-        );
+      const r2Res = await r2DeleteStoreItem('occasions', occ.id);
+      applyR2CollectionEnvelope('occasions', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`occasion_delete:${occ.id}`, async () => {
+          const occRef = doc(activeDb, 'occasions', occ.id);
+          const existingSnap = await fetchDocFromServer(occRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            await deleteDoc(occRef);
+          }
+        });
       }
-      await deleteDoc(occRef);
-      await logAdminActivity('delete', 'occasions', occ.id, occ.nameEn || occ.name);
+
+      void logAdminActivity('delete', 'occasions', occ.id, occ.nameEn || occ.name);
       if (editing?.id === occ.id) {
         setEditing(null);
       }
@@ -4175,73 +4811,72 @@ export function AdminOccasionsPanel() {
       has ? product.occasions.filter((o) => o !== occSlug) : [...product.occasions, occSlug]
     ).slice(0, 15);
     let authSession: VerifiedWriteSession | null = null;
-    let existingIssues: string[] = [];
+    const existingIssues: string[] = [];
     const preflightIssues: string[] = [];
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'products_edit',
       });
-      const firestore = requireDb();
-      const prodRef = doc(firestore, 'products', product.id);
-      const existingSnap = await fetchDocFromServer(prodRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `পণ্যটি ("products/${product.id}") Firestore-এ পাওয়া যায়নি।`
-        );
-      }
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      existingIssues = inspectExistingProductIssues(existingData);
       const cleanImages = sanitizeStoredImageUrls(
-        Array.isArray(existingData.images) && existingData.images.length > 0
-          ? existingData.images
-          : Array.isArray(product.images) && product.images.length > 0
+        Array.isArray(product.images) && product.images.length > 0
           ? product.images
-          : product.image
-          ? [product.image]
+          : product.imageUrl || product.image
+          ? [product.imageUrl || product.image]
           : []
       );
-      const ingList = Array.isArray(existingData.ingredients)
-        ? (existingData.ingredients as string[])
-        : Array.isArray(product.ingredients)
-        ? product.ingredients
-        : [];
-      const szList = Array.isArray(existingData.sizes)
-        ? (existingData.sizes as string[])
-        : Array.isArray(product.sizes)
-        ? product.sizes
-        : [];
+      const ingList = Array.isArray(product.ingredients) ? product.ingredients : [];
+      const szList = Array.isArray(product.sizes) ? product.sizes : [];
 
-      const updatePayload = isExistingProductDocRuleReady(existingData)
-        ? {
-            occasions: next,
-            updatedBy: authSession.uid.slice(0, 254),
-            updatedAt: serverTimestamp(),
+      const fullPayload = buildNormalizedProductPayload({
+        source: { ...product, occasions: next },
+        existingData: product as unknown as Record<string, unknown>,
+        allCategories,
+        ingredientsList: ingList,
+        sizesList: szList,
+        cleanImages,
+        forFullSet: true,
+        actorUid: authSession.uid,
+      });
+
+      const r2Res = await r2UpsertStoreItems('products', {
+        ...fullPayload,
+        id: product.id,
+        occasions: next,
+        updatedAt: new Date().toISOString(),
+      });
+      applyR2CollectionEnvelope('products', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        const actorUid = authSession.uid;
+        void tryFirestoreMirror(`occasion_product_toggle:${product.id}`, async () => {
+          const prodRef = doc(activeDb, 'products', product.id);
+          const existingSnap = await fetchDocFromServer(prodRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const updatePayload = isExistingProductDocRuleReady(existingData)
+              ? {
+                  occasions: next,
+                  updatedBy: actorUid.slice(0, 254),
+                  updatedAt: serverTimestamp(),
+                }
+              : buildPartialProductUpdatePayload({
+                  draft: { ...product, occasions: next },
+                  original: product,
+                  allCategories,
+                  existingData,
+                  ingredientsList: ingList,
+                  sizesList: szList,
+                  cleanImages,
+                  actorUid,
+                });
+            await updateDoc(prodRef, updatePayload);
           }
-        : buildPartialProductUpdatePayload({
-            draft: { ...product, occasions: next },
-            original: product,
-            allCategories,
-            existingData,
-            ingredientsList: ingList,
-            sizesList: szList,
-            cleanImages,
-            actorUid: authSession.uid,
-          });
+        });
+      }
 
-      assertValidProductWritePreflight(
-        {
-          docId: prodRef.id,
-          payload: updatePayload,
-          existingData,
-          isCreate: false,
-        },
-        preflightIssues
-      );
-
-      await updateDoc(prodRef, updatePayload);
-      await logAdminActivity(
+      void logAdminActivity(
         'update',
         'products',
         product.id,
@@ -4612,6 +5247,7 @@ export function AdminShowroomsPanel() {
     logAdminActivity,
     refreshStoreData,
     refreshingStoreData,
+    applyR2CollectionEnvelope,
   } = useStore();
   const [editing, setEditing] = useState<Showroom | null>(null);
   const [editingOriginal, setEditingOriginal] = useState<Showroom | null>(null);
@@ -5128,6 +5764,36 @@ export function AdminShowroomsPanel() {
     return { id: targetId, operation: 'CREATE' as const };
   };
 
+  const mirrorShowroomToFirestore = async (
+    sr: Showroom,
+    original: Showroom | null,
+    isCreateMode: boolean
+  ) => {
+    const activeDb = db || requireDb();
+    const targetId = sr.id;
+    const showroomRef = doc(activeDb, 'showrooms', targetId);
+    if (isCreateMode) {
+      const payload = buildShowroomFirestorePayload({ ...sr, id: targetId });
+      await setDoc(showroomRef, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+      return;
+    }
+    const existingSnap = await fetchShowroomServerSnap(showroomRef).catch(() => null);
+    if (existingSnap?.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      const updatePayload = buildPartialShowroomUpdatePayload(sr, original, existingData);
+      await updateDoc(showroomRef, updatePayload);
+    } else {
+      const payload = buildShowroomFirestorePayload({ ...sr, id: targetId });
+      await setDoc(showroomRef, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
+  };
+
   const purgeConfirmedDemoShowrooms = async () => {
     if (legacyDemoShowrooms.length === 0) return;
     setPurgingDemoDocs(true);
@@ -5139,20 +5805,27 @@ export function AdminShowroomsPanel() {
         hasPermission,
         requiredPermission: 'showrooms_manage',
       });
-      const firestore = requireDb();
       let deletedCount = 0;
       for (const demoDoc of legacyDemoShowrooms) {
         if (!CONFIRMED_DEMO_SHOWROOM_IDS.has(demoDoc.id) && !isDemoOrDummyShowroom(demoDoc)) {
           continue;
         }
         activeDemoId = demoDoc.id;
-        await deleteDoc(doc(firestore, 'showrooms', demoDoc.id));
-        await logAdminActivity(
+        const r2Res = await r2DeleteStoreItem('showrooms', demoDoc.id);
+        applyR2CollectionEnvelope('showrooms', r2Res.envelope);
+        if (db) {
+          const activeDb = db;
+          const idToDelete = demoDoc.id;
+          void tryFirestoreMirror(`showroom_purge:${idToDelete}`, async () => {
+            await deleteDoc(doc(activeDb, 'showrooms', idToDelete));
+          });
+        }
+        void logAdminActivity(
           'delete',
           'showrooms',
           demoDoc.id,
           demoDoc.nameEn || demoDoc.name,
-          'Removed confirmed legacy demo showroom record'
+          'Removed confirmed legacy demo showroom record from R2'
         );
         deletedCount += 1;
       }
@@ -5160,7 +5833,7 @@ export function AdminShowroomsPanel() {
         type: 'ok',
         text:
           deletedCount > 0
-            ? `Removed ${deletedCount} legacy demo showroom document(s) from Firestore.`
+            ? `Removed ${deletedCount} legacy demo showroom record(s) from Cloudflare R2.`
             : 'No flagged demo showroom documents remain.',
       });
     } catch (err) {
@@ -5295,11 +5968,10 @@ export function AdminShowroomsPanel() {
     const targetId = isCreateMode
       ? generateUniqueShowroomSlugId(nameEn, editing.id || `showroom-${Date.now()}`)
       : editTargetId;
-    const hadFirestoreDoc = !isCreateMode && firestoreOverrideIds.has(targetId);
     const preflightIssues: string[] = [];
     const existingIssues: string[] = [];
     let authSession: VerifiedWriteSession | null = null;
-    let executedOperation: 'CREATE' | 'UPDATE' = isCreateMode ? 'CREATE' : 'UPDATE';
+    const executedOperation: 'CREATE' | 'UPDATE' = isCreateMode ? 'CREATE' : 'UPDATE';
 
     try {
       setBusyShowroomId(targetId);
@@ -5309,25 +5981,43 @@ export function AdminShowroomsPanel() {
         requiredPermission: 'showrooms_manage',
       });
       const draft: Showroom = { ...editing, id: targetId, images: validatedImages };
-      const savedId = isCreateMode
-        ? await createNewShowroomDoc(draft, {
-            authSession,
-            preflightIssuesOut: preflightIssues,
-            onOperation: (op) => {
-              executedOperation = op;
-            },
-          })
-        : (
-            await updateExistingShowroomDoc(draft, editingOriginal, {
-              authSession,
-              hadFirestoreDoc,
-              preflightIssuesOut: preflightIssues,
-              existingIssuesOut: existingIssues,
-              onOperation: (op) => {
-                executedOperation = op;
-              },
-            })
-          ).id;
+      const existingDataObj = editingOriginal as unknown as Record<string, unknown> | undefined;
+      const fullPayload = buildShowroomFirestorePayload(draft, isCreateMode ? undefined : existingDataObj);
+      const nowIso = new Date().toISOString();
+
+      assertValidShowroomWritePreflight(
+        {
+          docId: targetId,
+          payload: { ...fullPayload, ...(isCreateMode ? { createdAt: serverTimestamp() } : {}) },
+          existingData: isCreateMode ? undefined : existingDataObj,
+          isCreate: isCreateMode,
+        },
+        preflightIssues
+      );
+
+      logShowroomSaveDebug({
+        mode: executedOperation,
+        documentId: targetId,
+        method: isCreateMode ? 'setDoc' : 'updateDoc',
+        authSession,
+        editingExistingDocument: !isCreateMode,
+        existingDocument: !isCreateMode,
+        payload: fullPayload,
+      });
+
+      const r2Res = await r2UpsertStoreItems('showrooms', {
+        ...fullPayload,
+        id: targetId,
+        ...(isCreateMode ? { createdAt: nowIso } : {}),
+        updatedAt: nowIso,
+      });
+      applyR2CollectionEnvelope('showrooms', r2Res.envelope);
+
+      if (db) {
+        void tryFirestoreMirror(`showroom_save:${targetId}`, () =>
+          mirrorShowroomToFirestore(draft, editingOriginal, isCreateMode)
+        );
+      }
 
       if (!isCreateMode && editingOriginal && Array.isArray(editingOriginal.images)) {
         const nextSet = new Set(validatedImages || []);
@@ -5335,9 +6025,9 @@ export function AdminShowroomsPanel() {
           (u) => typeof u === 'string' && isR2ImageUrl(u) && !nextSet.has(u)
         );
         if (removedUrls.length > 0) {
-          await safeDeleteUnreferencedR2Urls({
+          void safeDeleteUnreferencedR2Urls({
             urls: removedUrls,
-            exclude: { collection: 'showrooms', docId: savedId },
+            exclude: { collection: 'showrooms', docId: targetId },
             snapshot: {
               allProducts,
               allCategories,
@@ -5351,14 +6041,21 @@ export function AdminShowroomsPanel() {
         }
       }
 
+      void logAdminActivity(
+        isCreateMode ? 'create' : 'update',
+        'showrooms',
+        targetId,
+        String(fullPayload.nameEn || fullPayload.name || targetId)
+      );
+
       setEditing(null);
       setEditingOriginal(null);
       setFormMode('create');
       setMsg({
         type: 'ok',
         text: isCreateMode
-          ? `Created new outlet "${nameEn}" (${savedId}) in Firestore.`
-          : `Updated outlet "${nameEn}" (${savedId}) in Firestore.`,
+          ? `Created new outlet "${nameEn}" (${targetId}) in Cloudflare R2.`
+          : `Updated outlet "${nameEn}" (${targetId}) in Cloudflare R2.`,
       });
     } catch (err) {
       setMsg({
@@ -5386,63 +6083,38 @@ export function AdminShowroomsPanel() {
     let authSession: VerifiedWriteSession | null = null;
     const preflightIssues: string[] = [];
     const existingIssues: string[] = [];
-    let executedOperation: 'CREATE' | 'UPDATE' = 'UPDATE';
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'showrooms_manage',
       });
-      const firestore = requireDb();
-      const showroomRef = doc(firestore, 'showrooms', sr.id);
-      const existingSnap = await fetchShowroomServerSnap(showroomRef);
       const nextVisible = sr.visible === false;
+      const nextDraft: Showroom = { ...sr, visible: nextVisible };
+      const fullPayload = buildShowroomFirestorePayload(
+        nextDraft,
+        sr as unknown as Record<string, unknown>
+      );
 
-      if (existingSnap.exists()) {
-        executedOperation = 'UPDATE';
-        const existingData = existingSnap.data() as Record<string, unknown>;
-        existingIssues.push(...inspectExistingShowroomIssues(existingData));
-        const minimalUpdate = buildPartialShowroomUpdatePayload(
-          { ...sr, visible: nextVisible },
-          sr,
-          existingData
+      const r2Res = await r2UpsertStoreItems('showrooms', {
+        ...fullPayload,
+        id: sr.id,
+        visible: nextVisible,
+        updatedAt: new Date().toISOString(),
+      });
+      applyR2CollectionEnvelope('showrooms', r2Res.envelope);
+
+      if (db) {
+        void tryFirestoreMirror(`showroom_visibility:${sr.id}`, () =>
+          mirrorShowroomToFirestore(nextDraft, sr, false)
         );
-        minimalUpdate.visible = nextVisible;
-        assertValidShowroomWritePreflight(
-          {
-            docId: sr.id,
-            payload: minimalUpdate,
-            existingData,
-            isCreate: false,
-          },
-          preflightIssues
-        );
-        logShowroomSaveDebug({
-          mode: 'UPDATE',
-          documentId: sr.id,
-          method: 'updateDoc',
-          authSession,
-          editingExistingDocument: true,
-          existingDocument: true,
-          payload: minimalUpdate,
-        });
-        await updateDoc(showroomRef, minimalUpdate);
-        await logAdminActivity(
-          nextVisible ? 'show' : 'hide',
-          'showrooms',
-          sr.id,
-          sr.nameEn || sr.name
-        );
-      } else {
-        await updateExistingShowroomDoc({ ...sr, visible: nextVisible }, sr, {
-          authSession,
-          hadFirestoreDoc: firestoreOverrideIds.has(sr.id),
-          preflightIssuesOut: preflightIssues,
-          existingIssuesOut: existingIssues,
-          onOperation: (op) => {
-            executedOperation = op;
-          },
-        });
       }
+
+      void logAdminActivity(
+        nextVisible ? 'show' : 'hide',
+        'showrooms',
+        sr.id,
+        sr.nameEn || sr.name
+      );
       setMsg({
         type: 'ok',
         text: `"${sr.nameEn || sr.name}" is now ${nextVisible ? 'visible' : 'hidden'} on the website.`,
@@ -5454,7 +6126,7 @@ export function AdminShowroomsPanel() {
           collection: 'showrooms',
           documentId: sr.id,
           path: `showrooms/${sr.id}`,
-          operation: executedOperation,
+          operation: 'UPDATE',
           staffRole,
           authSession,
           preflightIssues,
@@ -5474,57 +6146,32 @@ export function AdminShowroomsPanel() {
     let authSession: VerifiedWriteSession | null = null;
     const preflightIssues: string[] = [];
     const existingIssues: string[] = [];
-    let executedOperation: 'CREATE' | 'UPDATE' = 'UPDATE';
     try {
       authSession = await ensureVerifiedAdminWriteSession({
         hasPermission,
         requiredPermission: 'showrooms_manage',
       });
-      const firestore = requireDb();
-      const showroomRef = doc(firestore, 'showrooms', sr.id);
-      const existingSnap = await fetchShowroomServerSnap(showroomRef);
+      const nextDraft: Showroom = { ...sr, display_order: nextOrder };
+      const fullPayload = buildShowroomFirestorePayload(
+        nextDraft,
+        sr as unknown as Record<string, unknown>
+      );
 
-      if (existingSnap.exists()) {
-        executedOperation = 'UPDATE';
-        const existingData = existingSnap.data() as Record<string, unknown>;
-        existingIssues.push(...inspectExistingShowroomIssues(existingData));
-        const orderUpdate = buildPartialShowroomUpdatePayload(
-          { ...sr, display_order: nextOrder },
-          sr,
-          existingData
+      const r2Res = await r2UpsertStoreItems('showrooms', {
+        ...fullPayload,
+        id: sr.id,
+        display_order: nextOrder,
+        updatedAt: new Date().toISOString(),
+      });
+      applyR2CollectionEnvelope('showrooms', r2Res.envelope);
+
+      if (db) {
+        void tryFirestoreMirror(`showroom_order:${sr.id}`, () =>
+          mirrorShowroomToFirestore(nextDraft, sr, false)
         );
-        orderUpdate.display_order = nextOrder;
-        assertValidShowroomWritePreflight(
-          {
-            docId: sr.id,
-            payload: orderUpdate,
-            existingData,
-            isCreate: false,
-          },
-          preflightIssues
-        );
-        logShowroomSaveDebug({
-          mode: 'UPDATE',
-          documentId: sr.id,
-          method: 'updateDoc',
-          authSession,
-          editingExistingDocument: true,
-          existingDocument: true,
-          payload: orderUpdate,
-        });
-        await updateDoc(showroomRef, orderUpdate);
-        await logAdminActivity('update', 'showrooms', sr.id, sr.nameEn || sr.name);
-      } else {
-        await updateExistingShowroomDoc({ ...sr, display_order: nextOrder }, sr, {
-          authSession,
-          hadFirestoreDoc: firestoreOverrideIds.has(sr.id),
-          preflightIssuesOut: preflightIssues,
-          existingIssuesOut: existingIssues,
-          onOperation: (op) => {
-            executedOperation = op;
-          },
-        });
       }
+
+      void logAdminActivity('update', 'showrooms', sr.id, sr.nameEn || sr.name);
       setMsg({
         type: 'ok',
         text: `Updated display order for "${sr.nameEn || sr.name}" to #${nextOrder}.`,
@@ -5536,7 +6183,7 @@ export function AdminShowroomsPanel() {
           collection: 'showrooms',
           documentId: sr.id,
           path: `showrooms/${sr.id}`,
-          operation: executedOperation,
+          operation: 'UPDATE',
           staffRole,
           authSession,
           preflightIssues,
@@ -5559,17 +6206,23 @@ export function AdminShowroomsPanel() {
         hasPermission,
         requiredPermission: 'showrooms_manage',
       });
-      const showroomRef = doc(requireDb(), 'showrooms', target.id);
-      const existingSnap = await fetchDocFromServer(showroomRef);
-      const existingR2Imgs =
-        existingSnap.exists() && Array.isArray(existingSnap.data()?.images)
-          ? (existingSnap.data().images as string[])
-          : Array.isArray(target.images)
-          ? target.images
-          : [];
-      await deleteDoc(showroomRef);
+      const existingR2Imgs = Array.isArray(target.images) ? target.images : [];
+      const r2Res = await r2DeleteStoreItem('showrooms', target.id);
+      applyR2CollectionEnvelope('showrooms', r2Res.envelope);
+
+      if (db) {
+        const activeDb = db;
+        void tryFirestoreMirror(`showroom_delete:${target.id}`, async () => {
+          const showroomRef = doc(activeDb, 'showrooms', target.id);
+          const existingSnap = await fetchDocFromServer(showroomRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            await deleteDoc(showroomRef);
+          }
+        });
+      }
+
       if (existingR2Imgs.length > 0) {
-        await safeDeleteUnreferencedR2Urls({
+        void safeDeleteUnreferencedR2Urls({
           urls: existingR2Imgs,
           exclude: { collection: 'showrooms', docId: target.id },
           snapshot: {
@@ -5584,7 +6237,7 @@ export function AdminShowroomsPanel() {
         });
       }
       const isOfficial = canonicalIds.has(target.id);
-      await logAdminActivity(
+      void logAdminActivity(
         'delete',
         'showrooms',
         target.id,

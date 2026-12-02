@@ -1,0 +1,2793 @@
+HOME RECIPE FOODS
+
+COMPLETE FIREBASE/FIRESTORE → CLOUDFLARE D1 + R2 + WORKER MIGRATION
+
+GOOGLE AI STUDIO MASTER PROMPT
+
+You are working on the production website and admin system of Home Recipe Foods (HRF).
+
+The objective is to migrate the application's structured data from Firebase/Firestore to Cloudflare D1, migrate all image/file assets to Cloudflare R2, and make the Cloudflare Worker the secure backend/API layer.
+
+This is a production migration.
+
+The highest priorities are:
+
+1. ZERO data loss.
+2. ZERO accidental deletion.
+3. ZERO unnecessary DNS changes.
+4. ZERO unnecessary GitHub changes.
+5. ZERO unnecessary Cloudflare deployment architecture changes.
+6. Preserve all existing products, categories, outlets, admins, content, jobs, complaints, settings and other application data.
+7. Do not replace real data with demo/mock data.
+8. Do not claim something is fixed, migrated, tested, built or deployed unless it was actually verified.
+9. Do not destroy Firebase until the migration has been completely verified and I explicitly approve decommissioning it.
+10. The final production application should no longer depend on Firebase/Firestore for its normal operation.
+
+---
+
+1. CURRENT PRODUCTION ENVIRONMENT
+
+GitHub
+
+Repository:
+
+"homerecipefoodsl-alt/homerecipefoods"
+
+Branch:
+
+"main"
+
+Do NOT rename the repository.
+
+Do NOT change the branch unless absolutely necessary.
+
+Do NOT create a replacement repository.
+
+---
+
+2. CURRENT CLOUDFLARE DEPLOYMENT
+
+Existing Cloudflare Worker:
+
+"homerecipefoods"
+
+Current deployment architecture:
+
+GitHub → Cloudflare Worker Builds → Bun build → Wrangler deploy
+
+Existing build command:
+
+"bun run build"
+
+Existing deploy command:
+
+"npx wrangler deploy"
+
+Do not replace this architecture with another hosting platform.
+
+Do not move the project to Netlify, Vercel, Firebase Hosting or another platform.
+
+Do not change DNS unless absolutely required.
+
+Do not remove existing working Cloudflare configuration.
+
+First inspect the existing:
+
+- "wrangler.toml"
+- "wrangler.json"
+- "wrangler.jsonc"
+- "package.json"
+- build configuration
+- Worker entry point
+- frontend entry point
+- existing API routes
+- existing environment variables
+- existing Cloudflare bindings
+
+Use whichever configuration file actually exists.
+
+Do not create duplicate configuration files unnecessarily.
+
+---
+
+3. CLOUDFLARE R2
+
+Existing R2 bucket:
+
+"home-recipe-product-images"
+
+Existing intended Worker binding:
+
+"PRODUCT_IMAGES"
+
+Existing image domain:
+
+"images.homerecipefoods.com.bd"
+
+Use R2 for:
+
+- product images
+- category images/icons if applicable
+- outlet images
+- hero/banner images
+- other uploaded website images
+- other user-uploaded files that currently use Firebase Storage
+
+Do NOT store binary image files inside D1.
+
+D1 should store only the metadata and URL/object key.
+
+Example:
+
+D1:
+product_id
+image_url
+image_key
+image_alt
+created_at
+
+R2:
+actual image binary
+
+Never store Base64 image data in D1.
+
+Never expose R2 credentials or secrets to the browser.
+
+The frontend must upload through a secure Worker/API endpoint.
+
+---
+
+4. FIREBASE / FIRESTORE SOURCE
+
+There may be more than one Firebase project in the codebase.
+
+Known Firebase projects:
+
+Old/source project:
+
+"ai-studio-applet-webapp-e4b0f"
+
+Old Firestore database:
+
+"ai-studio-8e160dd1-e90f-4eac-89d5-fbd11fce8ac3"
+
+Location:
+
+"asia-east1"
+
+Known destination Firebase project:
+
+"homerecipefoods"
+
+Project number:
+
+"45658754633"
+
+Web App ID:
+
+"1:45658754633:web:b68d9de55ba69079bc3998"
+
+IMPORTANT:
+
+Do NOT assume that "homerecipefoods" contains the current production data.
+
+First inspect the actual code and configuration and determine:
+
+- which Firebase project the current application uses
+- which Firestore database contains the real production data
+- whether multiple Firebase projects are referenced
+- whether any data exists in both
+- which project should be treated as the migration source
+
+The source containing the real production data must be identified before migration.
+
+---
+
+5. KNOWN ADMIN INFORMATION
+
+Known existing Super Admin:
+
+Email:
+
+"mdmahmudulhashan0@gmail.com"
+
+Known Firebase UID:
+
+"NnGiyRZkA7dOADumEps62kIax7F2"
+
+Known Firestore admin document:
+
+"admins/NnGiyRZkA7dOADumEps62kIax7F2"
+
+Known role:
+
+"super_admin"
+
+Known status:
+
+"active: true"
+
+Known username:
+
+"mahmud"
+
+The existing Super Admin must remain a Super Admin after migration.
+
+Do NOT expose passwords, private credentials, Firebase private keys, service account keys or Cloudflare secrets in frontend code.
+
+---
+
+6. PRIMARY OBJECTIVE
+
+Replace the current Firebase/Firestore data architecture with:
+
+Frontend
+   ↓
+Cloudflare Worker API
+   ↓
+Cloudflare D1
+   ↓
+Structured application data
+
+Cloudflare Worker
+   ↓
+Cloudflare R2
+   ↓
+Images / uploaded files
+
+Cloudflare Worker
+   ↓
+AI API
+   ↓
+AI Assistant
+
+The browser must NOT directly access D1.
+
+The browser must NOT contain D1 credentials.
+
+The browser must NOT contain R2 credentials.
+
+The browser must NOT contain private AI API keys.
+
+All sensitive operations must go through the Worker.
+
+---
+
+7. FIRST STEP — FULL CODEBASE AUDIT
+
+Before changing anything, inspect the entire repository.
+
+Search for all:
+
+- Firebase imports
+- Firestore imports
+- Firebase Auth imports
+- Firebase Storage imports
+- Firebase configuration
+- Firestore collection names
+- document IDs
+- subcollections
+- Firebase queries
+- "onSnapshot"
+- "getDocs"
+- "getDoc"
+- "setDoc"
+- "updateDoc"
+- "addDoc"
+- "deleteDoc"
+- Firebase Storage uploads
+- "uploadBytes"
+- "getDownloadURL"
+- Firebase Auth login
+- admin authorization
+- Firestore Security Rules
+- Firebase Functions
+- Firebase REST API
+- Realtime Database usage
+- Firebase environment variables
+- hardcoded Firebase URLs
+- AI API configuration
+- Cloudflare Worker code
+- R2 bindings
+- existing API routes
+
+Create an internal migration inventory before modifying the application.
+
+Identify every Firebase collection actually used by the application.
+
+Do NOT assume the collections only include products.
+
+---
+
+8. COMPLETE FIRESTORE DATA INVENTORY
+
+Inspect the real source Firestore database.
+
+Identify:
+
+- collection names
+- document IDs
+- fields
+- field types
+- timestamps
+- arrays
+- maps/objects
+- references
+- nested objects
+- subcollections
+- missing fields
+- nullable fields
+- duplicate records
+- orphaned records
+
+At minimum, inspect for:
+
+- "products"
+- "categories"
+- "outlets"
+- "admins"
+- "users"
+- "site_settings"
+- "settings"
+- "hero"
+- "banners"
+- "jobs"
+- "applications"
+- "complaints"
+- "contacts"
+- "messages"
+- "sales"
+- "orders"
+- "customers"
+- "notifications"
+
+But do not create unnecessary tables merely because these names exist in this prompt.
+
+The actual application data and code determine what must be migrated.
+
+Also detect any unknown/custom collections.
+
+EVERY real production collection must be accounted for.
+
+---
+
+9. FULL BACKUP BEFORE MIGRATION
+
+Before writing anything to D1:
+
+Create a complete backup/export of the source data.
+
+The backup must preserve:
+
+- collection names
+- document IDs
+- field values
+- timestamps
+- nested objects
+- arrays
+- subcollections
+- relationships
+- references where possible
+
+If Firebase CLI / Google Cloud authenticated export is available, prefer an official supported export mechanism.
+
+Do not manually download only a few visible documents and call it a backup.
+
+Do not delete or modify Firebase data during backup.
+
+The backup must remain available for rollback/reconciliation.
+
+If the environment cannot perform the backup automatically, clearly report exactly what access/credential is missing and provide the exact safe command required.
+
+Never pretend the backup exists if it was not actually created.
+
+---
+
+10. DESIGN CLOUDFLARE D1 DATABASE
+
+Create a proper relational schema based on the actual data.
+
+Use Cloudflare D1 / SQLite-compatible SQL.
+
+Do not blindly copy Firestore JSON into one giant table.
+
+Normalize the important structured data.
+
+However, preserve original IDs whenever possible so existing references do not break.
+
+Prefer TEXT IDs when existing Firebase document IDs are strings.
+
+---
+
+11. REQUIRED D1 DATA AREAS
+
+Based on the actual application, design tables for the following where applicable:
+
+Products
+
+Possible fields:
+
+- id
+- english_name
+- bangla_name
+- slug
+- description_en
+- description_bn
+- category_id
+- unit
+- price
+- image_url
+- image_key
+- image_alt
+- status
+- featured
+- popular
+- display_order
+- created_at
+- updated_at
+
+Do not invent values for missing fields.
+
+Preserve existing product data.
+
+Known example product:
+
+"pm-chicken-burger-piece"
+
+Known product:
+
+Chicken Burger / চিকেন বার্গার / Fast Food / Piece / 50
+
+Use actual migrated data rather than hardcoded sample data.
+
+---
+
+12. CATEGORIES
+
+Support:
+
+- id
+- english_name
+- bangla_name
+- slug
+- icon
+- image_url
+- description
+- display_order
+- active
+- created_at
+- updated_at
+
+Category icons must be editable from the Admin Panel.
+
+The category order must be editable.
+
+The category visibility must be editable.
+
+Do not hardcode category icons in the frontend if they are intended to be managed from the admin panel.
+
+---
+
+13. OUTLETS / SHOWROOMS
+
+Support all real outlet information found in the existing database.
+
+Possible fields:
+
+- id
+- name
+- bangla_name
+- address
+- bangla_address
+- phone
+- map_url
+- opening_hours
+- description
+- image_url
+- active
+- display_order
+- created_at
+- updated_at
+
+Everything should be editable from Admin Panel.
+
+Do not recreate demo outlets.
+
+Do not invent outlet information.
+
+Preserve real data.
+
+---
+
+14. ADMIN / USER MANAGEMENT
+
+Create a secure D1-based authorization model.
+
+Possible tables:
+
+"admins"
+
+and/or
+
+"users"
+
+depending on the actual application.
+
+Fields may include:
+
+- id
+- uid / legacy_uid
+- email
+- username
+- display_name
+- role
+- active
+- password_hash
+- created_at
+- updated_at
+- last_login_at
+
+IMPORTANT:
+
+Never store plaintext passwords.
+
+Do not attempt to copy Firebase passwords in an unsafe or unsupported manner.
+
+If Firebase password hashes cannot be safely migrated, implement a secure password-reset/re-enrollment process.
+
+The existing Super Admin:
+
+"mdmahmudulhashan0@gmail.com"
+
+must retain:
+
+"super_admin"
+
+role.
+
+Only authorized Super Admins may create or promote other administrators.
+
+A normal admin must never be able to create a Super Admin unless explicitly authorized by the server-side RBAC rules.
+
+Authorization must be enforced in the Worker.
+
+Do NOT trust:
+
+- localStorage role
+- frontend-only role
+- hidden buttons
+- query parameters
+- client-supplied "role"
+
+---
+
+15. AUTHENTICATION ARCHITECTURE
+
+Because the goal is to remove Firebase dependency from production:
+
+Implement secure Worker-based authentication if technically appropriate.
+
+Use:
+
+- secure password hashing
+- server-side session validation
+- signed/session cookies
+- "HttpOnly"
+- "Secure"
+- appropriate "SameSite"
+- expiration
+- logout/invalidation
+- password reset/recovery
+- login rate limiting where appropriate
+
+Do not store authentication tokens in insecure localStorage if a secure cookie-based architecture can be used.
+
+If a full authentication migration cannot safely be completed in one deployment, implement a staged migration:
+
+Phase A:
+Firebase Auth remains temporarily available only for authentication.
+
+Phase B:
+D1/Worker authentication is introduced and verified.
+
+Phase C:
+Firebase Auth dependency is removed after explicit verification.
+
+Do NOT break administrator access during migration.
+
+---
+
+16. ADMIN ROLES
+
+Preserve the existing role model where possible.
+
+At minimum support:
+
+- "super_admin"
+- "admin"
+
+If the current application has additional roles, preserve them.
+
+Implement permissions server-side.
+
+Example permissions:
+
+Super Admin:
+
+- full access
+- create admins
+- edit admins
+- deactivate admins
+- manage products
+- manage categories
+- manage outlets
+- manage site settings
+- manage jobs
+- view complaints
+- manage AI Assistant configuration
+- manage uploaded assets
+
+Admin:
+
+- only permissions actually assigned by the existing system
+
+Do not accidentally grant every admin full Super Admin privileges.
+
+---
+
+17. SITE SETTINGS
+
+Migrate all structured website settings.
+
+Possible areas:
+
+- site name
+- logo
+- contact information
+- phone
+- email
+- address
+- social links
+- footer
+- about section
+- hero section
+- banners
+- SEO settings
+- announcement
+- homepage sections
+- visibility settings
+
+Everything that is intended to be editable should be stored in D1 rather than hardcoded.
+
+Do not hardcode real business content into the frontend when it should be editable.
+
+---
+
+18. HERO / BANNER MANAGEMENT
+
+If the current application contains hero/banner data:
+
+Create appropriate D1 records for:
+
+- title
+- subtitle
+- English content
+- Bengali content
+- image URL
+- image key
+- CTA text
+- CTA URL
+- active
+- display order
+- start/end dates if present
+
+Images belong in R2.
+
+Metadata belongs in D1.
+
+---
+
+19. JOBS / RECRUITMENT
+
+If the application contains recruitment functionality, migrate it.
+
+Support:
+
+- job title
+- job type
+- responsibilities
+- qualifications
+- benefits
+- location
+- application start
+- application deadline
+- status
+- published/hidden
+- created_at
+- updated_at
+
+Applications should be migrated if they exist.
+
+Do not lose applicant records.
+
+---
+
+20. COMPLAINT BOX
+
+If complaint functionality exists, migrate all complaints.
+
+Preserve:
+
+- complaint ID
+- customer/user ID
+- contact details where already stored
+- complaint text
+- status
+- admin notes
+- timestamps
+- resolution information
+
+Private complaints must remain private.
+
+A customer must not be able to access another customer's complaint.
+
+Admin-only complaint access must be enforced by Worker authorization.
+
+---
+
+21. CONTACT / MESSAGE DATA
+
+If contact/message data exists:
+
+Migrate it to D1.
+
+Preserve:
+
+- sender
+- email
+- phone
+- message
+- status
+- created_at
+- response information
+
+Do not expose private contact submissions publicly.
+
+---
+
+22. SALES / ORDERS / OTHER BUSINESS DATA
+
+Search the entire codebase for sales/order/business records.
+
+If present:
+
+Migrate them too.
+
+Do not assume that only website products matter.
+
+The migration must cover every real application data area.
+
+If a collection is discovered but its purpose is unclear:
+
+- inspect the code
+- inspect the actual records
+- determine dependencies
+- document it
+- do not delete it
+
+---
+
+23. FIREBASE STORAGE → CLOUDFLARE R2
+
+Search the source Firebase Storage for all actual files.
+
+Identify:
+
+- product images
+- outlet images
+- category images
+- banner images
+- logos
+- other uploaded assets
+
+Create a migration mapping:
+
+Firebase Storage path
+        ↓
+R2 object key
+        ↓
+D1 record
+        ↓
+public image URL
+
+Example:
+
+R2 bucket:
+home-recipe-product-images
+
+R2 key:
+products/pm-chicken-burger-piece.webp
+
+D1:
+image_key = products/pm-chicken-burger-piece.webp
+
+image_url:
+https://images.homerecipefoods.com.bd/products/pm-chicken-burger-piece.webp
+
+Do not store Base64.
+
+Do not break existing image references during migration.
+
+---
+
+24. PRODUCT IMAGE MATCHING
+
+The Admin Panel must support adding existing product photos.
+
+Images may be named using product names.
+
+Implement safe matching.
+
+Normalize filenames by:
+
+- lowercase
+- trim whitespace
+- normalize spaces
+- normalize "_"
+- normalize "-"
+- remove unnecessary punctuation
+- compare English product names
+- compare Bengali product names where appropriate
+- compare product slug
+- compare existing product ID
+
+NEVER silently assign an image when the match is ambiguous.
+
+If multiple products match:
+
+Show:
+
+"Possible match — please confirm"
+
+The administrator must confirm the product.
+
+---
+
+25. BULK PRODUCT IMAGE UPLOAD
+
+Create a production-quality bulk image workflow.
+
+Admin should be able to:
+
+1. Select multiple images.
+2. See previews.
+3. See filenames.
+4. See suggested product.
+5. See matching confidence/status.
+6. Confirm or change the product.
+7. Reject an image.
+8. Upload selected images.
+9. See progress.
+10. See success/failure.
+11. Retry failed uploads.
+12. See unmatched images.
+
+Support:
+
+- JPG
+- JPEG
+- PNG
+- WEBP
+
+Validate:
+
+- file type
+- file size
+- dimensions where appropriate
+
+Do not allow unsafe file types.
+
+---
+
+26. PRODUCT IMAGE UPDATE RULE
+
+When editing a product:
+
+If no new image is selected:
+
+KEEP THE EXISTING IMAGE.
+
+Do not erase the existing image URL.
+
+If a new image is selected:
+
+1. Upload new image to R2.
+2. Verify successful upload.
+3. Save new R2 URL/key in D1.
+4. Only after successful database update should the old image be considered for cleanup.
+
+If D1 update fails:
+
+Do not report success.
+
+If possible, clean up the newly uploaded orphan R2 object.
+
+Never leave the product with a broken image URL.
+
+---
+
+27. R2 SECURITY
+
+R2 credentials must never appear in:
+
+- React/Vue frontend
+- browser JavaScript
+- public environment variables
+- GitHub source
+
+Use Worker bindings.
+
+Use the existing:
+
+"PRODUCT_IMAGES"
+
+binding where applicable.
+
+Inspect the current Worker configuration before changing it.
+
+Do not create duplicate R2 buckets unnecessarily.
+
+---
+
+28. CLOUDFLARE D1 CONFIGURATION
+
+Inspect the existing Cloudflare configuration first.
+
+Create or use one D1 database for the application.
+
+Do NOT create multiple D1 databases unnecessarily.
+
+Use a binding such as:
+
+"DB"
+
+only if that binding name is not already used.
+
+If another appropriate binding already exists, reuse it.
+
+The Worker should access:
+
+env.DB
+
+or the actual configured binding.
+
+Use proper D1 migrations.
+
+Create:
+
+migrations/
+
+only if the project does not already have a migration system.
+
+Do not overwrite existing migration files.
+
+---
+
+29. D1 MIGRATION FILES
+
+Create versioned migrations such as:
+
+0001_initial_schema.sql
+0002_indexes.sql
+0003_auth.sql
+0004_content.sql
+
+Use actual logical migration names.
+
+Do not run destructive SQL such as:
+
+DROP TABLE
+
+unless explicitly required and proven safe.
+
+Do not use:
+
+DELETE FROM ...
+
+for migration convenience.
+
+Migrations must be repeatable/idempotent where appropriate.
+
+---
+
+30. D1 SQL SAFETY
+
+Use:
+
+- parameterized queries
+- prepared statements
+- validation
+- transactions where appropriate
+- foreign keys
+- indexes
+- constraints
+
+Never concatenate user input into SQL.
+
+Do not build SQL like:
+
+`SELECT * FROM products WHERE id = '${id}'`
+
+Use parameter binding instead.
+
+---
+
+31. D1 INDEXING
+
+Create useful indexes based on actual queries.
+
+Potential indexes:
+
+Products:
+
+- category_id
+- slug
+- status
+- featured
+- popular
+- display_order
+- english_name
+- bangla_name
+
+Categories:
+
+- active
+- display_order
+- slug
+
+Outlets:
+
+- active
+- display_order
+
+Admins:
+
+- email
+- username
+- role
+- active
+
+Jobs:
+
+- status
+- application deadline
+
+Complaints:
+
+- customer/user ID
+- status
+- created_at
+
+Do not create hundreds of unnecessary indexes.
+
+Use actual query patterns.
+
+---
+
+32. FIRESTORE → D1 DATA TYPE CONVERSION
+
+Map Firestore types safely.
+
+Examples:
+
+Firestore Timestamp:
+
+→ ISO-8601 string OR INTEGER epoch
+
+Choose one consistent representation.
+
+Firestore arrays:
+
+→ JSON text or normalized relation depending on actual usage.
+
+Firestore maps:
+
+→ normalized columns or JSON text depending on query requirements.
+
+Firestore references:
+
+→ preserved IDs / foreign keys.
+
+Do not silently convert data in a way that changes meaning.
+
+Preserve null/empty values correctly.
+
+---
+
+33. MIGRATION SCRIPT
+
+Create a safe migration script/tool.
+
+Requirements:
+
+- source discovery
+- export
+- transformation
+- validation
+- import
+- logging
+- error reporting
+- retry
+- idempotency
+- duplicate detection
+- reconciliation
+
+The migration must be safely re-runnable.
+
+If a record has already been migrated:
+
+Do not create duplicates.
+
+Use stable IDs.
+
+---
+
+34. MIGRATION ORDER
+
+Recommended order:
+
+Phase 1
+
+Audit.
+
+Phase 2
+
+Full backup.
+
+Phase 3
+
+Create D1 schema.
+
+Phase 4
+
+Migrate categories/settings first.
+
+Phase 5
+
+Migrate outlets.
+
+Phase 6
+
+Migrate products.
+
+Phase 7
+
+Migrate jobs/applications.
+
+Phase 8
+
+Migrate complaints/messages.
+
+Phase 9
+
+Migrate other business data.
+
+Phase 10
+
+Migrate admin/user metadata.
+
+Phase 11
+
+Migrate R2 assets.
+
+Phase 12
+
+Verify relationships.
+
+Phase 13
+
+Switch Worker API to D1.
+
+Phase 14
+
+Switch frontend from Firebase SDK to Worker API.
+
+Phase 15
+
+Test authentication.
+
+Phase 16
+
+Test Admin Panel.
+
+Phase 17
+
+Test public website.
+
+Phase 18
+
+Test AI Assistant.
+
+Phase 19
+
+Test R2 uploads.
+
+Phase 20
+
+Production build/deployment.
+
+Phase 21
+
+Monitor.
+
+Phase 22
+
+Only after my explicit approval, decommission Firebase.
+
+---
+
+35. DATA RECONCILIATION
+
+After migration, compare:
+
+Firebase:
+
+- total products
+- total categories
+- total outlets
+- total admins
+- total jobs
+- total complaints
+- total messages
+- total other collections
+- total assets
+
+against:
+
+D1/R2.
+
+Generate a migration report.
+
+For each collection/table:
+
+Source count
+Destination count
+Difference
+Status
+
+Example:
+
+Products
+Firebase: 133
+D1: 133
+Difference: 0
+Status: PASS
+
+If counts do not match:
+
+DO NOT declare migration successful.
+
+Identify the missing records.
+
+---
+
+36. CHECKSUM / FIELD VALIDATION
+
+For important records, compare:
+
+- ID
+- name
+- category
+- price
+- status
+- image URL/key
+- timestamps
+- important relationships
+
+Do not rely only on total record counts.
+
+Two databases can have the same number of records while containing different data.
+
+---
+
+37. EXACT PRODUCT VERIFICATION
+
+Explicitly test:
+
+"products/pm-chicken-burger-piece"
+
+Verify:
+
+- record exists in D1
+- English name
+- Bengali name
+- category
+- unit
+- price
+- image information
+- status
+- update operation
+- read operation
+
+The previous application had a Firestore error involving:
+
+"UPDATE products/pm-chicken-burger-piece"
+
+Therefore this exact product must be included in migration verification.
+
+---
+
+38. REMOVE FIRESTORE FROM NORMAL PRODUCTION FLOW
+
+After successful migration:
+
+Remove normal production dependency on:
+
+- Firestore SDK
+- Firestore reads
+- Firestore writes
+- Firestore listeners
+- Firestore CRUD
+- Firestore product updates
+- Firestore category updates
+- Firestore outlet updates
+- Firestore admin management
+
+Replace with:
+
+Frontend → Worker API → D1
+
+Do not leave half the application on Firebase and half on D1 unless explicitly required during the migration phase.
+
+---
+
+39. FIREBASE AUTH DEPENDENCY
+
+If Firebase Authentication is still required temporarily:
+
+Clearly isolate it.
+
+Do not allow Firebase Auth and D1 authorization to disagree.
+
+Ultimately the target architecture should be Cloudflare-native.
+
+However:
+
+DO NOT break the existing Super Admin account merely to achieve a one-step migration.
+
+Use a safe staged authentication migration if necessary.
+
+---
+
+40. WORKER API DESIGN
+
+Create clean API routes.
+
+For example:
+
+/api/auth/login
+/api/auth/logout
+/api/auth/me
+
+/api/products
+/api/products/:id
+
+/api/categories
+/api/categories/:id
+
+/api/outlets
+/api/outlets/:id
+
+/api/admins
+/api/admins/:id
+
+/api/settings
+
+/api/banners
+
+/api/jobs
+/api/jobs/:id
+
+/api/applications
+
+/api/complaints
+/api/complaints/:id
+
+/api/contact
+
+/api/uploads/product
+/api/uploads/outlet
+/api/uploads/category
+/api/uploads/banner
+
+/api/ai
+
+Use the actual application framework/routing architecture where possible.
+
+Do not create duplicate APIs if the Worker already has equivalent routes.
+
+---
+
+41. API AUTHORIZATION
+
+Every protected endpoint must verify:
+
+1. valid session
+2. authenticated user
+3. active account
+4. required role
+5. required permission
+
+Do not trust frontend state.
+
+Example:
+
+POST /api/products
+
+must verify the authenticated user's permission before inserting.
+
+---
+
+42. PUBLIC API
+
+Public product/category/outlet data may be readable without authentication where the website requires it.
+
+But:
+
+- admin data must remain private
+- complaints must remain private
+- applications must remain protected
+- user information must remain protected
+- D1 must never be exposed directly
+
+---
+
+43. API VALIDATION
+
+Validate all incoming data.
+
+For products:
+
+- English name
+- Bengali name
+- category
+- unit
+- price
+- status
+- image information
+
+Reject malformed requests.
+
+Do not trust frontend validation alone.
+
+---
+
+44. RATE LIMITING
+
+Where appropriate, rate-limit:
+
+- login
+- password reset
+- AI Assistant
+- complaint submission
+- contact submission
+- public write endpoints
+- upload endpoints
+
+Do not unnecessarily rate-limit normal public product reads.
+
+---
+
+45. CORS
+
+Configure CORS carefully.
+
+Allow only the actual production site/origins required.
+
+Do not use:
+
+Access-Control-Allow-Origin: *
+
+for sensitive authenticated endpoints unless there is a specific justified reason.
+
+---
+
+46. AI ASSISTANT MIGRATION
+
+The existing AI Assistant currently does not work correctly and may be slow.
+
+The new AI Assistant must NOT depend on Firebase/Firestore.
+
+It must use D1 through the Worker.
+
+Architecture:
+
+User
+ ↓
+Frontend
+ ↓
+/api/ai
+ ↓
+Worker
+ ↓
+Relevant D1 data
+ ↓
+AI model/API
+ ↓
+Worker
+ ↓
+Frontend
+
+The AI API key must remain server-side.
+
+Never expose the AI API key in frontend JavaScript.
+
+---
+
+47. AI ASSISTANT DATA CONTEXT
+
+Do not send the entire database to the AI for every request.
+
+Retrieve only relevant data.
+
+Examples:
+
+If user asks:
+
+“Chicken Burger price?”
+
+Query the product.
+
+If user asks:
+
+“What products are in Fast Food?”
+
+Query the category and related products.
+
+If user asks:
+
+“Where are your outlets?”
+
+Query outlets.
+
+Use small, relevant context.
+
+This will improve speed and reduce cost.
+
+---
+
+48. AI ASSISTANT ACCURACY
+
+The AI Assistant must answer from actual D1 website data.
+
+It must NOT invent:
+
+- products
+- prices
+- outlets
+- phone numbers
+- addresses
+- business policies
+- opening hours
+
+If information is unavailable:
+
+Say that the information is not currently available.
+
+Do not hallucinate.
+
+---
+
+49. AI ASSISTANT SPEED
+
+Investigate the actual root cause of the current slow/broken assistant.
+
+Check:
+
+- API key
+- environment variables
+- model name
+- API endpoint
+- Worker route
+- CORS
+- timeout
+- prompt size
+- unnecessary database reads
+- duplicate requests
+- frontend state
+- repeated renders
+- loading state
+- streaming
+- error handling
+
+Implement where supported:
+
+- streaming
+- AbortController
+- timeout
+- request cancellation
+- minimal context
+- caching of static website data
+- debounce where appropriate
+- duplicate request prevention
+
+Do not merely increase timeout and call it a fix.
+
+---
+
+50. FRONTEND MIGRATION
+
+Replace Firebase SDK-based data access with API calls.
+
+Create a clean API client.
+
+Handle:
+
+- loading
+- success
+- empty
+- error
+- retry
+- unauthorized
+- forbidden
+- session expired
+
+The user should not see technical errors such as:
+
+permission-denied
+FirebaseError
+Firestore
+
+unless appropriate for an admin diagnostic screen.
+
+---
+
+51. ADMIN PANEL
+
+Existing admin route:
+
+"/mahmud"
+
+Preserve this route unless there is a compelling reason to change it.
+
+The Admin Panel must remain easy to use.
+
+Super Admin should be able to manage:
+
+Products
+
+- add
+- edit
+- delete
+- hide/show
+- price
+- category
+- unit
+- English name
+- Bengali name
+- English description
+- Bengali description
+- image
+- popular
+- featured
+- display order
+
+Categories
+
+- add
+- edit
+- delete
+- icon
+- image
+- order
+- active/inactive
+
+Outlets
+
+- add
+- edit
+- delete
+- address
+- phone
+- map
+- hours
+- image
+- active/inactive
+- order
+
+Admins
+
+- add
+- edit
+- deactivate
+- role
+- reset password
+- permissions
+
+Site Content
+
+- hero
+- banners
+- about
+- contact
+- footer
+- settings
+
+Jobs
+
+- create
+- edit
+- publish
+- hide
+- application window
+
+Complaints
+
+- view
+- update status
+- respond/admin notes
+
+---
+
+52. PRODUCT UI
+
+English should be the primary product language.
+
+Bengali should be secondary.
+
+Example visual hierarchy:
+
+Chicken Burger
+চিকেন বার্গার
+
+English product name should be visually larger.
+
+Bengali name should be smaller but clearly visible.
+
+Use polished typography.
+
+Do not make the website look like an AI-generated template.
+
+---
+
+53. DESIGN REQUIREMENTS
+
+Preserve/improve the current premium HRF visual direction.
+
+The website should feel:
+
+- premium
+- calm
+- trustworthy
+- established
+- local Bangladeshi food brand
+- professionally designed
+- human-designed
+- polished
+- fast
+- responsive
+
+Avoid:
+
+- neon colors
+- excessive gradients
+- glassmorphism everywhere
+- excessive rounded cards
+- random floating UI
+- fake statistics
+- unnecessary animations
+- AI-themed visual elements
+- generic SaaS dashboard appearance
+- template-looking sections
+
+Do not redesign the whole site unnecessarily during a database migration.
+
+Only improve UI where required for functionality or consistency.
+
+---
+
+54. MOBILE ADMIN EXPERIENCE
+
+The Admin Panel must work well on Android/mobile browsers.
+
+Ensure:
+
+- buttons are touch-friendly
+- image upload works on mobile
+- file picker works
+- progress is visible
+- forms are usable
+- tables are responsive
+- errors are readable
+- save/update buttons do not disappear
+- no horizontal overflow unless unavoidable
+
+---
+
+55. IMAGE UPLOAD UX
+
+Show:
+
+Uploading...
+Processing...
+Saving...
+Completed
+Failed — Retry
+
+Do not show “Success” until:
+
+1. R2 upload succeeded.
+2. D1 save succeeded.
+
+---
+
+56. OFFLINE / FAILURE HANDLING
+
+If D1 is temporarily unavailable:
+
+Show a clear message.
+
+Do not silently lose edits.
+
+If upload succeeds but database update fails:
+
+Handle the orphaned R2 object safely.
+
+If database succeeds but UI request times out:
+
+Re-fetch the record before retrying to avoid duplicates.
+
+---
+
+57. TRANSACTION SAFETY
+
+Use D1 transactions where multiple related writes must succeed together.
+
+For example:
+
+Product metadata + related image metadata.
+
+Do not leave partially migrated relational records if a transaction can prevent it.
+
+---
+
+58. NO DESTRUCTIVE MIGRATION
+
+During this entire migration:
+
+DO NOT:
+
+- delete Firebase collections
+- delete Firebase documents
+- delete Firebase project
+- delete Firebase Auth users
+- reset Firestore
+- reset D1
+- delete R2 bucket
+- delete production Worker
+- delete GitHub repository
+- change DNS unnecessarily
+- replace real production data with fake data
+
+If a destructive operation appears necessary:
+
+STOP and request explicit approval.
+
+---
+
+59. BACKUP / ROLLBACK
+
+Keep Firebase data intact until final approval.
+
+Keep migration backup.
+
+Keep migration logs.
+
+Keep the previous working application path available as long as reasonably possible.
+
+If D1 migration fails:
+
+The application must be capable of being returned to the previous backend without losing Firebase data.
+
+Do not make rollback impossible.
+
+---
+
+60. NO SECRET EXPOSURE
+
+Never print or commit:
+
+- Firebase private keys
+- service account JSON
+- passwords
+- API keys
+- Cloudflare API tokens
+- R2 access keys
+- AI API keys
+- session secrets
+
+Use:
+
+Cloudflare Secrets / environment bindings.
+
+If a secret is required, explain the exact secret name to configure.
+
+Do not put secrets into source code.
+
+---
+
+61. CLOUDFLARE ENVIRONMENT VARIABLES / SECRETS
+
+Inspect the existing project first.
+
+Do not duplicate variables.
+
+Potential secrets may include:
+
+AI_API_KEY
+SESSION_SECRET
+
+and any actual required backend-only credentials.
+
+R2 should use the Worker binding rather than exposing credentials.
+
+D1 should use the Worker binding.
+
+Do not invent variable names that conflict with the existing application.
+
+---
+
+62. D1 BINDING
+
+Configure D1 through Wrangler.
+
+Preferred conceptual binding:
+
+DB
+
+But first inspect the current Wrangler configuration.
+
+If "DB" already exists, reuse it.
+
+If another name is already used, preserve the existing name unless there is a strong reason to change it.
+
+Do not create duplicate D1 bindings.
+
+---
+
+63. MIGRATION COMMANDS
+
+Inspect the installed Wrangler version first.
+
+Do not blindly assume command syntax.
+
+Use the exact supported command syntax for the installed version.
+
+Typical operations may include:
+
+npx wrangler d1 create <database-name>
+
+and:
+
+npx wrangler d1 migrations apply <database-name> --remote
+
+or the appropriate current equivalent.
+
+Do not execute destructive commands.
+
+Do not run a production migration until the schema and backup have been verified.
+
+---
+
+64. LOCAL TESTING
+
+Before production deployment:
+
+Run:
+
+bun install
+
+only if required.
+
+Then:
+
+bun run build
+
+Fix all build errors.
+
+Run the appropriate local Worker/D1 development environment.
+
+Test:
+
+- login
+- logout
+- product read
+- product create
+- product update
+- product delete
+- category CRUD
+- outlet CRUD
+- admin management
+- R2 image upload
+- image display
+- jobs
+- complaints
+- AI Assistant
+- public website
+
+---
+
+65. PRODUCTION BUILD
+
+The production build command is:
+
+bun run build
+
+Do not change it unless absolutely necessary.
+
+The deployment command is:
+
+npx wrangler deploy
+
+Do not claim deployment success unless the command actually completes successfully.
+
+---
+
+66. CLOUDFLARE DEPLOYMENT
+
+Preserve the existing GitHub → Cloudflare Worker Builds workflow.
+
+Do not replace it.
+
+Ensure:
+
+- D1 binding is available to production
+- R2 binding is available
+- secrets are configured
+- Worker routes are correct
+- frontend build succeeds
+- Worker deployment succeeds
+
+Do not change DNS unless explicitly required.
+
+---
+
+67. POST-DEPLOYMENT VERIFICATION
+
+After deployment, verify the live application.
+
+Test:
+
+Public website
+
+- homepage
+- categories
+- product listing
+- product details
+- search
+- outlets
+- contact
+- responsive layout
+
+Admin
+
+- login
+- logout
+- login again
+- session persistence
+- product CRUD
+- category CRUD
+- outlet CRUD
+- admin creation
+- role enforcement
+- image upload
+
+AI
+
+- assistant opens
+- user can send message
+- answer returns
+- actual D1 data is used
+- no Firebase dependency
+- no API key exposed
+
+---
+
+68. FIREBASE NETWORK VERIFICATION
+
+After the migration is complete, inspect the browser Network panel and application source.
+
+The normal production application should not make Firestore API calls.
+
+Search the compiled/application code for remaining Firebase dependencies.
+
+Remove only those Firebase dependencies that are no longer required.
+
+Do not remove something blindly if it is still needed during the staged authentication migration.
+
+---
+
+69. D1 PERSISTENCE TEST
+
+Critical test:
+
+1. Create/edit a product.
+2. Save it.
+3. Refresh browser.
+4. Logout.
+5. Login again.
+6. Verify the data still exists.
+7. Open from another browser/session.
+8. Verify the same data.
+
+The data must not depend on frontend localStorage.
+
+---
+
+70. ADMIN CREATION TEST
+
+As Super Admin:
+
+1. Open Admin Management.
+2. Create an admin.
+3. Save.
+4. Logout.
+5. Login as the new admin.
+6. Verify assigned permissions.
+7. Verify restricted actions.
+8. Return to Super Admin.
+9. Deactivate the admin.
+10. Verify access is revoked.
+
+Do not expose passwords.
+
+---
+
+71. PRODUCT IMAGE TEST
+
+Test:
+
+1. Select product.
+2. Select image.
+3. Preview image.
+4. Upload.
+5. Verify R2 object exists.
+6. Verify D1 contains image URL/key.
+7. Refresh page.
+8. Verify image still appears.
+9. Edit product without selecting another image.
+10. Verify old image remains.
+11. Replace image.
+12. Verify new image appears.
+
+---
+
+72. BULK IMAGE TEST
+
+Test at least:
+
+- exact filename match
+- case difference
+- spaces
+- hyphens
+- underscores
+- Bengali filename
+- ambiguous filename
+- unmatched filename
+- duplicate image
+- invalid file
+- failed upload
+- retry
+
+No image may be silently attached to the wrong product.
+
+---
+
+73. AI TESTS
+
+Test questions such as:
+
+What is the price of Chicken Burger?
+
+What category is Chicken Burger in?
+
+What products are available in Fast Food?
+
+Where are your outlets?
+
+The assistant must use real D1 data.
+
+If information does not exist:
+
+Say it is unavailable.
+
+---
+
+74. PERFORMANCE
+
+Avoid:
+
+- loading every product when only one is needed
+- loading all database records into every page
+- sending all products to AI
+- duplicate API requests
+- unnecessary re-renders
+- unnecessary large JavaScript bundles
+
+Use:
+
+- pagination where appropriate
+- server-side filtering
+- selective queries
+- caching where safe
+- lazy loading
+- optimized images
+- efficient D1 queries
+
+---
+
+75. DATABASE QUERY PERFORMANCE
+
+Do not use:
+
+SELECT *
+
+everywhere.
+
+Select only required columns where practical.
+
+Use indexes for actual query patterns.
+
+Avoid N+1 queries.
+
+Use joins or batched queries when appropriate.
+
+---
+
+76. D1 LIMITATIONS
+
+Remember:
+
+D1 is the structured relational database.
+
+R2 is the object/file storage.
+
+Cloudflare Secrets are for secrets.
+
+Do not attempt to store everything literally inside D1.
+
+Correct architecture:
+
+D1
+= structured application data
+
+R2
+= images/files
+
+Secrets
+= credentials/API keys
+
+Worker
+= secure backend/API/auth
+
+Frontend
+= UI
+
+---
+
+77. DATA THAT MUST NOT BE LOST
+
+Pay special attention to:
+
+- product IDs
+- product names
+- Bengali names
+- English names
+- prices
+- units
+- categories
+- category icons
+- category ordering
+- product ordering
+- product images
+- outlet information
+- admin accounts
+- admin roles
+- site settings
+- hero/banner content
+- jobs
+- job applications
+- complaints
+- contact submissions
+- sales/orders if present
+- timestamps
+- any unknown/custom collection
+
+---
+
+78. UNKNOWN DATA
+
+If you find additional Firebase collections not mentioned in this prompt:
+
+DO NOT ignore them.
+
+Determine:
+
+1. What they contain.
+2. Which part of the application uses them.
+3. Whether they are production data.
+4. Their relationships.
+5. Their D1 destination.
+
+Then migrate them if they are real application data.
+
+---
+
+79. DATA CLEANUP
+
+Do NOT perform automatic cleanup during migration.
+
+Do not:
+
+- merge products
+- rename products
+- remove duplicates
+- remove unused categories
+- delete old admins
+- delete old images
+
+unless explicitly requested.
+
+Migration is for preservation, not data cleanup.
+
+---
+
+80. EXISTING DATA SHOULD WIN
+
+If the database contains real data and the code contains demo data:
+
+REAL DATABASE DATA MUST WIN.
+
+Do not overwrite production data with code defaults.
+
+Do not insert sample products automatically.
+
+Do not insert fake outlets automatically.
+
+Do not replace real categories with hardcoded categories.
+
+---
+
+81. ERROR HANDLING
+
+Errors must be:
+
+- understandable
+- logged server-side
+- safe for users
+- actionable
+
+Do not expose stack traces or secrets to users.
+
+For Admin Panel, show useful messages such as:
+
+Unable to save the product. Please try again.
+
+and optionally a safe diagnostic code.
+
+---
+
+82. SECURITY REVIEW
+
+Before final deployment, perform a security review.
+
+Check:
+
+- authentication
+- authorization
+- SQL injection
+- XSS
+- CSRF
+- session security
+- rate limiting
+- file upload validation
+- path traversal
+- MIME validation
+- R2 object naming
+- secret exposure
+- CORS
+- admin privilege escalation
+- unauthorized API access
+
+---
+
+83. IMPORTANT AUTHORIZATION RULE
+
+Never implement authorization like:
+
+if (frontendUser.role === "super_admin")
+
+as the only security mechanism.
+
+The Worker must verify the authenticated identity and role server-side.
+
+---
+
+84. IMPORTANT FILE UPLOAD RULE
+
+Never trust:
+
+- filename
+- MIME type supplied by browser
+- file extension alone
+
+Validate uploads safely.
+
+Generate safe object keys.
+
+Prevent path traversal.
+
+---
+
+85. IMPORTANT AI SECURITY RULE
+
+The AI Assistant must not receive:
+
+- passwords
+- session secrets
+- API keys
+- private admin data
+- unnecessary customer personal information
+
+Only provide the minimum data necessary.
+
+---
+
+86. MIGRATION LOG
+
+Create a migration log/report.
+
+For every migration category:
+
+Source
+Destination
+Started
+Completed
+Records found
+Records migrated
+Records failed
+Records skipped
+Reason
+Verification status
+
+Keep enough information to diagnose a failed migration.
+
+Do not log passwords or secrets.
+
+---
+
+87. FINAL DATA REPORT
+
+Before declaring migration complete, provide:
+
+Firebase source project:
+Firebase source database:
+
+D1 database:
+
+R2 bucket:
+
+Products:
+Firebase:
+D1:
+Difference:
+
+Categories:
+Firebase:
+D1:
+Difference:
+
+Outlets:
+Firebase:
+D1:
+Difference:
+
+Admins:
+Firebase:
+D1:
+Difference:
+
+Jobs:
+Firebase:
+D1:
+Difference:
+
+Complaints:
+Firebase:
+D1:
+Difference:
+
+Other collections:
+...
+
+R2 assets:
+Firebase:
+R2:
+Missing:
+
+Only mark PASS when verified.
+
+---
+
+88. FINAL ARCHITECTURE
+
+The target production architecture must be:
+
+                 ┌─────────────────────┐
+                 │   HRF Website       │
+                 │   Frontend          │
+                 └─────────┬───────────┘
+                           │
+                           ▼
+                 ┌─────────────────────┐
+                 │ Cloudflare Worker   │
+                 │                     │
+                 │ Auth                │
+                 │ RBAC                │
+                 │ API                 │
+                 │ Validation          │
+                 │ AI                  │
+                 │ R2 Upload           │
+                 └──────┬───────┬──────┘
+                        │       │
+              ┌─────────┘       └─────────┐
+              ▼                           ▼
+       ┌──────────────┐             ┌──────────────┐
+       │ Cloudflare   │             │ Cloudflare   │
+       │ D1           │             │ R2           │
+       │              │             │              │
+       │ Products     │             │ Images       │
+       │ Categories   │             │ Files        │
+       │ Outlets      │             │ Assets       │
+       │ Admins       │             │              │
+       │ Settings     │             │              │
+       │ Jobs         │             │              │
+       │ Complaints   │             │              │
+       │ Other data   │             │              │
+       └──────────────┘             └──────────────┘
+
+Firebase is retained only as a temporary migration source until verification and explicit decommission approval.
+
+---
+
+89. DO NOT DO THESE THINGS
+
+Never:
+
+- create a new Firebase project unnecessarily
+- reset Firebase
+- delete Firestore
+- delete Firebase Auth users
+- delete R2 bucket
+- overwrite real data with demo data
+- expose secrets
+- weaken security
+- use "allow write: if true"
+- put R2 credentials in frontend
+- put AI API key in frontend
+- put D1 credentials in frontend
+- store images as Base64 in D1
+- silently match ambiguous product images
+- claim successful migration without reconciliation
+- claim successful deployment without running deployment
+- change DNS unnecessarily
+- replace the existing Cloudflare deployment architecture unnecessarily
+- remove Firebase before rollback is safe
+- delete old data merely because it is not immediately visible in the UI
+
+---
+
+90. EXECUTION RULE
+
+Do not blindly modify everything at once.
+
+Work in controlled phases.
+
+For each phase:
+
+1. Inspect.
+2. Explain what was found.
+3. Make the minimum necessary changes.
+4. Test.
+5. Verify.
+6. Continue.
+
+If a destructive action is required:
+
+STOP.
+
+Ask for explicit approval.
+
+---
+
+91. IF GOOGLE AI STUDIO CANNOT EXECUTE A REQUIRED OPERATION
+
+Do not pretend it was completed.
+
+Instead report:
+
+BLOCKED
+
+Required:
+<exact access/credential/permission>
+
+Reason:
+<exact reason>
+
+Safe command/action:
+<exact command or action>
+
+Then continue with everything that can safely be completed without that access.
+
+---
+
+92. FINAL QUALITY STANDARD
+
+The final result must be production quality.
+
+It must:
+
+- build successfully
+- deploy successfully
+- preserve existing data
+- use D1 for structured data
+- use R2 for files/images
+- use Worker for secure backend operations
+- have secure authentication
+- have server-side RBAC
+- have working Admin Panel
+- have working product CRUD
+- have working category CRUD
+- have working outlet CRUD
+- have working admin management
+- have working image upload
+- have working bulk image matching
+- have working AI Assistant
+- have no unnecessary Firebase dependency
+- be mobile-friendly
+- remain premium and professional
+- not look AI-generated
+- not contain fake/demo production data
+
+---
+
+93. REQUIRED FINAL RESPONSE FROM YOU
+
+After completing the work, provide a concise but complete report containing:
+
+A. What was found
+
+- Firebase project actually containing production data
+- collections discovered
+- existing Cloudflare configuration
+- existing R2 configuration
+- existing authentication architecture
+
+B. What was migrated
+
+List every collection/table.
+
+C. D1 schema
+
+List all created tables and important relationships.
+
+D. R2 migration
+
+Show:
+
+- bucket
+- binding
+- migrated asset count
+- failed assets
+- image URL format
+
+E. Authentication
+
+Explain:
+
+- login architecture
+- session architecture
+- Super Admin migration
+- password migration/reset method
+- RBAC
+
+F. AI Assistant
+
+Explain:
+
+- root cause of previous failure
+- fix
+- model/API configuration
+- performance improvements
+- D1 integration
+
+G. Frontend
+
+Explain:
+
+- Firebase SDK removal/replacement
+- API client
+- Admin Panel
+- image workflow
+
+H. Verification
+
+Show actual test results.
+
+I. Build
+
+Show actual result of:
+
+bun run build
+
+J. Deployment
+
+Show actual result of:
+
+npx wrangler deploy
+
+K. Data reconciliation
+
+Show source vs D1/R2 counts.
+
+L. Remaining issues
+
+List any unresolved issue honestly.
+
+M. Rollback
+
+Explain how Firebase remains available as a safe rollback source.
+
+---
+
+94. ABSOLUTE FINAL RULE
+
+DO NOT SAY:
+
+“Migration complete”
+
+unless:
+
+- backup exists
+- D1 migration succeeded
+- R2 migration succeeded
+- data reconciliation passed
+- authentication works
+- Admin Panel works
+- product CRUD works
+- category CRUD works
+- outlet CRUD works
+- image upload works
+- AI Assistant works
+- public website works
+- build passes
+- deployment passes
+- no critical errors remain
+
+Until then, clearly state the exact migration stage.
+
+START NOW.
+
+FIRST perform the complete audit.
+
+DO NOT delete anything.
+
+DO NOT reset anything.
+
+DO NOT replace real data.
+
+DO NOT change DNS.
+
+DO NOT create duplicate resources.
+
+Preserve the existing Home Recipe Foods production environment while safely migrating its backend from Firebase/Firestore to Cloudflare D1 + R2 + Worker.

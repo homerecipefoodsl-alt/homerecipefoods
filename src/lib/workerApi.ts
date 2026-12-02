@@ -1,0 +1,213 @@
+export class WorkerApiError extends Error {
+  code: string;
+  status: number;
+
+  constructor(code: string, message: string, status = 500) {
+    super(message);
+    this.name = 'WorkerApiError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface WorkerSessionUser {
+  uid: string;
+  email: string;
+  username?: string;
+  displayName?: string;
+  role: string;
+  permissions: string[];
+  isSuperAdmin?: boolean;
+  isPrimarySuperAdmin?: boolean;
+}
+
+function mapFriendlyApiErrorMessage(status: number, code: string, fallbackMessage: string): string {
+  if (status === 401 || code === 'UNAUTHORIZED') {
+    return 'আপনার লগইন সেশন শেষ হয়ে গেছে। অনুগ্রহ করে পুনরায় লগইন করুন।';
+  }
+  if (status === 403 || code === 'PERMISSION_DENIED') {
+    return 'এই কাজটি করার জন্য আপনার পর্যাপ্ত প্রশাসনিক অনুমতি নেই।';
+  }
+  if (status === 429) {
+    return 'অনুরোধের সীমা অতিক্রম করেছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।';
+  }
+  return fallbackMessage;
+}
+
+async function workerApiFetch<T>(
+  url: string,
+  options?: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+    body?: unknown;
+    bearerToken?: string;
+  }
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (options?.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (options?.bearerToken) {
+    headers.Authorization = `Bearer ${options.bearerToken}`;
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method: options?.method ?? 'GET',
+      credentials: 'include',
+      headers,
+      body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+      cache: 'no-store',
+    });
+  } catch {
+    throw new WorkerApiError(
+      'NETWORK_ERROR',
+      'সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। আপনার ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।',
+      0
+    );
+  }
+
+  const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!resp.ok || data.ok === false) {
+    const code = typeof data.code === 'string' ? data.code : `HTTP_${resp.status}`;
+    const rawMsg =
+      typeof data.message === 'string' && data.message.trim()
+        ? data.message.trim()
+        : `Server request failed (${resp.status}).`;
+    throw new WorkerApiError(code, mapFriendlyApiErrorMessage(resp.status, code, rawMsg), resp.status);
+  }
+
+  return data as T;
+}
+
+export async function loginAdminSession(
+  identifier: string,
+  password: string
+): Promise<{ ok: true; user: WorkerSessionUser; expiresAt: string }> {
+  return workerApiFetch('/api/auth/login', {
+    method: 'POST',
+    body: { identifier, password },
+  });
+}
+
+export async function logoutAdminSession(): Promise<{ ok: true }> {
+  return workerApiFetch('/api/auth/logout', { method: 'POST' });
+}
+
+export async function fetchCurrentAdminSession(
+  bearerToken?: string
+): Promise<{ ok: true; user: WorkerSessionUser }> {
+  return workerApiFetch('/api/auth/me', { method: 'GET', bearerToken });
+}
+
+export async function setAdminPassword(params: {
+  targetUidOrEmail?: string;
+  newPassword: string;
+  bearerToken?: string;
+}): Promise<{ ok: true }> {
+  return workerApiFetch('/api/auth/set-password', {
+    method: 'POST',
+    body: {
+      ...(params.targetUidOrEmail ? { targetUidOrEmail: params.targetUidOrEmail } : {}),
+      newPassword: params.newPassword,
+    },
+    bearerToken: params.bearerToken,
+  });
+}
+
+export async function fetchProductsFromWorker(options?: {
+  includeHidden?: boolean;
+  category?: string;
+  search?: string;
+  bearerToken?: string;
+}): Promise<{ ok: true; items: Record<string, unknown>[]; total: number }> {
+  const params = new URLSearchParams();
+  if (options?.includeHidden) params.set('includeHidden', '1');
+  if (options?.category) params.set('category', options.category);
+  if (options?.search) params.set('search', options.search);
+  const qs = params.toString();
+  return workerApiFetch(`/api/products${qs ? `?${qs}` : ''}`, {
+    method: 'GET',
+    bearerToken: options?.bearerToken,
+  });
+}
+
+export async function saveProductToWorker(
+  id: string,
+  data: Record<string, unknown>,
+  isNew = false,
+  bearerToken?: string
+): Promise<{ ok: true; item: Record<string, unknown> }> {
+  return workerApiFetch(isNew ? '/api/products' : `/api/products/${encodeURIComponent(id)}`, {
+    method: isNew ? 'POST' : 'PATCH',
+    body: { ...data, id },
+    bearerToken,
+  });
+}
+
+export async function deleteProductFromWorker(
+  id: string,
+  bearerToken?: string
+): Promise<{ ok: true; deletedId: string }> {
+  return workerApiFetch(`/api/products/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    bearerToken,
+  });
+}
+
+export async function fetchCategoriesFromWorker(
+  includeHidden = false,
+  bearerToken?: string
+): Promise<{ ok: true; items: Record<string, unknown>[] }> {
+  return workerApiFetch(`/api/categories${includeHidden ? '?includeHidden=1' : ''}`, {
+    method: 'GET',
+    bearerToken,
+  });
+}
+
+export async function fetchOutletsFromWorker(
+  includeHidden = false,
+  bearerToken?: string
+): Promise<{ ok: true; items: Record<string, unknown>[] }> {
+  return workerApiFetch(`/api/outlets${includeHidden ? '?includeHidden=1' : ''}`, {
+    method: 'GET',
+    bearerToken,
+  });
+}
+
+export async function fetchAdminsFromWorker(
+  bearerToken?: string
+): Promise<{ ok: true; items: Record<string, unknown>[] }> {
+  return workerApiFetch('/api/admins', {
+    method: 'GET',
+    bearerToken,
+  });
+}
+
+export async function submitComplaintToWorker(payload: {
+  customerName: string;
+  phone: string;
+  email?: string;
+  category: string;
+  showroomId?: string;
+  showroomName?: string;
+  message: string;
+  attachmentImage?: string;
+}): Promise<{ ok: true; id: string; referenceCode: string }> {
+  return workerApiFetch('/api/complaints', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export async function submitContactToWorker(payload: {
+  name: string;
+  phone?: string;
+  email?: string;
+  message: string;
+}): Promise<{ ok: true; id: string; referenceCode: string }> {
+  return workerApiFetch('/api/contact', {
+    method: 'POST',
+    body: payload,
+  });
+}

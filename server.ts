@@ -7,8 +7,12 @@ import dotenv from 'dotenv';
 import {
   acquireAiRateLimitSlot,
   processAiChatRequest,
+  streamAiChatRequest,
   type AiChatRequestBody,
 } from './shared/aiChat';
+import { selectAiContextFromRecords } from './shared/aiContext';
+import { CANONICAL_OUTLET_SHOWROOMS } from './src/data/outletsData';
+import { MASTER_CATEGORY_DEFINITIONS, PRODUCT_MASTER_LIST } from './src/data/productMasterList';
 import { checkAdminRateLimit } from './shared/adminRateLimit';
 import {
   EXPECTED_FIREBASE_PROJECT_ID as SHARED_EXPECTED_FIREBASE_PROJECT_ID,
@@ -41,6 +45,22 @@ import {
   validateRecruitmentReadKey,
   type MediaUploadFolder,
 } from './shared/r2Media';
+import {
+  applyDeleteToR2Envelope,
+  applyMergeMissingToR2Envelope,
+  applyPatchToR2Envelope,
+  applyUpsertToR2Envelope,
+  buildR2StoreObjectKey,
+  canMutateR2StoreRecord,
+  createEmptyR2StoreEnvelope,
+  isAllowedR2StoreCollection,
+  parseR2StoreEnvelope,
+  R2_STORE_COLLECTIONS,
+  validateR2StoreId,
+  type R2StaffAuthorityContext,
+  type R2StoreCollection,
+  type R2StoreCollectionEnvelope,
+} from './shared/r2CatalogStore';
 
 dotenv.config();
 
@@ -67,7 +87,7 @@ const appletConfig = loadFirebaseAppletConfig();
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '6mb' }));
 app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   if (
     req.path.startsWith('/api/') &&
@@ -105,6 +125,7 @@ app.use('/api', (req, res, next) => {
     req.path === '/media/upload' ||
     req.path === '/media/delete' ||
     req.method === 'DELETE' ||
+    req.method === 'PATCH' ||
     req.path.startsWith('/admin/') ||
     req.path.startsWith('/auth/')
   ) {
@@ -114,7 +135,7 @@ app.use('/api', (req, res, next) => {
   } else {
     res.setHeader('Access-Control-Allow-Origin', corsOrigin || '*');
   }
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
     'Content-Type, Authorization, X-Chat-Client-Id, X-Upload-Folder, X-Entity-Id, X-File-Name, X-Is-Primary, X-Upload-Kind, X-Application-Code'
@@ -293,6 +314,9 @@ interface VerifiedFirebaseToken {
   email: string;
   emailVerified: boolean;
   name: string;
+  claimsRole?: string;
+  hrfStaffClaim?: boolean;
+  staffStatusClaim?: string;
 }
 
 async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseToken> {
@@ -315,6 +339,9 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseT
     email?: string;
     email_verified?: boolean;
     name?: string;
+    role?: string;
+    hrf_staff?: boolean;
+    staff_status?: string;
   };
 
   if (header.alg !== 'RS256' || !header.kid) {
@@ -359,6 +386,10 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseT
     email: typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '',
     emailVerified: Boolean(payload.email_verified),
     name: typeof payload.name === 'string' ? payload.name : '',
+    claimsRole: typeof payload.role === 'string' ? payload.role.trim().toLowerCase() : undefined,
+    hrfStaffClaim: payload.hrf_staff === true,
+    staffStatusClaim:
+      typeof payload.staff_status === 'string' ? payload.staff_status.trim().toLowerCase() : undefined,
   };
 }
 
@@ -446,148 +477,266 @@ interface CallerRbacCheck {
   adminDocExists: boolean;
 }
 
+interface ExpressR2StoreStaffVerification extends R2StaffAuthorityContext {
+  canManageManagers: boolean;
+  adminDocExists: boolean;
+  quotaExceeded?: boolean;
+}
+
+const VALID_EXPRESS_STAFF_ROLES = new Set<string>([
+  'primary_super_admin',
+  'super_admin',
+  'admin',
+  'manager',
+  'editor',
+  'moderator',
+  'support_agent',
+]);
+
+async function resolveUnifiedStaffAuthorityExpress(params: {
+  idToken: string;
+  callerUid: string;
+  callerEmail: string;
+  claimsRole?: string;
+  hrfStaffClaim?: boolean;
+  staffStatusClaim?: string;
+}): Promise<ExpressR2StoreStaffVerification> {
+  const emailLower = params.callerEmail.trim().toLowerCase();
+  const baseDeny = (quotaExceeded = false): ExpressR2StoreStaffVerification => ({
+    allowed: false,
+    uid: params.callerUid,
+    email: emailLower,
+    role: 'customer',
+    status: 'disabled',
+    isPrimarySuperAdmin: false,
+    isSuperAdmin: false,
+    canManageManagers: false,
+    permissions: [],
+    hasExplicitPermissions: false,
+    source: 'none',
+    adminDocExists: false,
+    ...(quotaExceeded ? { quotaExceeded: true } : {}),
+  });
+
+  try {
+    const adminUrl = params.callerUid
+      ? `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+          firebaseProjectId
+        )}/databases/${encodeURIComponent(
+          firestoreDatabaseId
+        )}/documents/admins/${encodeURIComponent(params.callerUid)}`
+      : '';
+    const rbacUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseProjectId
+    )}/databases/${encodeURIComponent(
+      firestoreDatabaseId
+    )}/documents/rbac_roles/${encodeURIComponent(emailLower)}`;
+
+    const [adminResp, rbacResp] = await Promise.all([
+      adminUrl
+        ? fetch(adminUrl, { headers: { Authorization: `Bearer ${params.idToken}` } })
+        : Promise.resolve(null),
+      fetch(rbacUrl, { headers: { Authorization: `Bearer ${params.idToken}` } }),
+    ]);
+
+    type FirestoreAdminRestDoc = {
+      fields?: {
+        uid?: { stringValue?: string };
+        email?: { stringValue?: string };
+        role?: { stringValue?: string };
+        active?: { booleanValue?: boolean };
+        isActive?: { booleanValue?: boolean };
+        isOnline?: { booleanValue?: boolean };
+        status?: { stringValue?: string };
+        permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+      };
+    };
+    type FirestoreRbacRestDoc = {
+      fields?: {
+        email?: { stringValue?: string };
+        role?: { stringValue?: string };
+        status?: { stringValue?: string };
+        permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+      };
+    };
+
+    let adminData: FirestoreAdminRestDoc | null = null;
+    if (adminResp?.ok) {
+      adminData = (await adminResp.json()) as FirestoreAdminRestDoc;
+    }
+
+    let rbacData: FirestoreRbacRestDoc | null = null;
+    if (rbacResp.ok) {
+      rbacData = (await rbacResp.json()) as FirestoreRbacRestDoc;
+    }
+
+    const adminDocExists = Boolean(adminData);
+    if (adminData) {
+      const docUid = (adminData.fields?.uid?.stringValue || '').trim();
+      const docEmail = (adminData.fields?.email?.stringValue || '').trim().toLowerCase();
+      const rawStatus = (adminData.fields?.status?.stringValue || '').trim().toLowerCase();
+      const activeFlag = adminData.fields?.active?.booleanValue;
+      const isActiveFlag = adminData.fields?.isActive?.booleanValue;
+      const explicitlyDisabled =
+        (docUid && docUid !== params.callerUid) ||
+        (docEmail && docEmail !== emailLower) ||
+        activeFlag === false ||
+        isActiveFlag === false ||
+        rawStatus === 'disabled' ||
+        rawStatus === 'suspended' ||
+        rawStatus === 'inactive' ||
+        rawStatus === 'revoked';
+      if (explicitlyDisabled) {
+        return { ...baseDeny(false), adminDocExists: true };
+      }
+    }
+
+    if (rbacData) {
+      const docEmail = (rbacData.fields?.email?.stringValue || '').trim().toLowerCase();
+      const rawStatus = (rbacData.fields?.status?.stringValue || '').trim().toLowerCase();
+      const explicitlyDisabled =
+        (docEmail && docEmail !== emailLower) ||
+        rawStatus === 'disabled' ||
+        rawStatus === 'suspended' ||
+        rawStatus === 'inactive' ||
+        rawStatus === 'revoked';
+      if (explicitlyDisabled) {
+        return { ...baseDeny(false), adminDocExists };
+      }
+    }
+
+    if (adminData) {
+      const rawRole = (adminData.fields?.role?.stringValue || '').trim().toLowerCase();
+      const rawStatus = (adminData.fields?.status?.stringValue || '').trim().toLowerCase();
+      const hasActiveField = Boolean(adminData.fields && 'active' in adminData.fields);
+      const hasIsActiveField = Boolean(adminData.fields && 'isActive' in adminData.fields);
+      const hasStatusField = Boolean(adminData.fields && 'status' in adminData.fields && rawStatus !== '');
+      const explicitlyActive =
+        (hasActiveField && adminData.fields?.active?.booleanValue === true) ||
+        (hasIsActiveField && adminData.fields?.isActive?.booleanValue === true) ||
+        rawStatus === 'active' ||
+        (!hasActiveField && !hasIsActiveField && !hasStatusField && adminData.fields?.isOnline?.booleanValue === true);
+
+      const rbacRole = (rbacData?.fields?.role?.stringValue || '').trim().toLowerCase();
+      const rbacStatus = (rbacData?.fields?.status?.stringValue || '').trim().toLowerCase();
+      const rbacActive = Boolean(rbacData && rbacStatus === 'active' && VALID_EXPRESS_STAFF_ROLES.has(rbacRole));
+
+      const effectiveRole = rawRole || rbacRole;
+      const isActive = (explicitlyActive && VALID_EXPRESS_STAFF_ROLES.has(rawRole)) || rbacActive;
+
+      if (isActive && VALID_EXPRESS_STAFF_ROLES.has(effectiveRole)) {
+        const hasAdminPerms = Boolean(adminData.fields && 'permissions' in adminData.fields);
+        const hasRbacPerms = Boolean(rbacData?.fields && 'permissions' in rbacData.fields);
+        const adminPerms = (adminData.fields?.permissions?.arrayValue?.values || [])
+          .map((v) => v.stringValue || '')
+          .filter(Boolean);
+        const rbacPerms = (rbacData?.fields?.permissions?.arrayValue?.values || [])
+          .map((v) => v.stringValue || '')
+          .filter(Boolean);
+        const permissions = Array.from(new Set([...adminPerms, ...rbacPerms]));
+        const isSuper = isSuperAdminRole(effectiveRole);
+        const canManageManagers = isSuper || permissions.includes('manager_manage');
+        return {
+          allowed: true,
+          uid: params.callerUid,
+          email: emailLower,
+          role: effectiveRole,
+          status: 'active',
+          isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
+          isSuperAdmin: isSuper,
+          canManageManagers,
+          permissions,
+          hasExplicitPermissions: hasAdminPerms || hasRbacPerms,
+          source: explicitlyActive && VALID_EXPRESS_STAFF_ROLES.has(rawRole) ? 'admins' : 'rbac_roles',
+          adminDocExists: true,
+        };
+      }
+    }
+
+    if (rbacData) {
+      const rbacRole = (rbacData.fields?.role?.stringValue || '').trim().toLowerCase();
+      const rbacStatus = (rbacData.fields?.status?.stringValue || '').trim().toLowerCase();
+      const hasExplicitPermissions = Boolean(rbacData.fields && 'permissions' in rbacData.fields);
+      const permissions = (rbacData.fields?.permissions?.arrayValue?.values || [])
+        .map((v) => v.stringValue || '')
+        .filter(Boolean);
+      const isActive = rbacStatus === 'active' && VALID_EXPRESS_STAFF_ROLES.has(rbacRole);
+      if (isActive) {
+        const isSuper = isSuperAdminRole(rbacRole);
+        const canManageManagers = isSuper || permissions.includes('manager_manage');
+        return {
+          allowed: true,
+          uid: params.callerUid,
+          email: emailLower,
+          role: rbacRole,
+          status: 'active',
+          isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
+          isSuperAdmin: isSuper,
+          canManageManagers,
+          permissions,
+          hasExplicitPermissions,
+          source: 'rbac_roles',
+          adminDocExists,
+        };
+      }
+    }
+
+    const hitQuota =
+      (adminResp && (adminResp.status === 429 || adminResp.status === 503)) ||
+      rbacResp.status === 429 ||
+      rbacResp.status === 503;
+    if (hitQuota) {
+      if (
+        params.hrfStaffClaim === true &&
+        params.staffStatusClaim === 'active' &&
+        params.claimsRole &&
+        VALID_EXPRESS_STAFF_ROLES.has(params.claimsRole)
+      ) {
+        const isSuper = isSuperAdminRole(params.claimsRole);
+        return {
+          allowed: true,
+          uid: params.callerUid,
+          email: emailLower,
+          role: params.claimsRole,
+          status: 'active',
+          isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
+          isSuperAdmin: isSuper,
+          canManageManagers: isSuper,
+          permissions: [],
+          hasExplicitPermissions: false,
+          source: 'claims',
+          adminDocExists: false,
+        };
+      }
+      return baseDeny(true);
+    }
+
+    return { ...baseDeny(false), adminDocExists };
+  } catch {
+    return baseDeny(false);
+  }
+}
+
 async function verifyCallerStaffAuthority(
   idToken: string,
   callerEmail: string,
   callerUid = ''
 ): Promise<CallerRbacCheck> {
-  const emailLower = callerEmail.trim().toLowerCase();
-
-  try {
-    // 1. Primary Authority: /admins/{uid}
-    if (callerUid) {
-      const adminUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-        firebaseProjectId
-      )}/databases/${encodeURIComponent(
-        firestoreDatabaseId
-      )}/documents/admins/${encodeURIComponent(callerUid)}`;
-      const adminResp = await fetch(adminUrl, {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      if (adminResp.ok) {
-        const adminData = (await adminResp.json()) as {
-          fields?: {
-            email?: { stringValue?: string };
-            role?: { stringValue?: string };
-            active?: { booleanValue?: boolean };
-            isActive?: { booleanValue?: boolean };
-            status?: { stringValue?: string };
-            permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-          };
-        };
-        const docEmail = (adminData.fields?.email?.stringValue || '').trim().toLowerCase();
-        const role = adminData.fields?.role?.stringValue || '';
-        const status = adminData.fields?.status?.stringValue || '';
-        const hasActiveField = Boolean(adminData.fields && 'active' in adminData.fields);
-        const hasIsActiveField = Boolean(adminData.fields && 'isActive' in adminData.fields);
-        const activeFlag = adminData.fields?.active?.booleanValue;
-        const isActiveFlag = adminData.fields?.isActive?.booleanValue;
-        const emailMatches = !docEmail || docEmail === emailLower;
-        const explicitlyInactive =
-          activeFlag === false ||
-          isActiveFlag === false ||
-          status === 'disabled' ||
-          status === 'suspended';
-        const explicitlyActive =
-          (hasActiveField && activeFlag === true) ||
-          (hasIsActiveField && isActiveFlag === true) ||
-          status === 'active';
-        const isActive = emailMatches && !explicitlyInactive && explicitlyActive;
-
-        const permissions = (adminData.fields?.permissions?.arrayValue?.values || [])
-          .map((v) => v.stringValue || '')
-          .filter(Boolean);
-        const isSuper = isActive && isSuperAdminRole(role);
-        const canManageManagers =
-          isActive && (isSuper || permissions.includes('manager_manage'));
-        return {
-          allowed: isSuper || canManageManagers,
-          isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
-          isSuperAdmin: isSuper,
-          canManageManagers,
-          callerEmail: emailLower,
-          role: role || 'customer',
-          status: isActive ? 'active' : status || 'disabled',
-          adminDocExists: true,
-        };
-      }
-
-      if (adminResp.status !== 404) {
-        return {
-          allowed: false,
-          isPrimarySuperAdmin: false,
-          isSuperAdmin: false,
-          canManageManagers: false,
-          callerEmail: emailLower,
-          role: 'customer',
-          status: 'disabled',
-          adminDocExists: false,
-        };
-      }
-    }
-
-    // 2. Fallback Authority: /rbac_roles/{email} ONLY when /admins/{uid} does not exist (404)
-    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      firebaseProjectId
-    )}/databases/${encodeURIComponent(
-      firestoreDatabaseId
-    )}/documents/rbac_roles/${encodeURIComponent(emailLower)}`;
-    const resp = await fetch(docUrl, {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-    if (resp.ok) {
-      const docData = (await resp.json()) as {
-        fields?: {
-          email?: { stringValue?: string };
-          role?: { stringValue?: string };
-          status?: { stringValue?: string };
-          permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-        };
-      };
-      const docEmail = (docData.fields?.email?.stringValue || '').trim().toLowerCase();
-      const role = docData.fields?.role?.stringValue || '';
-      const status = docData.fields?.status?.stringValue || '';
-      const permissions = (docData.fields?.permissions?.arrayValue?.values || [])
-        .map((v) => v.stringValue || '')
-        .filter(Boolean);
-
-      const isActive = (!docEmail || docEmail === emailLower) && status === 'active';
-      const isSuper = isActive && isSuperAdminRole(role);
-      const canManageManagers = isActive && (isSuper || permissions.includes('manager_manage'));
-      return {
-        allowed: isSuper || canManageManagers,
-        isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
-        isSuperAdmin: isSuper,
-        canManageManagers,
-        callerEmail: emailLower,
-        role: role || 'customer',
-        status: isActive ? 'active' : status || 'disabled',
-        adminDocExists: false,
-      };
-    }
-
-    return {
-      allowed: false,
-      isPrimarySuperAdmin: false,
-      isSuperAdmin: false,
-      canManageManagers: false,
-      callerEmail: emailLower,
-      role: 'customer',
-      status: 'disabled',
-      adminDocExists: false,
-    };
-  } catch {
-    return {
-      allowed: false,
-      isPrimarySuperAdmin: false,
-      isSuperAdmin: false,
-      canManageManagers: false,
-      callerEmail: emailLower,
-      role: 'customer',
-      status: 'disabled',
-      adminDocExists: false,
-    };
-  }
+  const resolved = await resolveUnifiedStaffAuthorityExpress({
+    idToken,
+    callerUid,
+    callerEmail,
+  });
+  return {
+    allowed: resolved.allowed && (resolved.isSuperAdmin || resolved.canManageManagers),
+    isPrimarySuperAdmin: resolved.isPrimarySuperAdmin,
+    isSuperAdmin: resolved.isSuperAdmin,
+    canManageManagers: resolved.canManageManagers,
+    callerEmail: resolved.email,
+    role: resolved.role,
+    status: resolved.status,
+    adminDocExists: resolved.adminDocExists,
+  };
 }
 
 async function verifyCatalogUploadAuthority(
@@ -595,105 +744,20 @@ async function verifyCatalogUploadAuthority(
   callerUid: string,
   callerEmail: string
 ): Promise<{ allowed: boolean; role: string }> {
-  const emailLower = callerEmail.trim().toLowerCase();
-
-  try {
-    // 1. Primary Authority: /admins/{uid}
-    if (callerUid) {
-      const adminUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-        firebaseProjectId
-      )}/databases/${encodeURIComponent(
-        firestoreDatabaseId
-      )}/documents/admins/${encodeURIComponent(callerUid)}`;
-      const adminResp = await fetch(adminUrl, {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      if (adminResp.ok) {
-        const adminData = (await adminResp.json()) as {
-          fields?: {
-            email?: { stringValue?: string };
-            role?: { stringValue?: string };
-            active?: { booleanValue?: boolean };
-            isActive?: { booleanValue?: boolean };
-            status?: { stringValue?: string };
-            permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-          };
-        };
-        const docEmail = (adminData.fields?.email?.stringValue || '').trim().toLowerCase();
-        const role = adminData.fields?.role?.stringValue || '';
-        const status = adminData.fields?.status?.stringValue || '';
-        const hasActiveField = Boolean(adminData.fields && 'active' in adminData.fields);
-        const hasIsActiveField = Boolean(adminData.fields && 'isActive' in adminData.fields);
-        const activeFlag = adminData.fields?.active?.booleanValue;
-        const isActiveFlag = adminData.fields?.isActive?.booleanValue;
-        const emailMatches = !docEmail || docEmail === emailLower;
-        const explicitlyInactive =
-          activeFlag === false ||
-          isActiveFlag === false ||
-          status === 'disabled' ||
-          status === 'suspended';
-        const explicitlyActive =
-          (hasActiveField && activeFlag === true) ||
-          (hasIsActiveField && isActiveFlag === true) ||
-          status === 'active';
-        const isActive = emailMatches && !explicitlyInactive && explicitlyActive;
-
-        const hasExplicitPermissions = Boolean(adminData.fields && 'permissions' in adminData.fields);
-        const permissions = (adminData.fields?.permissions?.arrayValue?.values || [])
-          .map((v) => v.stringValue || '')
-          .filter(Boolean);
-        const hasCatalogPerm =
-          isSuperAdminRole(role) ||
-          (hasExplicitPermissions
-            ? CATALOG_UPLOAD_PERMISSIONS.some((perm) => permissions.includes(perm))
-            : CATALOG_UPLOAD_STAFF_ROLES.has(role));
-        return { allowed: isActive && hasCatalogPerm, role: role || 'customer' };
-      }
-
-      if (adminResp.status !== 404) {
-        return { allowed: false, role: 'customer' };
-      }
-    }
-
-    // 2. Fallback Authority: /rbac_roles/{email} ONLY when /admins/{uid} is missing (404)
-    const rbacUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      firebaseProjectId
-    )}/databases/${encodeURIComponent(
-      firestoreDatabaseId
-    )}/documents/rbac_roles/${encodeURIComponent(emailLower)}`;
-    const rbacResp = await fetch(rbacUrl, {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-
-    if (rbacResp.ok) {
-      const docData = (await rbacResp.json()) as {
-        fields?: {
-          email?: { stringValue?: string };
-          role?: { stringValue?: string };
-          status?: { stringValue?: string };
-          permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-        };
-      };
-      const docEmail = (docData.fields?.email?.stringValue || '').trim().toLowerCase();
-      const role = docData.fields?.role?.stringValue || '';
-      const status = docData.fields?.status?.stringValue || '';
-      const hasExplicitPermissions = Boolean(docData.fields && 'permissions' in docData.fields);
-      const permissions = (docData.fields?.permissions?.arrayValue?.values || [])
-        .map((v) => v.stringValue || '')
-        .filter(Boolean);
-      const isActive = (!docEmail || docEmail === emailLower) && status === 'active';
-      const hasCatalogPerm =
-        isSuperAdminRole(role) ||
-        (hasExplicitPermissions
-          ? CATALOG_UPLOAD_PERMISSIONS.some((perm) => permissions.includes(perm))
-          : CATALOG_UPLOAD_STAFF_ROLES.has(role));
-      return { allowed: isActive && hasCatalogPerm, role: role || 'customer' };
-    }
-  } catch {
-    // Deny on verification failure
+  const resolved = await resolveUnifiedStaffAuthorityExpress({
+    idToken,
+    callerUid,
+    callerEmail,
+  });
+  if (!resolved.allowed) {
+    return { allowed: false, role: 'customer' };
   }
-
-  return { allowed: false, role: 'customer' };
+  const hasCatalogPerm =
+    resolved.isSuperAdmin ||
+    (resolved.hasExplicitPermissions
+      ? CATALOG_UPLOAD_PERMISSIONS.some((perm) => resolved.permissions.includes(perm))
+      : CATALOG_UPLOAD_STAFF_ROLES.has(resolved.role));
+  return { allowed: hasCatalogPerm, role: resolved.role };
 }
 
 async function syncFirebaseStaffCustomClaims(params: {
@@ -2247,6 +2311,94 @@ ${staticRoutes
   res.type('application/xml').send(xml);
 });
 
+async function buildSelectiveAiPayloadExpress(
+  body: AiChatRequestBody
+): Promise<AiChatRequestBody> {
+  const cleanMessage = typeof body.message === 'string' ? body.message.trim().slice(0, 1500) : '';
+  const history = Array.isArray(body.history)
+    ? (body.history as Array<{ role?: string; text?: string }>)
+    : undefined;
+  if (!cleanMessage) return body;
+
+  let products: Record<string, unknown>[] = [];
+  let categories: Record<string, unknown>[] = [];
+  let outlets: Record<string, unknown>[] = [];
+  let knowledge: Record<string, unknown>[] = [];
+  let siteSettings: Record<string, unknown> | null = null;
+
+  try {
+    const [prodRes, catRes, outRes, knowRes, setRes] = await Promise.all([
+      readR2StoreEnvelopeExpress('products'),
+      readR2StoreEnvelopeExpress('categories'),
+      readR2StoreEnvelopeExpress('showrooms'),
+      readR2StoreEnvelopeExpress('ai_knowledge'),
+      readR2StoreEnvelopeExpress('site_settings'),
+    ]);
+    if (prodRes.ok) products = Object.values(prodRes.envelope.items);
+    if (catRes.ok) categories = Object.values(catRes.envelope.items);
+    if (outRes.ok) outlets = Object.values(outRes.envelope.items);
+    if (knowRes.ok) knowledge = Object.values(knowRes.envelope.items);
+    if (setRes.ok) siteSettings = Object.values(setRes.envelope.items)[0] || null;
+  } catch {
+    // Use canonical seed fallback in local dev without R2 credentials
+  }
+
+  if (products.length === 0) {
+    products = PRODUCT_MASTER_LIST.map((p) => ({
+      id: p.id,
+      slug: p.slug,
+      name: p.nameBn,
+      nameBn: p.nameBn,
+      nameEn: p.nameEn,
+      category: p.categorySlug,
+      categorySlug: p.categorySlug,
+      categoryName: p.categoryBn,
+      categoryNameEn: p.categoryNameEn,
+      unit: p.unit,
+      priceUnit: p.unit,
+      price: p.price,
+      visible: true,
+      deleted: false,
+    }));
+  }
+  if (categories.length === 0) {
+    categories = MASTER_CATEGORY_DEFINITIONS.map((c) => ({
+      id: c.slug,
+      slug: c.slug,
+      name: c.categoryBn,
+      nameEn: c.nameEn,
+      visible: true,
+      deleted: false,
+    }));
+  }
+  if (outlets.length === 0) {
+    outlets = CANONICAL_OUTLET_SHOWROOMS as unknown as Record<string, unknown>[];
+  }
+  if (!siteSettings) {
+    siteSettings = {
+      brandName: 'Home Recipe Foods',
+      hotline: '+8801826815382',
+      supportPhone: '+8801826815382',
+      openingHours: '8:00 AM – 10:30 PM',
+    };
+  }
+
+  const selective = selectAiContextFromRecords({
+    query: cleanMessage,
+    history,
+    products,
+    categories,
+    outlets,
+    knowledge,
+    siteSettings,
+  });
+
+  return {
+    ...body,
+    catalogContext: selective,
+  };
+}
+
 async function handleAiChatEndpoint(req: Request, res: Response) {
   const forwardedFor = req.headers['x-forwarded-for'];
   const forwardedIp = Array.isArray(forwardedFor)
@@ -2274,9 +2426,47 @@ async function handleAiChatEndpoint(req: Request, res: Response) {
   try {
     const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
       ? req.body
-      : {}) as AiChatRequestBody;
+      : {}) as AiChatRequestBody & { stream?: boolean };
+    const selectiveBody = await buildSelectiveAiPayloadExpress(body);
+    const wantsStream =
+      req.query.stream === '1' ||
+      body.stream === true ||
+      String(req.headers.accept || '').includes('text/event-stream');
 
-    const result = await processAiChatRequest(body, process.env.GEMINI_API_KEY);
+    if (wantsStream) {
+      const streamInit = await streamAiChatRequest(selectiveBody, process.env.GEMINI_API_KEY);
+      if (!streamInit.ok) {
+        if (streamInit.status === 429) {
+          res.setHeader('Retry-After', String(streamInit.retryAfterSec ?? 10));
+        }
+        sendError(res, streamInit.code, streamInit.message, streamInit.status, {
+          ...(streamInit.upstreamStatus ? { upstreamStatus: streamInit.upstreamStatus } : {}),
+          ...(streamInit.retryAfterSec ? { retryAfterSec: streamInit.retryAfterSec } : {}),
+        });
+        return;
+      }
+      if (!('stream' in streamInit)) {
+        res.json({ success: true, ok: true, reply: streamInit.reply, disabled: true });
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      const reader = streamInit.stream.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) res.write(Buffer.from(value));
+        }
+      } finally {
+        res.end();
+      }
+      return;
+    }
+
+    const result = await processAiChatRequest(selectiveBody, process.env.GEMINI_API_KEY);
     if (!result.ok) {
       if (result.status === 429) {
         res.setHeader('Retry-After', String(result.retryAfterSec ?? 10));
@@ -2963,6 +3153,524 @@ app.get('/api/recruitment/file/*', async (req, res) => {
   } catch {
     res.status(500).send('Failed to fetch recruitment file');
   }
+});
+
+// ============================================================================
+// Cloudflare R2 Catalog & CMS Store Endpoints (with local dev cache fallback)
+// ============================================================================
+const LOCAL_R2_STORE_DIR = path.resolve(__dirname, '.r2-store-cache');
+
+function resolveLocalStoreCacheFile(collection: R2StoreCollection): string {
+  const objectKey = buildR2StoreObjectKey(collection);
+  const fileName = path.basename(objectKey);
+  const resolved = path.resolve(LOCAL_R2_STORE_DIR, fileName);
+  if (!resolved.startsWith(LOCAL_R2_STORE_DIR + path.sep)) {
+    throw new Error('Path traversal rejected for R2 store cache');
+  }
+  return resolved;
+}
+
+async function readR2StoreEnvelopeExpress(
+  collection: R2StoreCollection
+): Promise<
+  | { ok: true; envelope: R2StoreCollectionEnvelope; provider: string }
+  | { ok: false; code: string; message: string; status: number }
+> {
+  const objectKey = buildR2StoreObjectKey(collection);
+  const s3Creds = inspectR2S3Credentials(process.env);
+  if (s3Creds.configured) {
+    const s3Resp = await getObjectFromR2S3({ creds: s3Creds.creds, objectKey });
+    if (s3Resp.status === 404) {
+      return {
+        ok: true,
+        envelope: createEmptyR2StoreEnvelope(collection),
+        provider: 'cloudflare-r2',
+      };
+    }
+    if (!s3Resp.ok) {
+      return {
+        ok: false,
+        code: 'R2_STORE_READ_FAILED',
+        message: `Cloudflare R2 থেকে ${collection} পড়া যায়নি।`,
+        status: 502,
+      };
+    }
+    const rawText = await s3Resp.text();
+    return {
+      ok: true,
+      envelope: parseR2StoreEnvelope(collection, rawText),
+      provider: 'cloudflare-r2',
+    };
+  }
+
+  try {
+    const filePath = resolveLocalStoreCacheFile(collection);
+    if (!fs.existsSync(filePath)) {
+      return {
+        ok: true,
+        envelope: createEmptyR2StoreEnvelope(collection),
+        provider: 'local-r2-cache',
+      };
+    }
+    const rawText = fs.readFileSync(filePath, 'utf-8');
+    return {
+      ok: true,
+      envelope: parseR2StoreEnvelope(collection, rawText),
+      provider: 'local-r2-cache',
+    };
+  } catch {
+    return {
+      ok: false,
+      code: 'LOCAL_STORE_READ_FAILED',
+      message: `Failed to read ${collection} from local store cache.`,
+      status: 500,
+    };
+  }
+}
+
+async function writeR2StoreEnvelopeExpress(
+  collection: R2StoreCollection,
+  envelope: R2StoreCollectionEnvelope
+): Promise<{ ok: true; provider: string } | { ok: false; code: string; message: string; status: number }> {
+  const objectKey = buildR2StoreObjectKey(collection);
+  const payload = JSON.stringify(envelope);
+  const s3Creds = inspectR2S3Credentials(process.env);
+
+  if (s3Creds.configured) {
+    const s3Res = await putObjectToR2S3({
+      creds: s3Creds.creds,
+      objectKey,
+      body: Buffer.from(payload, 'utf-8'),
+      contentType: 'application/json; charset=utf-8',
+      cacheControl: 'no-store',
+    });
+    if (s3Res.ok === false) {
+      return {
+        ok: false,
+        code: 'R2_STORE_WRITE_FAILED',
+        message: `Cloudflare R2-তে ${collection} সংরক্ষণ করা যায়নি।`,
+        status: 502,
+      };
+    }
+    return { ok: true, provider: 'cloudflare-r2' };
+  }
+
+  try {
+    fs.mkdirSync(LOCAL_R2_STORE_DIR, { recursive: true });
+    const filePath = resolveLocalStoreCacheFile(collection);
+    fs.writeFileSync(filePath, payload, 'utf-8');
+    return { ok: true, provider: 'local-r2-cache' };
+  } catch {
+    return {
+      ok: false,
+      code: 'LOCAL_STORE_WRITE_FAILED',
+      message: `Failed to save ${collection} to local R2 cache.`,
+      status: 500,
+    };
+  }
+}
+
+async function authenticateR2StoreAdminExpress(
+  req: Request,
+  res: Response
+): Promise<ExpressR2StoreStaffVerification | null> {
+  const authHeader = req.headers.authorization || '';
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!idToken) {
+    sendError(res, 'UNAUTHORIZED', 'অ্যাডমিন অ্যাকাউন্টে লগইন ছাড়া এই পরিবর্তন করা যাবে না।', 401);
+    return null;
+  }
+
+  let decoded: VerifiedFirebaseToken;
+  try {
+    decoded = await verifyFirebaseIdToken(idToken);
+  } catch {
+    sendError(res, 'UNAUTHORIZED', 'আপনার লগইন সেশন শেষ হয়ে গেছে। অনুগ্রহ করে পুনরায় লগইন করুন।', 401);
+    return null;
+  }
+
+  if (!decoded.email || !decoded.emailVerified) {
+    sendError(
+      res,
+      'UNVERIFIED_ADMIN',
+      'ইমেইল ভেরিফায়েড না হলে এই পরিবর্তন সংরক্ষণ করা যাবে না।',
+      403
+    );
+    return null;
+  }
+
+  const staff = await resolveUnifiedStaffAuthorityExpress({
+    idToken,
+    callerUid: decoded.uid,
+    callerEmail: decoded.email,
+    claimsRole: decoded.claimsRole,
+    hrfStaffClaim: decoded.hrfStaffClaim,
+    staffStatusClaim: decoded.staffStatusClaim,
+  });
+
+  if (staff.quotaExceeded) {
+    sendError(
+      res,
+      'FIRESTORE_QUOTA_UNAVAILABLE',
+      'Firebase কোটা সীমার কারণে সাময়িকভাবে স্টাফ যাচাই সম্পন্ন হয়নি। অনুগ্রহ করে একটু পরে চেষ্টা করুন।',
+      503
+    );
+    return null;
+  }
+
+  if (!staff.allowed) {
+    sendError(
+      res,
+      'PERMISSION_DENIED',
+      'আপনার সক্রিয় অ্যাডমিন বা স্টাফ অনুমতি পাওয়া যায়নি।',
+      403
+    );
+    return null;
+  }
+
+  return staff;
+}
+
+app.get('/api/store/snapshot', async (_req, res) => {
+  try {
+    const results = await Promise.all(
+      R2_STORE_COLLECTIONS.map(async (col) => ({
+        col,
+        res: await readR2StoreEnvelopeExpress(col),
+      }))
+    );
+    const failed = results.find((entry) => entry.res.ok === false);
+    if (failed && failed.res.ok === false) {
+      sendError(res, failed.res.code, failed.res.message, failed.res.status);
+      return;
+    }
+
+    const collections = {} as Record<R2StoreCollection, R2StoreCollectionEnvelope>;
+    let latestUpdatedAt = '';
+    let provider = 'cloudflare-r2';
+    for (const entry of results) {
+      if (entry.res.ok) {
+        collections[entry.col] = entry.res.envelope;
+        provider = entry.res.provider;
+        if (entry.res.envelope.updatedAt && entry.res.envelope.updatedAt > latestUpdatedAt) {
+          latestUpdatedAt = entry.res.envelope.updatedAt;
+        }
+      }
+    }
+    res.json({
+      ok: true,
+      storageProvider: provider,
+      updatedAt: latestUpdatedAt,
+      collections,
+    });
+  } catch {
+    sendError(res, 'R2_SNAPSHOT_ERROR', 'Failed to read R2 store snapshot.', 500);
+  }
+});
+
+app.get('/api/store/:collection', async (req, res) => {
+  const rawCollection = req.params.collection;
+  if (!isAllowedR2StoreCollection(rawCollection)) {
+    sendError(res, 'INVALID_COLLECTION', 'Unsupported R2 store collection.', 404);
+    return;
+  }
+  const readRes = await readR2StoreEnvelopeExpress(rawCollection);
+  if (readRes.ok === false) {
+    sendError(res, readRes.code, readRes.message, readRes.status);
+    return;
+  }
+  res.json({
+    ok: true,
+    storageProvider: readRes.provider,
+    collection: rawCollection,
+    version: readRes.envelope.version,
+    updatedAt: readRes.envelope.updatedAt,
+    items: readRes.envelope.items,
+    tombstones: readRes.envelope.tombstones,
+  });
+});
+
+app.post('/api/admin/store/sync', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+
+  const collectionsPayload = (req.body as { collections?: Record<string, Array<Record<string, unknown>>> })
+    ?.collections;
+  if (!collectionsPayload || typeof collectionsPayload !== 'object') {
+    sendError(res, 'MISSING_COLLECTIONS', 'Missing collections payload.', 400);
+    return;
+  }
+
+  const syncedCounts: Partial<Record<R2StoreCollection, number>> = {};
+  const updatedEnvelopes: Partial<Record<R2StoreCollection, R2StoreCollectionEnvelope>> = {};
+  let provider = 'cloudflare-r2';
+
+  for (const [colName, rawItems] of Object.entries(collectionsPayload)) {
+    if (!isAllowedR2StoreCollection(colName) || !Array.isArray(rawItems) || rawItems.length === 0) {
+      continue;
+    }
+    const permCheck = canMutateR2StoreRecord({
+      staff,
+      collection: colName,
+      action: 'create',
+      itemId: String(rawItems[0]?.id || 'sync-item'),
+      incomingPatch: rawItems[0],
+    });
+    if (!permCheck.ok) {
+      continue;
+    }
+    const readRes = await readR2StoreEnvelopeExpress(colName);
+    if (readRes.ok === false) {
+      sendError(res, readRes.code, readRes.message, readRes.status);
+      return;
+    }
+    provider = readRes.provider;
+
+    const entries: Array<{ id: string; data: Record<string, unknown> }> = [];
+    for (const item of rawItems.slice(0, 1000)) {
+      if (item && typeof item === 'object' && validateR2StoreId(item.id)) {
+        entries.push({ id: item.id, data: item });
+      }
+    }
+
+    try {
+      const merged = applyMergeMissingToR2Envelope(readRes.envelope, entries, {
+        actorEmail: staff.email,
+      });
+      if (merged.addedCount > 0 || !readRes.envelope.updatedAt) {
+        const writeRes = await writeR2StoreEnvelopeExpress(colName, merged.envelope);
+        if (writeRes.ok === false) {
+          sendError(res, writeRes.code, writeRes.message, writeRes.status);
+          return;
+        }
+        provider = writeRes.provider;
+      }
+      syncedCounts[colName] = merged.addedCount;
+      updatedEnvelopes[colName] = merged.envelope;
+    } catch {
+      // Skip invalid sync record
+    }
+  }
+
+  res.json({
+    ok: true,
+    storageProvider: provider,
+    syncedCounts,
+    collections: updatedEnvelopes,
+  });
+});
+
+app.post('/api/admin/store/:collection/upsert', async (req, res) => {
+  const rawCollection = req.params.collection;
+  if (!isAllowedR2StoreCollection(rawCollection)) {
+    sendError(res, 'INVALID_COLLECTION', 'Unsupported R2 store collection.', 400);
+    return;
+  }
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+
+  const body = (req.body || {}) as {
+    item?: Record<string, unknown>;
+    items?: Array<Record<string, unknown>>;
+    id?: string;
+  };
+  const rawList: Array<Record<string, unknown>> = Array.isArray(body.items)
+    ? body.items
+    : body.item && typeof body.item === 'object'
+    ? [body.item]
+    : [];
+  if (rawList.length === 0) {
+    sendError(res, 'MISSING_ITEMS', 'সংরক্ষণের জন্য কমপক্ষে একটি বৈধ আইটেম পাঠাতে হবে।', 400);
+    return;
+  }
+  if (rawList.length > 500) {
+    sendError(res, 'TOO_MANY_ITEMS', 'একসাথে সর্বোচ্চ ৫০০টি আইটেম সংরক্ষণ করা যাবে।', 400);
+    return;
+  }
+
+  const readRes = await readR2StoreEnvelopeExpress(rawCollection);
+  if (readRes.ok === false) {
+    sendError(res, readRes.code, readRes.message, readRes.status);
+    return;
+  }
+
+  const entries: Array<{ id: string; data: Record<string, unknown> }> = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const rawItem = rawList[i];
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      sendError(res, 'INVALID_ITEM', 'Invalid item object.', 400);
+      return;
+    }
+    const candidateId =
+      typeof rawItem.id === 'string' && rawItem.id.trim()
+        ? rawItem.id.trim()
+        : i === 0 && typeof body.id === 'string'
+        ? body.id.trim()
+        : '';
+    if (!validateR2StoreId(candidateId)) {
+      sendError(res, 'INVALID_RECORD_ID', `অবৈধ রেকর্ড আইডি: "${String(candidateId)}"`, 400);
+      return;
+    }
+
+    const existingItem = readRes.envelope.items[candidateId];
+    const permCheck = canMutateR2StoreRecord({
+      staff,
+      collection: rawCollection,
+      action: existingItem ? 'update' : 'create',
+      itemId: candidateId,
+      incomingPatch: rawItem,
+      existingItem,
+    });
+    if (!permCheck.ok) {
+      sendError(res, 'PERMISSION_DENIED', permCheck.reason || 'এই পরিবর্তন করার অনুমতি নেই।', 403);
+      return;
+    }
+    entries.push({ id: candidateId, data: rawItem });
+  }
+
+  try {
+    const nextEnvelope = applyUpsertToR2Envelope(readRes.envelope, entries, {
+      actorEmail: staff.email,
+    });
+    const writeRes = await writeR2StoreEnvelopeExpress(rawCollection, nextEnvelope);
+    if (writeRes.ok === false) {
+      sendError(res, writeRes.code, writeRes.message, writeRes.status);
+      return;
+    }
+    res.json({
+      ok: true,
+      storageProvider: writeRes.provider,
+      collection: rawCollection,
+      version: nextEnvelope.version,
+      updatedAt: nextEnvelope.updatedAt,
+      savedIds: entries.map((e) => e.id),
+      envelope: nextEnvelope,
+    });
+  } catch (err) {
+    sendError(
+      res,
+      'INVALID_ITEM_PAYLOAD',
+      err instanceof Error ? err.message : 'আইটেম সংরক্ষণে ডেটা যাচাই ব্যর্থ হয়েছে।',
+      400
+    );
+  }
+});
+
+app.patch('/api/admin/store/:collection/:id', async (req, res) => {
+  const { collection: rawCollection, id: rawId } = req.params;
+  if (!isAllowedR2StoreCollection(rawCollection)) {
+    sendError(res, 'INVALID_COLLECTION', 'Unsupported R2 store collection.', 400);
+    return;
+  }
+  if (!validateR2StoreId(rawId)) {
+    sendError(res, 'INVALID_RECORD_ID', 'Invalid record ID.', 400);
+    return;
+  }
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+
+  const patch = req.body as Record<string, unknown>;
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    sendError(res, 'INVALID_ITEM_PAYLOAD', 'Patch body must be an object.', 400);
+    return;
+  }
+
+  const readRes = await readR2StoreEnvelopeExpress(rawCollection);
+  if (readRes.ok === false) {
+    sendError(res, readRes.code, readRes.message, readRes.status);
+    return;
+  }
+
+  const existingItem = readRes.envelope.items[rawId];
+  const permCheck = canMutateR2StoreRecord({
+    staff,
+    collection: rawCollection,
+    action: existingItem ? 'update' : 'create',
+    itemId: rawId,
+    incomingPatch: patch,
+    existingItem,
+  });
+  if (!permCheck.ok) {
+    sendError(res, 'PERMISSION_DENIED', permCheck.reason || 'এই পরিবর্তন করার অনুমতি নেই।', 403);
+    return;
+  }
+
+  try {
+    const nextEnvelope = existingItem
+      ? applyPatchToR2Envelope(readRes.envelope, rawId, patch, { actorEmail: staff.email })
+      : applyUpsertToR2Envelope(readRes.envelope, [{ id: rawId, data: { ...patch, id: rawId } }], {
+          actorEmail: staff.email,
+        });
+    const writeRes = await writeR2StoreEnvelopeExpress(rawCollection, nextEnvelope);
+    if (writeRes.ok === false) {
+      sendError(res, writeRes.code, writeRes.message, writeRes.status);
+      return;
+    }
+    res.json({
+      ok: true,
+      storageProvider: writeRes.provider,
+      collection: rawCollection,
+      id: rawId,
+      version: nextEnvelope.version,
+      updatedAt: nextEnvelope.updatedAt,
+      envelope: nextEnvelope,
+    });
+  } catch (err) {
+    sendError(
+      res,
+      'INVALID_ITEM_PAYLOAD',
+      err instanceof Error ? err.message : 'আইটেম আপডেটে ডেটা যাচাই ব্যর্থ হয়েছে।',
+      400
+    );
+  }
+});
+
+app.delete('/api/admin/store/:collection/:id', async (req, res) => {
+  const { collection: rawCollection, id: rawId } = req.params;
+  if (!isAllowedR2StoreCollection(rawCollection)) {
+    sendError(res, 'INVALID_COLLECTION', 'Unsupported R2 store collection.', 400);
+    return;
+  }
+  if (!validateR2StoreId(rawId)) {
+    sendError(res, 'INVALID_RECORD_ID', 'Invalid record ID.', 400);
+    return;
+  }
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+
+  const permCheck = canMutateR2StoreRecord({
+    staff,
+    collection: rawCollection,
+    action: 'delete',
+    itemId: rawId,
+  });
+  if (!permCheck.ok) {
+    sendError(res, 'PERMISSION_DENIED', permCheck.reason || 'এই রেকর্ড মুছে ফেলার অনুমতি নেই।', 403);
+    return;
+  }
+
+  const readRes = await readR2StoreEnvelopeExpress(rawCollection);
+  if (readRes.ok === false) {
+    sendError(res, readRes.code, readRes.message, readRes.status);
+    return;
+  }
+
+  const nextEnvelope = applyDeleteToR2Envelope(readRes.envelope, rawId);
+  const writeRes = await writeR2StoreEnvelopeExpress(rawCollection, nextEnvelope);
+  if (writeRes.ok === false) {
+    sendError(res, writeRes.code, writeRes.message, writeRes.status);
+    return;
+  }
+
+  res.json({
+    ok: true,
+    storageProvider: writeRes.provider,
+    collection: rawCollection,
+    deletedId: rawId,
+    version: nextEnvelope.version,
+    updatedAt: nextEnvelope.updatedAt,
+    envelope: nextEnvelope,
+  });
 });
 
 app.post('/api/chat/ai', handleAiChatEndpoint);

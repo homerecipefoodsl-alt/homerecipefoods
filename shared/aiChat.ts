@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { stripSensitiveAiData } from './aiContext';
 
 export interface ChatHistoryItem {
   role: 'user' | 'assistant';
@@ -293,13 +294,14 @@ function pruneEmptyContextFields(value: unknown, depth = 0): unknown {
   return undefined;
 }
 
-function compactCatalogContext(rawContext: unknown): string {
+export function compactCatalogContext(rawContext: unknown): string {
   if (!rawContext || typeof rawContext !== 'object') {
     return '{}';
   }
-  // Compact single-line JSON without empty keys saves input tokens per request to avoid TPM 429 limits
+  // Strip any sensitive keys (passwords, secrets, PII) and empty keys to minimize input tokens & avoid TPM 429 limits
   try {
-    const pruned = pruneEmptyContextFields(rawContext);
+    const sanitized = stripSensitiveAiData(rawContext);
+    const pruned = pruneEmptyContextFields(sanitized);
     return JSON.stringify(pruned ?? {});
   } catch {
     return '{}';
@@ -620,5 +622,189 @@ export async function processAiChatRequest(
     message: lastClassified?.message ?? AI_ERROR_MESSAGES.GEMINI_API_ERROR_500,
     ...(lastClassified?.upstreamStatus ? { upstreamStatus: lastClassified.upstreamStatus } : {}),
     ...(lastClassified?.code === 'rate_limit' ? { retryAfterSec: 15 } : {}),
+  };
+}
+
+export type AiChatStreamInitResult =
+  | {
+      ok: true;
+      stream: ReadableStream<Uint8Array>;
+      modelUsed: string;
+    }
+  | {
+      ok: true;
+      disabled: true;
+      reply: string;
+    }
+  | {
+      ok: false;
+      status: number;
+      code: AiErrorCode;
+      message: string;
+      upstreamStatus?: number;
+      retryAfterSec?: number;
+    };
+
+export async function streamAiChatRequest(
+  payload: AiChatRequestBody,
+  geminiApiKey: string | undefined
+): Promise<AiChatStreamInitResult> {
+  const fallbackMsg =
+    typeof payload.aiConfig?.aiFallbackMessage === 'string' &&
+    payload.aiConfig.aiFallbackMessage.trim()
+      ? payload.aiConfig.aiFallbackMessage.trim().slice(0, 300)
+      : DEFAULT_AI_FALLBACK_MESSAGE;
+
+  if (payload.aiConfig?.aiSupportEnabled === false) {
+    return {
+      ok: true,
+      disabled: true,
+      reply: `AI সহায়তা সাময়িকভাবে বন্ধ আছে। ${fallbackMsg}`,
+    };
+  }
+
+  const cleanMessage =
+    typeof payload.message === 'string' ? payload.message.trim().slice(0, 1500) : '';
+  if (!cleanMessage) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      message: AI_ERROR_MESSAGES.EMPTY_MESSAGE,
+    };
+  }
+
+  const apiKey = normalizeGeminiApiKey(geminiApiKey);
+  if (!apiKey) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'missing_api_key',
+      message: AI_ERROR_MESSAGES.MISSING_API_KEY,
+    };
+  }
+
+  const assistantName =
+    typeof payload.aiConfig?.aiAssistantName === 'string' &&
+    payload.aiConfig.aiAssistantName.trim()
+      ? payload.aiConfig.aiAssistantName.trim().slice(0, 80)
+      : 'Home Recipe AI Assistant';
+
+  const customGuidance =
+    typeof payload.aiConfig?.aiCustomInstructions === 'string' &&
+    payload.aiConfig.aiCustomInstructions.trim()
+      ? `\nADDITIONAL BRAND GUIDANCE:\n${payload.aiConfig.aiCustomInstructions.trim().slice(0, 1000)}`
+      : '';
+
+  const systemInstruction = buildSystemInstruction(
+    assistantName,
+    fallbackMsg,
+    customGuidance,
+    payload.catalogContext
+  );
+
+  const historyContents = sanitizeHistory(payload.history, cleanMessage);
+  const contents = [
+    ...historyContents,
+    { role: 'user' as const, parts: [{ text: cleanMessage }] },
+  ];
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const attemptPlan: Array<{ model: string; useThinkingConfig: boolean }> = [
+    { model: 'gemini-4-hydrogen', useThinkingConfig: true },
+    { model: 'gemini-3.1-flash-lite', useThinkingConfig: false },
+  ];
+
+  let activeModel = attemptPlan[0].model;
+  let streamAsyncIter: AsyncIterable<{ text?: string }> | null = null;
+  let lastClassified: ReturnType<typeof classifyGeminiError> | null = null;
+
+  for (let idx = 0; idx < attemptPlan.length; idx += 1) {
+    const { model, useThinkingConfig } = attemptPlan[idx];
+    try {
+      const candidateStream = await ai.models.generateContentStream({
+        model,
+        contents,
+        config: {
+          systemInstruction,
+          ...(useThinkingConfig ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+        },
+      });
+      activeModel = model;
+      streamAsyncIter = candidateStream;
+      break;
+    } catch (err) {
+      lastClassified = classifyGeminiError(err);
+      if (idx < attemptPlan.length - 1 && (lastClassified.retryable || lastClassified.code === 'model_not_found')) {
+        await waitMs(400);
+        continue;
+      }
+      return {
+        ok: false,
+        status: lastClassified.status,
+        code: lastClassified.code,
+        message: lastClassified.message,
+        ...(lastClassified.upstreamStatus ? { upstreamStatus: lastClassified.upstreamStatus } : {}),
+        ...(lastClassified.code === 'rate_limit' ? { retryAfterSec: 15 } : {}),
+      };
+    }
+  }
+
+  if (!streamAsyncIter) {
+    return {
+      ok: false,
+      status: lastClassified?.status ?? 502,
+      code: lastClassified?.code ?? 'gemini_api_error',
+      message: lastClassified?.message ?? AI_ERROR_MESSAGES.GEMINI_API_ERROR_500,
+    };
+  }
+
+  const encoder = new TextEncoder();
+  const iteratorSource = streamAsyncIter;
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let accumulated = '';
+      try {
+        for await (const chunk of iteratorSource) {
+          const piece = typeof chunk?.text === 'string' ? chunk.text : '';
+          if (piece) {
+            accumulated += piece;
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ delta: piece, done: false })}\n\n`)
+            );
+          }
+        }
+        const finalText = accumulated.trim() || fallbackMsg;
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ done: true, reply: finalText, modelUsed: activeModel })}\n\n`
+          )
+        );
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+      } catch (err) {
+        const classified = classifyGeminiError(err);
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ error: classified.code, message: classified.message, done: true })}\n\n`
+          )
+        );
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return {
+    ok: true,
+    stream,
+    modelUsed: activeModel,
   };
 }

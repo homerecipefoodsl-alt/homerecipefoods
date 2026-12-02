@@ -2,9 +2,50 @@ import firebaseConfig from '../firebase-applet-config.json';
 import {
   acquireAiRateLimitSlot,
   processAiChatRequest,
+  streamAiChatRequest,
   type AiChatRequestBody,
 } from '../shared/aiChat';
+import {
+  selectAiContextFromD1,
+  selectAiContextFromRecords,
+} from '../shared/aiContext';
 import { checkAdminRateLimit } from '../shared/adminRateLimit';
+import {
+  authenticateSessionCookieD1,
+  buildLogoutCookieHeader,
+  buildSessionCookieHeader,
+  createComplaintD1,
+  deleteCategoryD1,
+  deleteOutletD1,
+  deleteProductD1,
+  getActiveStaffFromD1,
+  getD1StoreCollectionEnvelope,
+  getProductByIdD1,
+  getSiteSettingsD1,
+  hasD1Permission,
+  isValidD1RecordId,
+  loginAdminWithPasswordD1,
+  queryAdminsD1,
+  queryApplicationsD1,
+  queryCategoriesD1,
+  queryComplaintsD1,
+  queryHeroBannersD1,
+  queryJobsD1,
+  queryOutletsD1,
+  queryProductsD1,
+  recordActivityLogD1,
+  revokeAdminSessionD1,
+  setAdminPasswordD1,
+  updateAdminStatusD1,
+  updateComplaintD1,
+  upsertAdminWithRbacD1,
+  upsertCategoryD1,
+  upsertJobD1,
+  upsertOutletD1,
+  upsertProductD1,
+  upsertSiteSettingsD1,
+  type D1DatabaseLike,
+} from '../shared/d1Store';
 import {
   EXPECTED_FIREBASE_PROJECT_ID as SHARED_EXPECTED_FIREBASE_PROJECT_ID,
   inspectServiceAccountConfig as inspectSharedServiceAccountConfig,
@@ -39,6 +80,23 @@ import {
   validateRecruitmentReadKey,
   type MediaUploadFolder,
 } from '../shared/r2Media';
+import {
+  applyDeleteToR2Envelope,
+  applyMergeMissingToR2Envelope,
+  applyPatchToR2Envelope,
+  applyUpsertToR2Envelope,
+  buildR2StoreObjectKey,
+  canMutateR2StoreRecord,
+  createEmptyR2StoreEnvelope,
+  isAllowedR2StoreCollection,
+  parseR2StoreEnvelope,
+  R2_STORE_COLLECTIONS,
+  validateR2StoreId,
+  type R2StaffAuthorityContext,
+  type R2StoreCollection,
+  type R2StoreCollectionEnvelope,
+} from '../shared/r2CatalogStore';
+import type { PermissionKey } from '../src/types';
 
 interface CloudflareAssetsBinding {
   fetch(request: Request): Promise<Response>;
@@ -74,8 +132,11 @@ interface R2BucketBinding {
 
 interface Env {
   ASSETS: CloudflareAssetsBinding;
+  DB?: D1DatabaseLike;
   PRODUCT_IMAGES?: R2BucketBinding;
   GEMINI_API_KEY?: string;
+  AI_API_KEY?: string;
+  SESSION_SECRET?: string;
   APP_URL?: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;
   R2_ACCOUNT_ID?: string;
@@ -184,7 +245,7 @@ const CORS_HEADERS: Record<string, string> = {
 
 function buildScopedCorsHeaders(corsOrigin: string | null): Record<string, string> {
   const headers: Record<string, string> = {
-    'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
       'Content-Type, Authorization, X-Chat-Client-Id, X-Upload-Folder, X-Entity-Id, X-File-Name, X-Is-Primary, X-Upload-Kind, X-Application-Code',
     Vary: 'Origin',
@@ -323,6 +384,9 @@ interface VerifiedFirebaseToken {
   email: string;
   emailVerified: boolean;
   name: string;
+  claimsRole?: string;
+  hrfStaffClaim?: boolean;
+  staffStatusClaim?: string;
 }
 
 async function verifyFirebaseIdTokenWorker(
@@ -348,6 +412,9 @@ async function verifyFirebaseIdTokenWorker(
     email?: string;
     email_verified?: boolean;
     name?: string;
+    role?: string;
+    hrf_staff?: boolean;
+    staff_status?: string;
   };
 
   if (header.alg !== 'RS256' || !header.kid) {
@@ -408,6 +475,10 @@ async function verifyFirebaseIdTokenWorker(
     email: typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '',
     emailVerified: Boolean(payload.email_verified),
     name: typeof payload.name === 'string' ? payload.name : '',
+    claimsRole: typeof payload.role === 'string' ? payload.role.trim().toLowerCase() : undefined,
+    hrfStaffClaim: payload.hrf_staff === true,
+    staffStatusClaim:
+      typeof payload.staff_status === 'string' ? payload.staff_status.trim().toLowerCase() : undefined,
   };
 }
 
@@ -525,6 +596,249 @@ async function getGoogleAdminAccessTokenWorker(sa: ServiceAccountConfig): Promis
   return tokenJson.access_token;
 }
 
+interface R2StoreStaffVerificationResult extends R2StaffAuthorityContext {
+  canManageManagers: boolean;
+  adminDocExists: boolean;
+  quotaExceeded?: boolean;
+}
+
+const VALID_STAFF_ROLES_SET = new Set<string>([
+  'primary_super_admin',
+  'super_admin',
+  'admin',
+  'manager',
+  'editor',
+  'moderator',
+  'support_agent',
+]);
+
+async function resolveUnifiedStaffAuthorityWorker(params: {
+  idToken: string;
+  callerUid: string;
+  callerEmail: string;
+  projectId: string;
+  firestoreDatabaseId: string;
+  claimsRole?: string;
+  hrfStaffClaim?: boolean;
+  staffStatusClaim?: string;
+}): Promise<R2StoreStaffVerificationResult> {
+  const emailLower = params.callerEmail.trim().toLowerCase();
+  const baseDeny = (quotaExceeded = false): R2StoreStaffVerificationResult => ({
+    allowed: false,
+    uid: params.callerUid,
+    email: emailLower,
+    role: 'customer',
+    status: 'disabled',
+    isPrimarySuperAdmin: false,
+    isSuperAdmin: false,
+    canManageManagers: false,
+    permissions: [],
+    hasExplicitPermissions: false,
+    source: 'none',
+    adminDocExists: false,
+    ...(quotaExceeded ? { quotaExceeded: true } : {}),
+  });
+
+  try {
+    const adminUrl = params.callerUid
+      ? `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+          params.projectId
+        )}/databases/${encodeURIComponent(
+          params.firestoreDatabaseId
+        )}/documents/admins/${encodeURIComponent(params.callerUid)}`
+      : '';
+    const rbacUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      params.projectId
+    )}/databases/${encodeURIComponent(
+      params.firestoreDatabaseId
+    )}/documents/rbac_roles/${encodeURIComponent(emailLower)}`;
+
+    const [adminResp, rbacResp] = await Promise.all([
+      adminUrl
+        ? fetch(adminUrl, { headers: { Authorization: `Bearer ${params.idToken}` } })
+        : Promise.resolve(null),
+      fetch(rbacUrl, { headers: { Authorization: `Bearer ${params.idToken}` } }),
+    ]);
+
+    type FirestoreAdminRestDoc = {
+      fields?: {
+        uid?: { stringValue?: string };
+        email?: { stringValue?: string };
+        role?: { stringValue?: string };
+        active?: { booleanValue?: boolean };
+        isActive?: { booleanValue?: boolean };
+        isOnline?: { booleanValue?: boolean };
+        status?: { stringValue?: string };
+        permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+      };
+    };
+    type FirestoreRbacRestDoc = {
+      fields?: {
+        email?: { stringValue?: string };
+        role?: { stringValue?: string };
+        status?: { stringValue?: string };
+        permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+      };
+    };
+
+    let adminData: FirestoreAdminRestDoc | null = null;
+    if (adminResp?.ok) {
+      adminData = (await adminResp.json()) as FirestoreAdminRestDoc;
+    }
+
+    let rbacData: FirestoreRbacRestDoc | null = null;
+    if (rbacResp.ok) {
+      rbacData = (await rbacResp.json()) as FirestoreRbacRestDoc;
+    }
+
+    const adminDocExists = Boolean(adminData);
+    if (adminData) {
+      const docUid = (adminData.fields?.uid?.stringValue || '').trim();
+      const docEmail = (adminData.fields?.email?.stringValue || '').trim().toLowerCase();
+      const rawStatus = (adminData.fields?.status?.stringValue || '').trim().toLowerCase();
+      const activeFlag = adminData.fields?.active?.booleanValue;
+      const isActiveFlag = adminData.fields?.isActive?.booleanValue;
+      const explicitlyDisabled =
+        (docUid && docUid !== params.callerUid) ||
+        (docEmail && docEmail !== emailLower) ||
+        activeFlag === false ||
+        isActiveFlag === false ||
+        rawStatus === 'disabled' ||
+        rawStatus === 'suspended' ||
+        rawStatus === 'inactive' ||
+        rawStatus === 'revoked';
+      if (explicitlyDisabled) {
+        return { ...baseDeny(false), adminDocExists: true };
+      }
+    }
+
+    if (rbacData) {
+      const docEmail = (rbacData.fields?.email?.stringValue || '').trim().toLowerCase();
+      const rawStatus = (rbacData.fields?.status?.stringValue || '').trim().toLowerCase();
+      const explicitlyDisabled =
+        (docEmail && docEmail !== emailLower) ||
+        rawStatus === 'disabled' ||
+        rawStatus === 'suspended' ||
+        rawStatus === 'inactive' ||
+        rawStatus === 'revoked';
+      if (explicitlyDisabled) {
+        return { ...baseDeny(false), adminDocExists };
+      }
+    }
+
+    if (adminData) {
+      const rawRole = (adminData.fields?.role?.stringValue || '').trim().toLowerCase();
+      const rawStatus = (adminData.fields?.status?.stringValue || '').trim().toLowerCase();
+      const hasActiveField = Boolean(adminData.fields && 'active' in adminData.fields);
+      const hasIsActiveField = Boolean(adminData.fields && 'isActive' in adminData.fields);
+      const hasStatusField = Boolean(adminData.fields && 'status' in adminData.fields && rawStatus !== '');
+      const explicitlyActive =
+        (hasActiveField && adminData.fields?.active?.booleanValue === true) ||
+        (hasIsActiveField && adminData.fields?.isActive?.booleanValue === true) ||
+        rawStatus === 'active' ||
+        (!hasActiveField && !hasIsActiveField && !hasStatusField && adminData.fields?.isOnline?.booleanValue === true);
+
+      const rbacRole = (rbacData?.fields?.role?.stringValue || '').trim().toLowerCase();
+      const rbacStatus = (rbacData?.fields?.status?.stringValue || '').trim().toLowerCase();
+      const rbacActive = Boolean(rbacData && rbacStatus === 'active' && VALID_STAFF_ROLES_SET.has(rbacRole));
+
+      const effectiveRole = rawRole || rbacRole;
+      const isActive = (explicitlyActive && VALID_STAFF_ROLES_SET.has(rawRole)) || rbacActive;
+
+      if (isActive && VALID_STAFF_ROLES_SET.has(effectiveRole)) {
+        const hasAdminPerms = Boolean(adminData.fields && 'permissions' in adminData.fields);
+        const hasRbacPerms = Boolean(rbacData?.fields && 'permissions' in rbacData.fields);
+        const adminPerms = (adminData.fields?.permissions?.arrayValue?.values || [])
+          .map((v) => v.stringValue || '')
+          .filter(Boolean);
+        const rbacPerms = (rbacData?.fields?.permissions?.arrayValue?.values || [])
+          .map((v) => v.stringValue || '')
+          .filter(Boolean);
+        const permissions = Array.from(new Set([...adminPerms, ...rbacPerms]));
+        const isSuper = isSuperAdminRole(effectiveRole);
+        const canManageManagers = isSuper || permissions.includes('manager_manage');
+        return {
+          allowed: true,
+          uid: params.callerUid,
+          email: emailLower,
+          role: effectiveRole,
+          status: 'active',
+          isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
+          isSuperAdmin: isSuper,
+          canManageManagers,
+          permissions,
+          hasExplicitPermissions: hasAdminPerms || hasRbacPerms,
+          source: explicitlyActive && VALID_STAFF_ROLES_SET.has(rawRole) ? 'admins' : 'rbac_roles',
+          adminDocExists: true,
+        };
+      }
+    }
+
+    if (rbacData) {
+      const rbacRole = (rbacData.fields?.role?.stringValue || '').trim().toLowerCase();
+      const rbacStatus = (rbacData.fields?.status?.stringValue || '').trim().toLowerCase();
+      const hasExplicitPermissions = Boolean(rbacData.fields && 'permissions' in rbacData.fields);
+      const permissions = (rbacData.fields?.permissions?.arrayValue?.values || [])
+        .map((v) => v.stringValue || '')
+        .filter(Boolean);
+      const isActive = rbacStatus === 'active' && VALID_STAFF_ROLES_SET.has(rbacRole);
+      if (isActive) {
+        const isSuper = isSuperAdminRole(rbacRole);
+        const canManageManagers = isSuper || permissions.includes('manager_manage');
+        return {
+          allowed: true,
+          uid: params.callerUid,
+          email: emailLower,
+          role: rbacRole,
+          status: 'active',
+          isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
+          isSuperAdmin: isSuper,
+          canManageManagers,
+          permissions,
+          hasExplicitPermissions,
+          source: 'rbac_roles',
+          adminDocExists,
+        };
+      }
+    }
+
+    const hitQuota =
+      (adminResp && (adminResp.status === 429 || adminResp.status === 503)) ||
+      rbacResp.status === 429 ||
+      rbacResp.status === 503;
+
+    if (hitQuota) {
+      if (
+        params.hrfStaffClaim === true &&
+        params.staffStatusClaim === 'active' &&
+        params.claimsRole &&
+        VALID_STAFF_ROLES_SET.has(params.claimsRole)
+      ) {
+        const isSuper = isSuperAdminRole(params.claimsRole);
+        return {
+          allowed: true,
+          uid: params.callerUid,
+          email: emailLower,
+          role: params.claimsRole,
+          status: 'active',
+          isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
+          isSuperAdmin: isSuper,
+          canManageManagers: isSuper,
+          permissions: [],
+          hasExplicitPermissions: false,
+          source: 'claims',
+          adminDocExists: false,
+        };
+      }
+      return baseDeny(true);
+    }
+
+    return { ...baseDeny(false), adminDocExists };
+  } catch {
+    return baseDeny(false);
+  }
+}
+
 async function verifyCallerStaffAuthorityWorker(
   idToken: string,
   callerEmail: string,
@@ -540,249 +854,24 @@ async function verifyCallerStaffAuthorityWorker(
   status: string;
   adminDocExists: boolean;
 }> {
-  const emailLower = callerEmail.trim().toLowerCase();
-
-  try {
-    // 1. Primary Authority: /admins/{uid}
-    if (callerUid) {
-      const adminUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-        projectId
-      )}/databases/${encodeURIComponent(
-        firestoreDatabaseId
-      )}/documents/admins/${encodeURIComponent(callerUid)}`;
-      const adminResp = await fetch(adminUrl, {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-
-      if (adminResp.ok) {
-        const adminData = (await adminResp.json()) as {
-          fields?: {
-            email?: { stringValue?: string };
-            role?: { stringValue?: string };
-            active?: { booleanValue?: boolean };
-            isActive?: { booleanValue?: boolean };
-            status?: { stringValue?: string };
-            permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-          };
-        };
-        const docEmail = (adminData.fields?.email?.stringValue || '').trim().toLowerCase();
-        const role = adminData.fields?.role?.stringValue || '';
-        const status = adminData.fields?.status?.stringValue || '';
-        const hasActiveField = Boolean(adminData.fields && 'active' in adminData.fields);
-        const hasIsActiveField = Boolean(adminData.fields && 'isActive' in adminData.fields);
-        const activeFlag = adminData.fields?.active?.booleanValue;
-        const isActiveFlag = adminData.fields?.isActive?.booleanValue;
-        const emailMatches = !docEmail || docEmail === emailLower;
-        const explicitlyInactive =
-          activeFlag === false ||
-          isActiveFlag === false ||
-          status === 'disabled' ||
-          status === 'suspended';
-        const explicitlyActive =
-          (hasActiveField && activeFlag === true) ||
-          (hasIsActiveField && isActiveFlag === true) ||
-          status === 'active';
-        const isActive = emailMatches && !explicitlyInactive && explicitlyActive;
-
-        const permissions = (adminData.fields?.permissions?.arrayValue?.values || [])
-          .map((v) => v.stringValue || '')
-          .filter(Boolean);
-        const isSuper = isActive && isSuperAdminRole(role);
-        const canManageManagers =
-          isActive && (isSuper || permissions.includes('manager_manage'));
-        return {
-          allowed: isSuper || canManageManagers,
-          isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
-          isSuperAdmin: isSuper,
-          canManageManagers,
-          role: role || 'customer',
-          status: isActive ? 'active' : status || 'disabled',
-          adminDocExists: true,
-        };
-      }
-
-      if (adminResp.status !== 404) {
-        return {
-          allowed: false,
-          isPrimarySuperAdmin: false,
-          isSuperAdmin: false,
-          canManageManagers: false,
-          role: 'customer',
-          status: 'disabled',
-          adminDocExists: false,
-        };
-      }
-    }
-
-    // 2. Fallback Authority: /rbac_roles/{email} ONLY when /admins/{uid} does not exist (404)
-    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      projectId
-    )}/databases/${encodeURIComponent(
-      firestoreDatabaseId
-    )}/documents/rbac_roles/${encodeURIComponent(emailLower)}`;
-    const resp = await fetch(docUrl, {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-    if (resp.ok) {
-      const docData = (await resp.json()) as {
-        fields?: {
-          email?: { stringValue?: string };
-          role?: { stringValue?: string };
-          status?: { stringValue?: string };
-          permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-        };
-      };
-      const docEmail = (docData.fields?.email?.stringValue || '').trim().toLowerCase();
-      const role = docData.fields?.role?.stringValue || '';
-      const status = docData.fields?.status?.stringValue || '';
-      const permissions = (docData.fields?.permissions?.arrayValue?.values || [])
-        .map((v) => v.stringValue || '')
-        .filter(Boolean);
-
-      const isActive = (!docEmail || docEmail === emailLower) && status === 'active';
-      const isSuper = isActive && isSuperAdminRole(role);
-      const canManageManagers = isActive && (isSuper || permissions.includes('manager_manage'));
-      return {
-        allowed: isSuper || canManageManagers,
-        isPrimarySuperAdmin: isSuper && emailLower === PRIMARY_SUPER_ADMIN_EMAIL,
-        isSuperAdmin: isSuper,
-        canManageManagers,
-        role: role || 'customer',
-        status: isActive ? 'active' : status || 'disabled',
-        adminDocExists: false,
-      };
-    }
-
-    return {
-      allowed: false,
-      isPrimarySuperAdmin: false,
-      isSuperAdmin: false,
-      canManageManagers: false,
-      role: 'customer',
-      status: 'disabled',
-      adminDocExists: false,
-    };
-  } catch {
-    return {
-      allowed: false,
-      isPrimarySuperAdmin: false,
-      isSuperAdmin: false,
-      canManageManagers: false,
-      role: 'customer',
-      status: 'disabled',
-      adminDocExists: false,
-    };
-  }
+  const resolved = await resolveUnifiedStaffAuthorityWorker({
+    idToken,
+    callerUid,
+    callerEmail,
+    projectId,
+    firestoreDatabaseId,
+  });
+  return {
+    allowed: resolved.allowed && (resolved.isSuperAdmin || resolved.canManageManagers),
+    isPrimarySuperAdmin: resolved.isPrimarySuperAdmin,
+    isSuperAdmin: resolved.isSuperAdmin,
+    canManageManagers: resolved.canManageManagers,
+    role: resolved.role,
+    status: resolved.status,
+    adminDocExists: resolved.adminDocExists,
+  };
 }
 
-async function verifyCatalogUploadAuthorityWorker(
-  idToken: string,
-  callerUid: string,
-  callerEmail: string,
-  projectId: string,
-  firestoreDatabaseId: string
-): Promise<{ allowed: boolean; role: string }> {
-  const emailLower = callerEmail.trim().toLowerCase();
-
-  try {
-    // 1. Primary Authority: /admins/{uid}
-    if (callerUid) {
-      const adminUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-        projectId
-      )}/databases/${encodeURIComponent(
-        firestoreDatabaseId
-      )}/documents/admins/${encodeURIComponent(callerUid)}`;
-      const adminResp = await fetch(adminUrl, {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-
-      if (adminResp.ok) {
-        const adminData = (await adminResp.json()) as {
-          fields?: {
-            email?: { stringValue?: string };
-            role?: { stringValue?: string };
-            active?: { booleanValue?: boolean };
-            isActive?: { booleanValue?: boolean };
-            status?: { stringValue?: string };
-            permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-          };
-        };
-        const docEmail = (adminData.fields?.email?.stringValue || '').trim().toLowerCase();
-        const role = adminData.fields?.role?.stringValue || '';
-        const status = adminData.fields?.status?.stringValue || '';
-        const hasActiveField = Boolean(adminData.fields && 'active' in adminData.fields);
-        const hasIsActiveField = Boolean(adminData.fields && 'isActive' in adminData.fields);
-        const activeFlag = adminData.fields?.active?.booleanValue;
-        const isActiveFlag = adminData.fields?.isActive?.booleanValue;
-        const emailMatches = !docEmail || docEmail === emailLower;
-        const explicitlyInactive =
-          activeFlag === false ||
-          isActiveFlag === false ||
-          status === 'disabled' ||
-          status === 'suspended';
-        const explicitlyActive =
-          (hasActiveField && activeFlag === true) ||
-          (hasIsActiveField && isActiveFlag === true) ||
-          status === 'active';
-        const isActive = emailMatches && !explicitlyInactive && explicitlyActive;
-
-        const hasExplicitPermissions = Boolean(adminData.fields && 'permissions' in adminData.fields);
-        const permissions = (adminData.fields?.permissions?.arrayValue?.values || [])
-          .map((v) => v.stringValue || '')
-          .filter(Boolean);
-        const hasCatalogPerm =
-          isSuperAdminRole(role) ||
-          (hasExplicitPermissions
-            ? CATALOG_UPLOAD_PERMISSIONS.some((perm) => permissions.includes(perm))
-            : CATALOG_UPLOAD_STAFF_ROLES.has(role));
-        return { allowed: isActive && hasCatalogPerm, role: role || 'customer' };
-      }
-
-      if (adminResp.status !== 404) {
-        return { allowed: false, role: 'customer' };
-      }
-    }
-
-    // 2. Fallback Authority: /rbac_roles/{email} ONLY when /admins/{uid} is missing (404)
-    const rbacUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      projectId
-    )}/databases/${encodeURIComponent(
-      firestoreDatabaseId
-    )}/documents/rbac_roles/${encodeURIComponent(emailLower)}`;
-    const rbacResp = await fetch(rbacUrl, {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-
-    if (rbacResp.ok) {
-      const docData = (await rbacResp.json()) as {
-        fields?: {
-          email?: { stringValue?: string };
-          role?: { stringValue?: string };
-          status?: { stringValue?: string };
-          permissions?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-        };
-      };
-      const docEmail = (docData.fields?.email?.stringValue || '').trim().toLowerCase();
-      const role = docData.fields?.role?.stringValue || '';
-      const status = docData.fields?.status?.stringValue || '';
-      const hasExplicitPermissions = Boolean(docData.fields && 'permissions' in docData.fields);
-      const permissions = (docData.fields?.permissions?.arrayValue?.values || [])
-        .map((v) => v.stringValue || '')
-        .filter(Boolean);
-      const isActive = (!docEmail || docEmail === emailLower) && status === 'active';
-      const hasCatalogPerm =
-        isSuperAdminRole(role) ||
-        (hasExplicitPermissions
-          ? CATALOG_UPLOAD_PERMISSIONS.some((perm) => permissions.includes(perm))
-          : CATALOG_UPLOAD_STAFF_ROLES.has(role));
-      return { allowed: isActive && hasCatalogPerm, role: role || 'customer' };
-    }
-  } catch {
-    // Deny on verification failure
-  }
-
-  return { allowed: false, role: 'customer' };
-}
 
 async function syncFirebaseStaffCustomClaimsWorker(params: {
   adminToken: string;
@@ -1180,16 +1269,153 @@ async function rollbackCreatedAuthUserWorker(
   }
 }
 
-async function handleAiChat(request: Request, env: Env): Promise<Response> {
-  let payload: AiChatRequestBody;
+async function buildSelectiveAiPayloadWorker(
+  env: Env,
+  payload: AiChatRequestBody
+): Promise<AiChatRequestBody> {
+  const cleanMessage =
+    typeof payload.message === 'string' ? payload.message.trim().slice(0, 1500) : '';
+  const history = Array.isArray(payload.history)
+    ? (payload.history as Array<{ role?: string; text?: string }>)
+    : undefined;
+
+  if (!cleanMessage) {
+    return payload;
+  }
+
+  // 1. Prefer Cloudflare D1 selective query (fastest, lowest token cost, strictly non-PII)
+  if (env.DB) {
+    try {
+      const d1Selection = await selectAiContextFromD1({
+        db: env.DB,
+        query: cleanMessage,
+        history,
+      });
+      if (
+        (d1Selection.context.products && d1Selection.context.products.length > 0) ||
+        (d1Selection.context.categories && d1Selection.context.categories.length > 0) ||
+        (d1Selection.context.outlets && d1Selection.context.outlets.length > 0)
+      ) {
+        return {
+          ...payload,
+          catalogContext: d1Selection.context,
+          aiConfig: {
+            ...d1Selection.aiConfig,
+            ...(payload.aiConfig || {}),
+          },
+        };
+      }
+    } catch {
+      // Fall through to R2 envelope selection
+    }
+  }
+
+  // 2. Fallback to R2 store-data envelopes (products/categories/showrooms/ai_knowledge/site_settings)
+  try {
+    const [prodRes, catRes, outRes, knowRes, setRes] = await Promise.all([
+      readR2StoreEnvelopeWorker(env, 'products'),
+      readR2StoreEnvelopeWorker(env, 'categories'),
+      readR2StoreEnvelopeWorker(env, 'showrooms'),
+      readR2StoreEnvelopeWorker(env, 'ai_knowledge'),
+      readR2StoreEnvelopeWorker(env, 'site_settings'),
+    ]);
+
+    const r2Products = prodRes.ok ? Object.values(prodRes.envelope.items) : [];
+    const r2Categories = catRes.ok ? Object.values(catRes.envelope.items) : [];
+    const r2Outlets = outRes.ok ? Object.values(outRes.envelope.items) : [];
+    const r2Knowledge = knowRes.ok ? Object.values(knowRes.envelope.items) : [];
+    const r2Settings = setRes.ok ? Object.values(setRes.envelope.items)[0] || null : null;
+
+    if (r2Products.length > 0 || r2Categories.length > 0 || r2Outlets.length > 0) {
+      const selective = selectAiContextFromRecords({
+        query: cleanMessage,
+        history,
+        products: r2Products,
+        categories: r2Categories,
+        outlets: r2Outlets,
+        knowledge: r2Knowledge,
+        siteSettings: r2Settings,
+      });
+      return {
+        ...payload,
+        catalogContext: selective,
+        aiConfig: {
+          ...(r2Settings
+            ? {
+                aiSupportEnabled: r2Settings.aiSupportEnabled !== false,
+                aiAssistantName:
+                  typeof r2Settings.aiAssistantName === 'string'
+                    ? r2Settings.aiAssistantName
+                    : undefined,
+                aiFallbackMessage:
+                  typeof r2Settings.aiFallbackMessage === 'string'
+                    ? r2Settings.aiFallbackMessage
+                    : undefined,
+                aiCustomInstructions:
+                  typeof r2Settings.aiCustomInstructions === 'string'
+                    ? r2Settings.aiCustomInstructions
+                    : undefined,
+              }
+            : {}),
+          ...(payload.aiConfig || {}),
+        },
+      };
+    }
+  } catch {
+    // Fall through to selective reduction of client context if any
+  }
+
+  // 3. Last resort: if client sent catalogContext, still narrow it down to selective matching records
+  if (payload.catalogContext && typeof payload.catalogContext === 'object') {
+    const raw = payload.catalogContext as Record<string, unknown>;
+    const clientProducts = Array.isArray(raw.products)
+      ? (raw.products as Record<string, unknown>[])
+      : [];
+    const clientCategories = Array.isArray(raw.categories)
+      ? (raw.categories as Record<string, unknown>[])
+      : [];
+    const clientOutlets = Array.isArray(raw.showrooms || raw.outlets)
+      ? ((raw.showrooms || raw.outlets) as Record<string, unknown>[])
+      : [];
+    const clientKnowledge = Array.isArray(raw.knowledgeBase)
+      ? (raw.knowledgeBase as Record<string, unknown>[])
+      : [];
+
+    if (clientProducts.length > 0 || clientCategories.length > 0 || clientOutlets.length > 0) {
+      const selective = selectAiContextFromRecords({
+        query: cleanMessage,
+        history,
+        products: clientProducts,
+        categories: clientCategories,
+        outlets: clientOutlets,
+        knowledge: clientKnowledge,
+        siteSettings: raw,
+      });
+      return {
+        ...payload,
+        catalogContext: selective,
+      };
+    }
+  }
+
+  return payload;
+}
+
+async function handleAiChat(
+  request: Request,
+  env: Env,
+  url: URL,
+  corsOrigin: string | null
+): Promise<Response> {
+  let payload: AiChatRequestBody & { stream?: boolean };
   try {
     const parsed = await request.json();
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return errorResponse('INVALID_REQUEST', 'Request body must be a JSON object.', 400);
+      return scopedErrorResponse('INVALID_REQUEST', 'Request body must be a JSON object.', 400, corsOrigin);
     }
-    payload = parsed as AiChatRequestBody;
+    payload = parsed as AiChatRequestBody & { stream?: boolean };
   } catch {
-    return errorResponse('INVALID_REQUEST', 'Invalid JSON request payload.', 400);
+    return scopedErrorResponse('INVALID_REQUEST', 'Invalid JSON request payload.', 400, corsOrigin);
   }
 
   const clientIp =
@@ -1201,10 +1427,11 @@ async function handleAiChat(request: Request, env: Env): Promise<Response> {
 
   const slot = acquireAiRateLimitSlot(rateLimitKey);
   if (slot.allowed === false) {
-    return errorResponse(
+    return scopedErrorResponse(
       slot.code,
       slot.message,
       slot.status,
+      corsOrigin,
       {
         upstreamStatus: 429,
         retryAfterSec: slot.retryAfterSec,
@@ -1214,17 +1441,71 @@ async function handleAiChat(request: Request, env: Env): Promise<Response> {
     );
   }
 
+  const wantsStream =
+    url.searchParams.get('stream') === '1' ||
+    payload.stream === true ||
+    (request.headers.get('accept') || '').includes('text/event-stream');
+  const apiKey = env.GEMINI_API_KEY || env.AI_API_KEY;
+
   try {
-    const result = await processAiChatRequest(payload, env.GEMINI_API_KEY);
+    const selectivePayload = await buildSelectiveAiPayloadWorker(env, payload);
+
+    if (wantsStream) {
+      const streamInit = await streamAiChatRequest(selectivePayload, apiKey);
+      if ('disabled' in streamInit && streamInit.disabled) {
+        return scopedJsonResponse(
+          { success: true, ok: true, reply: streamInit.reply, disabled: true },
+          200,
+          corsOrigin
+        );
+      }
+      if (!streamInit.ok) {
+        const retryHeaders =
+          streamInit.status === 429
+            ? { 'Retry-After': String(streamInit.retryAfterSec ?? 10) }
+            : undefined;
+        return scopedErrorResponse(
+          streamInit.code,
+          streamInit.message,
+          streamInit.status,
+          corsOrigin,
+          {
+            ...(streamInit.upstreamStatus ? { upstreamStatus: streamInit.upstreamStatus } : {}),
+            ...(streamInit.retryAfterSec ? { retryAfterSec: streamInit.retryAfterSec } : {}),
+          },
+          retryHeaders
+        );
+      }
+
+      if (!('stream' in streamInit)) {
+        return scopedJsonResponse(
+          { reply: streamInit.reply, disabled: true, stream: false },
+          200,
+          corsOrigin
+        );
+      }
+
+      return new Response(streamInit.stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          ...buildScopedCorsHeaders(corsOrigin),
+        },
+      });
+    }
+
+    const result = await processAiChatRequest(selectivePayload, apiKey);
     if (!result.ok) {
       const retryHeaders =
         result.status === 429
           ? { 'Retry-After': String(result.retryAfterSec ?? 10) }
           : undefined;
-      return errorResponse(
+      return scopedErrorResponse(
         result.code,
         result.message,
         result.status,
+        corsOrigin,
         {
           ...(result.upstreamStatus ? { upstreamStatus: result.upstreamStatus } : {}),
           ...(result.retryAfterSec ? { retryAfterSec: result.retryAfterSec } : {}),
@@ -1232,17 +1513,22 @@ async function handleAiChat(request: Request, env: Env): Promise<Response> {
         retryHeaders
       );
     }
-    return jsonResponse({
-      success: true,
-      ok: true,
-      reply: result.reply,
-      ...(result.disabled ? { disabled: true } : {}),
-    });
+    return scopedJsonResponse(
+      {
+        success: true,
+        ok: true,
+        reply: result.reply,
+        ...(result.disabled ? { disabled: true } : {}),
+      },
+      200,
+      corsOrigin
+    );
   } catch {
-    return errorResponse(
+    return scopedErrorResponse(
       'worker_internal_error',
       'Unexpected server error while processing AI Assistant request.',
-      500
+      500,
+      corsOrigin
     );
   } finally {
     slot.release();
@@ -2430,47 +2716,15 @@ async function handleMediaUploadWorker(
   }
 ): Promise<Response> {
   try {
-    const authHeader = request.headers.get('authorization') || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      return scopedErrorResponse(
-        'UNAUTHORIZED',
-        'ছবি আপলোড করতে অ্যাডমিন অ্যাকাউন্টে লগইন থাকতে হবে।',
-        401,
-        corsOrigin
-      );
-    }
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
 
-    const { projectId, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdTokenWorker(idToken, projectId);
-    } catch {
-      return scopedErrorResponse(
-        'UNAUTHORIZED',
-        'আপনার লগইন সেশন শেষ হয়ে গেছে। অনুগ্রহ করে আবার লগইন করুন।',
-        401,
-        corsOrigin
-      );
-    }
-
-    if (!decoded.email || !decoded.emailVerified) {
-      return scopedErrorResponse(
-        'UNVERIFIED_ADMIN',
-        'অ্যাডমিন ইমেইল যাচাইকৃত না হলে ছবি আপলোড করা যাবে না।',
-        403,
-        corsOrigin
-      );
-    }
-
-    const authority = await verifyCatalogUploadAuthorityWorker(
-      idToken,
-      decoded.uid,
-      decoded.email,
-      projectId,
-      firestoreDatabaseId
-    );
-    if (!authority.allowed) {
+    const hasCatalogPerm =
+      auth.staff.isSuperAdmin ||
+      (auth.staff.hasExplicitPermissions
+        ? CATALOG_UPLOAD_PERMISSIONS.some((perm) => auth.staff.permissions.includes(perm))
+        : CATALOG_UPLOAD_STAFF_ROLES.has(auth.staff.role));
+    if (!hasCatalogPerm) {
       return scopedErrorResponse(
         'PERMISSION_DENIED',
         'ছবি আপলোডের জন্য আপনার পর্যাপ্ত প্রশাসনিক অনুমতি নেই।',
@@ -2478,6 +2732,7 @@ async function handleMediaUploadWorker(
         corsOrigin
       );
     }
+    const decoded = { uid: auth.staff.uid, email: auth.staff.email };
 
     const rawFolder = (
       overrides?.folder ||
@@ -2669,47 +2924,15 @@ async function handleMediaDeleteWorker(
   rawKeyFromPath?: string
 ): Promise<Response> {
   try {
-    const authHeader = request.headers.get('authorization') || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      return scopedErrorResponse(
-        'UNAUTHORIZED',
-        'ছবি মুছতে অ্যাডমিন অ্যাকাউন্টে লগইন থাকতে হবে।',
-        401,
-        corsOrigin
-      );
-    }
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
 
-    const { projectId, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdTokenWorker(idToken, projectId);
-    } catch {
-      return scopedErrorResponse(
-        'UNAUTHORIZED',
-        'আপনার লগইন সেশন শেষ হয়ে গেছে। অনুগ্রহ করে আবার লগইন করুন।',
-        401,
-        corsOrigin
-      );
-    }
-
-    if (!decoded.email || !decoded.emailVerified) {
-      return scopedErrorResponse(
-        'UNVERIFIED_ADMIN',
-        'অ্যাডমিন ইমেইল যাচাইকৃত না হলে ছবি মুছা যাবে না।',
-        403,
-        corsOrigin
-      );
-    }
-
-    const authority = await verifyCatalogUploadAuthorityWorker(
-      idToken,
-      decoded.uid,
-      decoded.email,
-      projectId,
-      firestoreDatabaseId
-    );
-    if (!authority.allowed) {
+    const hasCatalogPerm =
+      auth.staff.isSuperAdmin ||
+      (auth.staff.hasExplicitPermissions
+        ? CATALOG_UPLOAD_PERMISSIONS.some((perm) => auth.staff.permissions.includes(perm))
+        : CATALOG_UPLOAD_STAFF_ROLES.has(auth.staff.role));
+    if (!hasCatalogPerm) {
       return scopedErrorResponse(
         'PERMISSION_DENIED',
         'ছবি মুছে ফেলার জন্য আপনার পর্যাপ্ত প্রশাসনিক অনুমতি নেই।',
@@ -3108,6 +3331,1359 @@ async function handleRecruitmentFileGetWorker(
   return new Response('Media bucket not configured', { status: 503 });
 }
 
+async function readR2StoreEnvelopeWorker(
+  env: Env,
+  collection: R2StoreCollection
+): Promise<{ ok: true; envelope: R2StoreCollectionEnvelope } | { ok: false; code: string; message: string; status: number }> {
+  const objectKey = buildR2StoreObjectKey(collection);
+  if (env.PRODUCT_IMAGES) {
+    try {
+      const obj = await env.PRODUCT_IMAGES.get(objectKey);
+      if (!obj || !obj.body) {
+        return { ok: true, envelope: createEmptyR2StoreEnvelope(collection) };
+      }
+      const rawText = await new Response(obj.body).text();
+      return { ok: true, envelope: parseR2StoreEnvelope(collection, rawText) };
+    } catch {
+      return {
+        ok: false,
+        code: 'R2_STORE_READ_FAILED',
+        message: `Failed to read ${collection} from Cloudflare R2.`,
+        status: 502,
+      };
+    }
+  }
+
+  const s3Creds = inspectR2S3Credentials(env);
+  if (s3Creds.configured) {
+    const s3Resp = await getObjectFromR2S3({ creds: s3Creds.creds, objectKey });
+    if (s3Resp.status === 404) {
+      return { ok: true, envelope: createEmptyR2StoreEnvelope(collection) };
+    }
+    if (!s3Resp.ok) {
+      return {
+        ok: false,
+        code: 'R2_STORE_READ_FAILED',
+        message: `Failed to read ${collection} from Cloudflare R2 S3.`,
+        status: 502,
+      };
+    }
+    const rawText = await s3Resp.text();
+    return { ok: true, envelope: parseR2StoreEnvelope(collection, rawText) };
+  }
+
+  return {
+    ok: false,
+    code: 'R2_NOT_CONFIGURED',
+    message: `Cloudflare R2 bucket (${DEFAULT_R2_BUCKET_NAME}) is not bound.`,
+    status: 503,
+  };
+}
+
+async function writeR2StoreEnvelopeWorker(
+  env: Env,
+  collection: R2StoreCollection,
+  envelope: R2StoreCollectionEnvelope
+): Promise<{ ok: true } | { ok: false; code: string; message: string; status: number }> {
+  const objectKey = buildR2StoreObjectKey(collection);
+  const payload = JSON.stringify(envelope);
+
+  if (env.PRODUCT_IMAGES) {
+    try {
+      await env.PRODUCT_IMAGES.put(objectKey, payload, {
+        httpMetadata: {
+          contentType: 'application/json; charset=utf-8',
+          cacheControl: 'no-store',
+        },
+        customMetadata: {
+          collection,
+          version: String(envelope.version),
+          updatedAt: envelope.updatedAt,
+        },
+      });
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        code: 'R2_STORE_WRITE_FAILED',
+        message: `Failed to save ${collection} into Cloudflare R2.`,
+        status: 502,
+      };
+    }
+  }
+
+  const s3Creds = inspectR2S3Credentials(env);
+  if (s3Creds.configured) {
+    const bytes = new TextEncoder().encode(payload);
+    const s3Res = await putObjectToR2S3({
+      creds: s3Creds.creds,
+      objectKey,
+      body: bytes,
+      contentType: 'application/json; charset=utf-8',
+      cacheControl: 'no-store',
+    });
+    if (s3Res.ok === false) {
+      return {
+        ok: false,
+        code: 'R2_STORE_WRITE_FAILED',
+        message: `Failed to save ${collection} into Cloudflare R2 S3.`,
+        status: 502,
+      };
+    }
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    code: 'R2_NOT_CONFIGURED',
+    message: `Cloudflare R2 bucket (${DEFAULT_R2_BUCKET_NAME}) is not configured.`,
+    status: 503,
+  };
+}
+
+async function authenticateR2StoreAdminWorker(
+  request: Request,
+  env: Env,
+  corsOrigin: string | null
+): Promise<
+  | { ok: true; staff: R2StoreStaffVerificationResult }
+  | { ok: false; response: Response }
+> {
+  // 1. Cloudflare D1 HttpOnly session cookie (primary when D1 + SESSION_SECRET are active)
+  if (env.DB && env.SESSION_SECRET) {
+    try {
+      const d1Session = await authenticateSessionCookieD1({
+        db: env.DB,
+        cookieHeader: request.headers.get('cookie'),
+        sessionSecret: env.SESSION_SECRET,
+      });
+      if (d1Session) {
+        return {
+          ok: true,
+          staff: {
+            ...d1Session.identity,
+            adminDocExists: true,
+          },
+        };
+      }
+    } catch {
+      // Fall through to Bearer token verification
+    }
+  }
+
+  // 2. Bearer Firebase ID Token verified against D1 first, then Firestore fallback
+  const authHeader = request.headers.get('authorization') || '';
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!idToken) {
+    return {
+      ok: false,
+      response: scopedErrorResponse(
+        'UNAUTHORIZED',
+        'অ্যাডমিন অ্যাকাউন্টে লগইন ছাড়া এই পরিবর্তন করা যাবে না।',
+        401,
+        corsOrigin
+      ),
+    };
+  }
+
+  const { projectId, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
+  let decoded: VerifiedFirebaseToken;
+  try {
+    decoded = await verifyFirebaseIdTokenWorker(idToken, projectId);
+  } catch {
+    return {
+      ok: false,
+      response: scopedErrorResponse(
+        'UNAUTHORIZED',
+        'আপনার লগইন সেশন শেষ হয়ে গেছে। অনুগ্রহ করে পুনরায় লগইন করুন।',
+        401,
+        corsOrigin
+      ),
+    };
+  }
+
+  if (!decoded.email || !decoded.emailVerified) {
+    return {
+      ok: false,
+      response: scopedErrorResponse(
+        'UNVERIFIED_ADMIN',
+        'ইমেইল ভেরিফায়েড না হলে এই পরিবর্তন সংরক্ষণ করা যাবে না।',
+        403,
+        corsOrigin
+      ),
+    };
+  }
+
+  if (env.DB) {
+    try {
+      const d1Staff = await getActiveStaffFromD1(env.DB, {
+        uid: decoded.uid,
+        email: decoded.email,
+      });
+      if (d1Staff) {
+        return {
+          ok: true,
+          staff: {
+            ...d1Staff,
+            adminDocExists: true,
+          },
+        };
+      }
+    } catch {
+      // Fall back to Firestore authority resolver
+    }
+  }
+
+  const staff = await resolveUnifiedStaffAuthorityWorker({
+    idToken,
+    callerUid: decoded.uid,
+    callerEmail: decoded.email,
+    projectId,
+    firestoreDatabaseId,
+    claimsRole: decoded.claimsRole,
+    hrfStaffClaim: decoded.hrfStaffClaim,
+    staffStatusClaim: decoded.staffStatusClaim,
+  });
+
+  if (staff.quotaExceeded) {
+    return {
+      ok: false,
+      response: scopedErrorResponse(
+        'FIRESTORE_QUOTA_UNAVAILABLE',
+        'Firebase কোটা সীমার কারণে সাময়িকভাবে স্টাফ যাচাই সম্পন্ন হয়নি। অনুগ্রহ করে একটু পরে চেষ্টা করুন।',
+        503,
+        corsOrigin
+      ),
+    };
+  }
+
+  if (!staff.allowed) {
+    return {
+      ok: false,
+      response: scopedErrorResponse(
+        'PERMISSION_DENIED',
+        'আপনার সক্রিয় অ্যাডমিন বা স্টাফ অনুমতি পাওয়া যায়নি।',
+        403,
+        corsOrigin
+      ),
+    };
+  }
+
+  return { ok: true, staff };
+}
+
+async function readStoreEnvelopePreferD1(
+  env: Env,
+  collection: R2StoreCollection
+): Promise<
+  | { ok: true; envelope: R2StoreCollectionEnvelope; provider: 'cloudflare-d1' | 'cloudflare-r2' }
+  | { ok: false; code: string; message: string; status: number }
+> {
+  if (env.DB) {
+    try {
+      const d1Env = await getD1StoreCollectionEnvelope(env.DB, collection);
+      if (Object.keys(d1Env.items).length > 0) {
+        return { ok: true, envelope: d1Env, provider: 'cloudflare-d1' };
+      }
+    } catch {
+      // Fall back cleanly to R2 JSON envelope if D1 tables aren't migrated yet
+    }
+  }
+
+  const r2Res = await readR2StoreEnvelopeWorker(env, collection);
+  if (!r2Res.ok) {
+    return r2Res;
+  }
+  return { ok: true, envelope: r2Res.envelope, provider: 'cloudflare-r2' };
+}
+
+async function mirrorItemsToD1BestEffort(
+  env: Env,
+  collection: R2StoreCollection,
+  items: Array<{ id: string; data: Record<string, unknown> }>,
+  actorEmail: string
+): Promise<void> {
+  if (!env.DB) return;
+  for (const entry of items) {
+    try {
+      if (collection === 'products') {
+        await upsertProductD1(env.DB, entry.id, entry.data, actorEmail);
+      } else if (collection === 'categories') {
+        await upsertCategoryD1(env.DB, entry.id, entry.data);
+      } else if (collection === 'showrooms') {
+        await upsertOutletD1(env.DB, entry.id, entry.data);
+      } else if (collection === 'site_settings') {
+        await upsertSiteSettingsD1(env.DB, entry.data, entry.id);
+      }
+    } catch {
+      // Best-effort D1 mirror when updating R2 store envelope
+    }
+  }
+}
+
+async function handlePublicStoreSnapshotWorker(env: Env): Promise<Response> {
+  const results = await Promise.all(
+    R2_STORE_COLLECTIONS.map(async (col) => ({
+      col,
+      res: await readStoreEnvelopePreferD1(env, col),
+    }))
+  );
+
+  const failed = results.find((entry) => entry.res.ok === false);
+  if (failed && failed.res.ok === false) {
+    return errorResponse(failed.res.code, failed.res.message, failed.res.status);
+  }
+
+  const collections = {} as Record<R2StoreCollection, R2StoreCollectionEnvelope>;
+  let latestUpdatedAt = '';
+  let usedD1 = false;
+  for (const entry of results) {
+    if (entry.res.ok) {
+      collections[entry.col] = entry.res.envelope;
+      if (entry.res.provider === 'cloudflare-d1') usedD1 = true;
+      if (entry.res.envelope.updatedAt && entry.res.envelope.updatedAt > latestUpdatedAt) {
+        latestUpdatedAt = entry.res.envelope.updatedAt;
+      }
+    }
+  }
+
+  return jsonResponse({
+    ok: true,
+    storageProvider: usedD1 ? 'cloudflare-d1+r2' : 'cloudflare-r2',
+    updatedAt: latestUpdatedAt,
+    collections,
+  });
+}
+
+async function handlePublicStoreCollectionWorker(
+  env: Env,
+  rawCollection: string
+): Promise<Response> {
+  if (!isAllowedR2StoreCollection(rawCollection)) {
+    return errorResponse(
+      'INVALID_COLLECTION',
+      `Collection "${rawCollection}" is not accessible via R2 store.`,
+      404
+    );
+  }
+  const readRes = await readStoreEnvelopePreferD1(env, rawCollection);
+  if (readRes.ok === false) {
+    return errorResponse(readRes.code, readRes.message, readRes.status);
+  }
+  return jsonResponse({
+    ok: true,
+    storageProvider: readRes.provider,
+    collection: rawCollection,
+    version: readRes.envelope.version,
+    updatedAt: readRes.envelope.updatedAt,
+    items: readRes.envelope.items,
+    tombstones: readRes.envelope.tombstones,
+  });
+}
+
+async function handleAdminStoreUpsertWorker(
+  request: Request,
+  env: Env,
+  corsOrigin: string | null,
+  rawCollection: string
+): Promise<Response> {
+  if (!isAllowedR2StoreCollection(rawCollection)) {
+    return scopedErrorResponse(
+      'INVALID_COLLECTION',
+      `Collection "${rawCollection}" is not permitted for R2 store mutations.`,
+      400,
+      corsOrigin
+    );
+  }
+
+  const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+  if (auth.ok === false) return auth.response;
+
+  let body: {
+    item?: Record<string, unknown>;
+    items?: Array<Record<string, unknown>>;
+    id?: string;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return scopedErrorResponse('INVALID_REQUEST', 'Invalid JSON body.', 400, corsOrigin);
+  }
+
+  const rawList: Array<Record<string, unknown>> = Array.isArray(body?.items)
+    ? body.items
+    : body?.item && typeof body.item === 'object'
+    ? [body.item]
+    : [];
+
+  if (rawList.length === 0) {
+    return scopedErrorResponse(
+      'MISSING_ITEMS',
+      'সংরক্ষণের জন্য কমপক্ষে একটি বৈধ আইটেম পাঠাতে হবে।',
+      400,
+      corsOrigin
+    );
+  }
+  if (rawList.length > 500) {
+    return scopedErrorResponse(
+      'TOO_MANY_ITEMS',
+      'একসাথে সর্বোচ্চ ৫০০টি আইটেম সংরক্ষণ করা যাবে।',
+      400,
+      corsOrigin
+    );
+  }
+
+  const readRes = await readR2StoreEnvelopeWorker(env, rawCollection);
+  if (readRes.ok === false) {
+    return scopedErrorResponse(readRes.code, readRes.message, readRes.status, corsOrigin);
+  }
+
+  const entries: Array<{ id: string; data: Record<string, unknown> }> = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const rawItem = rawList[i];
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return scopedErrorResponse('INVALID_ITEM', 'Invalid item object.', 400, corsOrigin);
+    }
+    const candidateId =
+      typeof rawItem.id === 'string' && rawItem.id.trim()
+        ? rawItem.id.trim()
+        : i === 0 && typeof body.id === 'string'
+        ? body.id.trim()
+        : '';
+    if (!validateR2StoreId(candidateId)) {
+      return scopedErrorResponse(
+        'INVALID_RECORD_ID',
+        `অবৈধ রেকর্ড আইডি: "${String(candidateId)}"`,
+        400,
+        corsOrigin
+      );
+    }
+
+    const existingItem = readRes.envelope.items[candidateId];
+    const permCheck = canMutateR2StoreRecord({
+      staff: auth.staff,
+      collection: rawCollection,
+      action: existingItem ? 'update' : 'create',
+      itemId: candidateId,
+      incomingPatch: rawItem,
+      existingItem,
+    });
+    if (!permCheck.ok) {
+      return scopedErrorResponse(
+        'PERMISSION_DENIED',
+        permCheck.reason || 'এই পরিবর্তন করার অনুমতি নেই।',
+        403,
+        corsOrigin
+      );
+    }
+    entries.push({ id: candidateId, data: rawItem });
+  }
+
+  try {
+    const nextEnvelope = applyUpsertToR2Envelope(readRes.envelope, entries, {
+      actorEmail: auth.staff.email,
+    });
+    const writeRes = await writeR2StoreEnvelopeWorker(env, rawCollection, nextEnvelope);
+    if (writeRes.ok === false) {
+      return scopedErrorResponse(writeRes.code, writeRes.message, writeRes.status, corsOrigin);
+    }
+    await mirrorItemsToD1BestEffort(
+      env,
+      rawCollection,
+      entries.map((e) => ({ id: e.id, data: nextEnvelope.items[e.id] || e.data })),
+      auth.staff.email
+    );
+    return scopedJsonResponse(
+      {
+        ok: true,
+        storageProvider: env.DB ? 'cloudflare-d1+r2' : 'cloudflare-r2',
+        collection: rawCollection,
+        version: nextEnvelope.version,
+        updatedAt: nextEnvelope.updatedAt,
+        savedIds: entries.map((e) => e.id),
+        envelope: nextEnvelope,
+      },
+      200,
+      corsOrigin
+    );
+  } catch (err) {
+    return scopedErrorResponse(
+      'INVALID_ITEM_PAYLOAD',
+      err instanceof Error ? err.message : 'আইটেম সংরক্ষণে ডেটা যাচাই ব্যর্থ হয়েছে।',
+      400,
+      corsOrigin
+    );
+  }
+}
+
+async function handleAdminStorePatchWorker(
+  request: Request,
+  env: Env,
+  corsOrigin: string | null,
+  rawCollection: string,
+  rawId: string
+): Promise<Response> {
+  if (!isAllowedR2StoreCollection(rawCollection)) {
+    return scopedErrorResponse('INVALID_COLLECTION', 'Unsupported R2 collection.', 400, corsOrigin);
+  }
+  if (!validateR2StoreId(rawId)) {
+    return scopedErrorResponse('INVALID_RECORD_ID', 'Invalid record ID.', 400, corsOrigin);
+  }
+
+  const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+  if (auth.ok === false) return auth.response;
+
+  let patch: Record<string, unknown>;
+  try {
+    patch = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return scopedErrorResponse('INVALID_REQUEST', 'Invalid JSON body.', 400, corsOrigin);
+  }
+
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return scopedErrorResponse('INVALID_ITEM_PAYLOAD', 'Patch body must be an object.', 400, corsOrigin);
+  }
+
+  const readRes = await readR2StoreEnvelopeWorker(env, rawCollection);
+  if (readRes.ok === false) {
+    return scopedErrorResponse(readRes.code, readRes.message, readRes.status, corsOrigin);
+  }
+
+  const existingItem = readRes.envelope.items[rawId];
+  const permCheck = canMutateR2StoreRecord({
+    staff: auth.staff,
+    collection: rawCollection,
+    action: existingItem ? 'update' : 'create',
+    itemId: rawId,
+    incomingPatch: patch,
+    existingItem,
+  });
+  if (!permCheck.ok) {
+    return scopedErrorResponse(
+      'PERMISSION_DENIED',
+      permCheck.reason || 'এই পরিবর্তন করার অনুমতি নেই।',
+      403,
+      corsOrigin
+    );
+  }
+
+  try {
+    const nextEnvelope = existingItem
+      ? applyPatchToR2Envelope(readRes.envelope, rawId, patch, { actorEmail: auth.staff.email })
+      : applyUpsertToR2Envelope(readRes.envelope, [{ id: rawId, data: { ...patch, id: rawId } }], {
+          actorEmail: auth.staff.email,
+        });
+    const writeRes = await writeR2StoreEnvelopeWorker(env, rawCollection, nextEnvelope);
+    if (writeRes.ok === false) {
+      return scopedErrorResponse(writeRes.code, writeRes.message, writeRes.status, corsOrigin);
+    }
+    await mirrorItemsToD1BestEffort(
+      env,
+      rawCollection,
+      [{ id: rawId, data: nextEnvelope.items[rawId] || patch }],
+      auth.staff.email
+    );
+    return scopedJsonResponse(
+      {
+        ok: true,
+        storageProvider: env.DB ? 'cloudflare-d1+r2' : 'cloudflare-r2',
+        collection: rawCollection,
+        id: rawId,
+        version: nextEnvelope.version,
+        updatedAt: nextEnvelope.updatedAt,
+        envelope: nextEnvelope,
+      },
+      200,
+      corsOrigin
+    );
+  } catch (err) {
+    return scopedErrorResponse(
+      'INVALID_ITEM_PAYLOAD',
+      err instanceof Error ? err.message : 'আইটেম আপডেটে ডেটা যাচাই ব্যর্থ হয়েছে।',
+      400,
+      corsOrigin
+    );
+  }
+}
+
+async function handleAdminStoreDeleteWorker(
+  request: Request,
+  env: Env,
+  corsOrigin: string | null,
+  rawCollection: string,
+  rawId: string
+): Promise<Response> {
+  if (!isAllowedR2StoreCollection(rawCollection)) {
+    return scopedErrorResponse('INVALID_COLLECTION', 'Unsupported R2 collection.', 400, corsOrigin);
+  }
+  if (!validateR2StoreId(rawId)) {
+    return scopedErrorResponse('INVALID_RECORD_ID', 'Invalid record ID.', 400, corsOrigin);
+  }
+
+  const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+  if (auth.ok === false) return auth.response;
+
+  const permCheck = canMutateR2StoreRecord({
+    staff: auth.staff,
+    collection: rawCollection,
+    action: 'delete',
+    itemId: rawId,
+  });
+  if (!permCheck.ok) {
+    return scopedErrorResponse(
+      'PERMISSION_DENIED',
+      permCheck.reason || 'এই রেকর্ড মুছে ফেলার অনুমতি নেই।',
+      403,
+      corsOrigin
+    );
+  }
+
+  const readRes = await readR2StoreEnvelopeWorker(env, rawCollection);
+  if (readRes.ok === false) {
+    return scopedErrorResponse(readRes.code, readRes.message, readRes.status, corsOrigin);
+  }
+
+  const nextEnvelope = applyDeleteToR2Envelope(readRes.envelope, rawId);
+  const writeRes = await writeR2StoreEnvelopeWorker(env, rawCollection, nextEnvelope);
+  if (writeRes.ok === false) {
+    return scopedErrorResponse(writeRes.code, writeRes.message, writeRes.status, corsOrigin);
+  }
+  if (env.DB) {
+    try {
+      if (rawCollection === 'products') await deleteProductD1(env.DB, rawId);
+      else if (rawCollection === 'categories') await deleteCategoryD1(env.DB, rawId);
+      else if (rawCollection === 'showrooms') await deleteOutletD1(env.DB, rawId);
+    } catch {
+      // Best-effort D1 sync
+    }
+  }
+
+  return scopedJsonResponse(
+    {
+      ok: true,
+      storageProvider: env.DB ? 'cloudflare-d1+r2' : 'cloudflare-r2',
+      collection: rawCollection,
+      deletedId: rawId,
+      version: nextEnvelope.version,
+      updatedAt: nextEnvelope.updatedAt,
+      envelope: nextEnvelope,
+    },
+    200,
+    corsOrigin
+  );
+}
+
+async function handleAdminStoreSyncWorker(
+  request: Request,
+  env: Env,
+  corsOrigin: string | null
+): Promise<Response> {
+  const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+  if (auth.ok === false) return auth.response;
+
+  let body: { collections?: Record<string, Array<Record<string, unknown>>> };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return scopedErrorResponse('INVALID_REQUEST', 'Invalid JSON body.', 400, corsOrigin);
+  }
+
+  if (!body?.collections || typeof body.collections !== 'object') {
+    return scopedErrorResponse('MISSING_COLLECTIONS', 'Missing collections payload.', 400, corsOrigin);
+  }
+
+  const syncedCounts: Partial<Record<R2StoreCollection, number>> = {};
+  const updatedEnvelopes: Partial<Record<R2StoreCollection, R2StoreCollectionEnvelope>> = {};
+
+  for (const [colName, rawItems] of Object.entries(body.collections)) {
+    if (!isAllowedR2StoreCollection(colName) || !Array.isArray(rawItems) || rawItems.length === 0) {
+      continue;
+    }
+    const permCheck = canMutateR2StoreRecord({
+      staff: auth.staff,
+      collection: colName,
+      action: 'create',
+      itemId: String(rawItems[0]?.id || 'sync-item'),
+      incomingPatch: rawItems[0],
+    });
+    if (!permCheck.ok) {
+      continue;
+    }
+    const readRes = await readR2StoreEnvelopeWorker(env, colName);
+    if (readRes.ok === false) {
+      return scopedErrorResponse(readRes.code, readRes.message, readRes.status, corsOrigin);
+    }
+
+    const entries: Array<{ id: string; data: Record<string, unknown> }> = [];
+    for (const item of rawItems.slice(0, 1000)) {
+      if (item && typeof item === 'object' && validateR2StoreId(item.id)) {
+        entries.push({ id: item.id, data: item });
+      }
+    }
+
+    try {
+      const merged = applyMergeMissingToR2Envelope(readRes.envelope, entries, {
+        actorEmail: auth.staff.email,
+      });
+      if (merged.addedCount > 0 || !readRes.envelope.updatedAt) {
+        const writeRes = await writeR2StoreEnvelopeWorker(env, colName, merged.envelope);
+        if (writeRes.ok === false) {
+          return scopedErrorResponse(writeRes.code, writeRes.message, writeRes.status, corsOrigin);
+        }
+        await mirrorItemsToD1BestEffort(env, colName, entries, auth.staff.email);
+      }
+      syncedCounts[colName] = merged.addedCount;
+      updatedEnvelopes[colName] = merged.envelope;
+    } catch {
+      // Skip invalid sync record gracefully
+    }
+  }
+
+  return scopedJsonResponse(
+    {
+      ok: true,
+      storageProvider: env.DB ? 'cloudflare-d1+r2' : 'cloudflare-r2',
+      syncedCounts,
+      collections: updatedEnvelopes,
+    },
+    200,
+    corsOrigin
+  );
+}
+
+async function handleD1RestRoutesWorker(
+  request: Request,
+  env: Env,
+  url: URL,
+  corsOrigin: string | null
+): Promise<Response | null> {
+  const path = url.pathname;
+  const method = request.method;
+
+  const requireD1 = () =>
+    env.DB
+      ? null
+      : scopedErrorResponse(
+          'D1_NOT_CONFIGURED',
+          'Cloudflare D1 database binding (DB) is not configured yet.',
+          503,
+          corsOrigin
+        );
+
+  const requirePerm = async (perm?: PermissionKey, superOnly = false) => {
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth;
+    if (superOnly && !auth.staff.isSuperAdmin) {
+      return {
+        ok: false as const,
+        response: scopedErrorResponse(
+          'PERMISSION_DENIED',
+          'Only a verified Super Admin can perform this action.',
+          403,
+          corsOrigin
+        ),
+      };
+    }
+    if (perm && !hasD1Permission(auth.staff, perm)) {
+      return {
+        ok: false as const,
+        response: scopedErrorResponse(
+          'PERMISSION_DENIED',
+          'Insufficient administrative permission.',
+          403,
+          corsOrigin
+        ),
+      };
+    }
+    return auth;
+  };
+
+  // Fixed-folder upload routes
+  if (path === '/api/uploads/product' && method === 'POST') {
+    return handleMediaUploadWorker(request, env, url, corsOrigin, { folder: 'products' });
+  }
+  if (path === '/api/uploads/outlet' && method === 'POST') {
+    return handleMediaUploadWorker(request, env, url, corsOrigin, { folder: 'showrooms' });
+  }
+  if (path === '/api/uploads/category' && method === 'POST') {
+    return handleMediaUploadWorker(request, env, url, corsOrigin, { folder: 'categories' });
+  }
+  if (path === '/api/uploads/banner' && method === 'POST') {
+    return handleMediaUploadWorker(request, env, url, corsOrigin, { folder: 'banners' });
+  }
+
+  // Auth routes
+  if (path === '/api/auth/login' && method === 'POST') {
+    const missing = requireD1();
+    if (missing) return missing;
+    if (!env.SESSION_SECRET || env.SESSION_SECRET.trim().length < 16) {
+      return scopedErrorResponse(
+        'SESSION_SECRET_MISSING',
+        'Worker SESSION_SECRET is not configured.',
+        503,
+        corsOrigin
+      );
+    }
+    const clientIp =
+      request.headers.get('cf-connecting-ip')?.trim() ||
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'worker-ip';
+    const rate = checkAdminRateLimit(`login:${clientIp}`);
+    if (rate.allowed === false) {
+      return scopedErrorResponse(rate.code, rate.message, rate.status, corsOrigin, {
+        retryAfterSec: rate.retryAfterSec,
+      });
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      identifier?: string;
+      email?: string;
+      username?: string;
+      password?: string;
+    };
+    const identifier = String(body.identifier || body.email || body.username || '').trim();
+    const password = String(body.password || '');
+    const loginRes = await loginAdminWithPasswordD1({
+      db: env.DB!,
+      identifier,
+      password,
+      sessionSecret: env.SESSION_SECRET,
+    });
+    if (loginRes.ok === false) {
+      return scopedErrorResponse(loginRes.code, loginRes.message, loginRes.status, corsOrigin);
+    }
+    const isHttps = url.protocol === 'https:';
+    return scopedJsonResponse(
+      {
+        ok: true,
+        user: {
+          uid: loginRes.identity.uid,
+          email: loginRes.identity.email,
+          username: loginRes.identity.username,
+          displayName: loginRes.identity.displayName,
+          role: loginRes.identity.role,
+          permissions: loginRes.identity.permissions,
+        },
+        expiresAt: loginRes.expiresAt,
+      },
+      200,
+      corsOrigin,
+      { 'Set-Cookie': buildSessionCookieHeader(loginRes.token, isHttps) }
+    );
+  }
+
+  if (path === '/api/auth/logout' && method === 'POST') {
+    if (env.DB && env.SESSION_SECRET) {
+      await revokeAdminSessionD1({
+        db: env.DB,
+        cookieHeader: request.headers.get('cookie'),
+        sessionSecret: env.SESSION_SECRET,
+      }).catch(() => false);
+    }
+    const isHttps = url.protocol === 'https:';
+    return scopedJsonResponse({ ok: true }, 200, corsOrigin, {
+      'Set-Cookie': buildLogoutCookieHeader(isHttps),
+    });
+  }
+
+  if (path === '/api/auth/me' && method === 'GET') {
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
+    return scopedJsonResponse(
+      {
+        ok: true,
+        user: {
+          uid: auth.staff.uid,
+          email: auth.staff.email,
+          role: auth.staff.role,
+          permissions: auth.staff.permissions,
+          isSuperAdmin: auth.staff.isSuperAdmin,
+          isPrimarySuperAdmin: auth.staff.isPrimarySuperAdmin,
+        },
+      },
+      200,
+      corsOrigin
+    );
+  }
+
+  if (path === '/api/auth/set-password' && method === 'POST') {
+    const missing = requireD1();
+    if (missing) return missing;
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
+    const body = (await request.json().catch(() => ({}))) as {
+      targetUidOrEmail?: string;
+      newPassword?: string;
+    };
+    const target = (body.targetUidOrEmail || auth.staff.email).trim();
+    if (target.toLowerCase() !== auth.staff.email.toLowerCase() && !auth.staff.isSuperAdmin) {
+      return scopedErrorResponse('PERMISSION_DENIED', 'Cannot change another account password.', 403, corsOrigin);
+    }
+    const res = await setAdminPasswordD1({
+      db: env.DB!,
+      targetUidOrEmail: target,
+      newPassword: String(body.newPassword || ''),
+    });
+    if (!res.ok) {
+      return scopedErrorResponse('VALIDATION_ERROR', res.message || 'Password update failed.', 400, corsOrigin);
+    }
+    return scopedJsonResponse({ ok: true }, 200, corsOrigin);
+  }
+
+  // Products CRUD
+  if (path === '/api/products') {
+    if (method === 'GET') {
+      const includeHidden = url.searchParams.get('includeHidden') === '1';
+      if (includeHidden) {
+        const auth = await requirePerm('products_view');
+        if (auth.ok === false) return auth.response;
+      }
+      if (env.DB) {
+        const items = await queryProductsD1(env.DB, {
+          includeHidden,
+          category: url.searchParams.get('category') || undefined,
+          search: url.searchParams.get('search') || undefined,
+          limit: Number(url.searchParams.get('limit') || 500),
+          offset: Number(url.searchParams.get('offset') || 0),
+        });
+        return scopedJsonResponse({ ok: true, items, total: items.length }, 200, corsOrigin);
+      }
+      const r2Res = await readR2StoreEnvelopeWorker(env, 'products');
+      if (r2Res.ok === false) return scopedErrorResponse(r2Res.code, r2Res.message, r2Res.status, corsOrigin);
+      const all = Object.values(r2Res.envelope.items);
+      const filtered = includeHidden ? all : all.filter((p) => p.deleted !== true && p.visible !== false);
+      return scopedJsonResponse({ ok: true, items: filtered, total: filtered.length }, 200, corsOrigin);
+    }
+    if (method === 'POST') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await requirePerm('products_add');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const id = String(body.id || `prod-${Date.now()}`).trim();
+      if (!isValidD1RecordId(id)) {
+        return scopedErrorResponse('INVALID_RECORD_ID', 'Invalid product ID.', 400, corsOrigin);
+      }
+      const saved = await upsertProductD1(env.DB!, id, body, auth.staff.email);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'create',
+        module: 'products',
+        recordId: id,
+      });
+      return scopedJsonResponse({ ok: true, item: saved }, 201, corsOrigin);
+    }
+  }
+
+  const productMatch = path.match(/^\/api\/products\/([a-zA-Z0-9_-]{1,128})$/);
+  if (productMatch) {
+    const id = productMatch[1];
+    if (method === 'GET') {
+      if (env.DB) {
+        const item = await getProductByIdD1(env.DB, id);
+        if (!item) return scopedErrorResponse('NOT_FOUND', 'Product not found.', 404, corsOrigin);
+        return scopedJsonResponse({ ok: true, item }, 200, corsOrigin);
+      }
+      const r2Res = await readR2StoreEnvelopeWorker(env, 'products');
+      if (r2Res.ok === false) return scopedErrorResponse(r2Res.code, r2Res.message, r2Res.status, corsOrigin);
+      const found = r2Res.envelope.items[id] || Object.values(r2Res.envelope.items).find((p) => p.slug === id);
+      if (!found) return scopedErrorResponse('NOT_FOUND', 'Product not found.', 404, corsOrigin);
+      return scopedJsonResponse({ ok: true, item: found }, 200, corsOrigin);
+    }
+    if (method === 'PATCH') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await requirePerm('products_edit');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const saved = await upsertProductD1(env.DB!, id, body, auth.staff.email);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'update',
+        module: 'products',
+        recordId: id,
+      });
+      return scopedJsonResponse({ ok: true, item: saved }, 200, corsOrigin);
+    }
+    if (method === 'DELETE') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await requirePerm('products_delete');
+      if (auth.ok === false) return auth.response;
+      const deleted = await deleteProductD1(env.DB!, id);
+      if (!deleted) return scopedErrorResponse('NOT_FOUND', 'Product not found.', 404, corsOrigin);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'delete',
+        module: 'products',
+        recordId: id,
+      });
+      return scopedJsonResponse({ ok: true, deletedId: id }, 200, corsOrigin);
+    }
+  }
+
+  // Categories CRUD
+  if (path === '/api/categories') {
+    if (method === 'GET') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const includeHidden = url.searchParams.get('includeHidden') === '1';
+      if (includeHidden) {
+        const auth = await requirePerm('categories_manage');
+        if (auth.ok === false) return auth.response;
+      }
+      const items = await queryCategoriesD1(env.DB!, includeHidden);
+      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    }
+    if (method === 'POST') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await requirePerm('categories_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const id = String(body.id || body.slug || `cat-${Date.now()}`).trim();
+      await upsertCategoryD1(env.DB!, id, body);
+      return scopedJsonResponse({ ok: true, id }, 201, corsOrigin);
+    }
+  }
+  const catMatch = path.match(/^\/api\/categories\/([a-zA-Z0-9_-]{1,128})$/);
+  if (catMatch) {
+    const missing = requireD1();
+    if (missing) return missing;
+    const id = catMatch[1];
+    if (method === 'PATCH') {
+      const auth = await requirePerm('categories_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      await upsertCategoryD1(env.DB!, id, body);
+      return scopedJsonResponse({ ok: true, id }, 200, corsOrigin);
+    }
+    if (method === 'DELETE') {
+      const auth = await requirePerm('categories_manage');
+      if (auth.ok === false) return auth.response;
+      const deleted = await deleteCategoryD1(env.DB!, id);
+      return scopedJsonResponse({ ok: true, deleted }, 200, corsOrigin);
+    }
+  }
+
+  // Outlets CRUD
+  if (path === '/api/outlets') {
+    if (method === 'GET') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const includeHidden = url.searchParams.get('includeHidden') === '1';
+      if (includeHidden) {
+        const auth = await requirePerm('showrooms_manage');
+        if (auth.ok === false) return auth.response;
+      }
+      const items = await queryOutletsD1(env.DB!, includeHidden);
+      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    }
+    if (method === 'POST') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await requirePerm('showrooms_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const id = String(body.id || `sr-${Date.now()}`).trim();
+      await upsertOutletD1(env.DB!, id, body);
+      return scopedJsonResponse({ ok: true, id }, 201, corsOrigin);
+    }
+  }
+  const outletMatch = path.match(/^\/api\/outlets\/([a-zA-Z0-9_-]{1,128})$/);
+  if (outletMatch) {
+    const missing = requireD1();
+    if (missing) return missing;
+    const id = outletMatch[1];
+    if (method === 'PATCH') {
+      const auth = await requirePerm('showrooms_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      await upsertOutletD1(env.DB!, id, body);
+      return scopedJsonResponse({ ok: true, id }, 200, corsOrigin);
+    }
+    if (method === 'DELETE') {
+      const auth = await requirePerm('showrooms_manage');
+      if (auth.ok === false) return auth.response;
+      const deleted = await deleteOutletD1(env.DB!, id);
+      return scopedJsonResponse({ ok: true, deleted }, 200, corsOrigin);
+    }
+  }
+
+  // Settings & Banners
+  if (path === '/api/settings') {
+    const missing = requireD1();
+    if (missing) return missing;
+    if (method === 'GET') {
+      const settings = await getSiteSettingsD1(env.DB!);
+      return scopedJsonResponse({ ok: true, settings }, 200, corsOrigin);
+    }
+    if (method === 'PATCH') {
+      const auth = await requirePerm('settings_view');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      await upsertSiteSettingsD1(env.DB!, body);
+      return scopedJsonResponse({ ok: true }, 200, corsOrigin);
+    }
+  }
+
+  if (path === '/api/banners') {
+    const missing = requireD1();
+    if (missing) return missing;
+    if (method === 'GET') {
+      const includeHidden = url.searchParams.get('includeHidden') === '1';
+      if (includeHidden) {
+        const auth = await requirePerm('banners_manage');
+        if (auth.ok === false) return auth.response;
+      }
+      const items = await queryHeroBannersD1(env.DB!, includeHidden);
+      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    }
+  }
+
+  // Jobs & Applications
+  if (path === '/api/jobs') {
+    const missing = requireD1();
+    if (missing) return missing;
+    if (method === 'GET') {
+      const includeHidden = url.searchParams.get('includeHidden') === '1';
+      if (includeHidden) {
+        const auth = await requirePerm('recruitment_manage');
+        if (auth.ok === false) return auth.response;
+      }
+      const items = await queryJobsD1(env.DB!, includeHidden);
+      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    }
+    if (method === 'POST') {
+      const auth = await requirePerm('recruitment_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const id = String(body.id || `job-${Date.now()}`).trim();
+      await upsertJobD1(env.DB!, id, body, auth.staff.email);
+      return scopedJsonResponse({ ok: true, id }, 201, corsOrigin);
+    }
+  }
+  const jobMatch = path.match(/^\/api\/jobs\/([a-zA-Z0-9_-]{1,128})$/);
+  if (jobMatch) {
+    const missing = requireD1();
+    if (missing) return missing;
+    const id = jobMatch[1];
+    if (method === 'PATCH') {
+      const auth = await requirePerm('recruitment_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      await upsertJobD1(env.DB!, id, body, auth.staff.email);
+      return scopedJsonResponse({ ok: true, id }, 200, corsOrigin);
+    }
+    if (method === 'DELETE') {
+      const auth = await requirePerm('recruitment_manage');
+      if (auth.ok === false) return auth.response;
+      await env.DB!
+        .prepare('UPDATE job_postings SET deleted = 1, updated_at = ? WHERE id = ?')
+        .bind(new Date().toISOString(), id)
+        .run();
+      return scopedJsonResponse({ ok: true, deletedId: id }, 200, corsOrigin);
+    }
+  }
+
+  if (path === '/api/applications' && method === 'GET') {
+    const missing = requireD1();
+    if (missing) return missing;
+    const auth = await requirePerm('recruitment_manage');
+    if (auth.ok === false) return auth.response;
+    const items = await queryApplicationsD1(env.DB!);
+    return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+  }
+
+  // Complaints & Contact
+  if (path === '/api/complaints') {
+    const missing = requireD1();
+    if (missing) return missing;
+    if (method === 'GET') {
+      const auth = await requirePerm('complaints_manage');
+      if (auth.ok === false) return auth.response;
+      const items = await queryComplaintsD1(env.DB!);
+      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    }
+    if (method === 'POST') {
+      const clientIp =
+        request.headers.get('cf-connecting-ip')?.trim() ||
+        request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+        'worker-ip';
+      const rate = checkAdminRateLimit(`complaint:${clientIp}`);
+      if (rate.allowed === false) {
+        return scopedErrorResponse(rate.code, rate.message, rate.status, corsOrigin);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const customerName = String(body.customerName || body.name || '').trim();
+      const phone = String(body.phone || '').trim();
+      const message = String(body.message || '').trim();
+      if (!customerName || !phone || !message) {
+        return scopedErrorResponse('VALIDATION_ERROR', 'Name, phone, and message are required.', 400, corsOrigin);
+      }
+      const id = `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const referenceCode = `HRF-CMP-${Math.floor(100000 + Math.random() * 900000)}`;
+      await createComplaintD1(env.DB!, {
+        id,
+        referenceCode,
+        customerName,
+        phone,
+        email: String(body.email || '').trim(),
+        category: String(body.category || 'General'),
+        showroomId: String(body.showroomId || ''),
+        showroomName: String(body.showroomName || ''),
+        message,
+        attachmentImage: String(body.attachmentImage || ''),
+      });
+      return scopedJsonResponse({ ok: true, id, referenceCode }, 201, corsOrigin);
+    }
+  }
+  const cmpMatch = path.match(/^\/api\/complaints\/([a-zA-Z0-9_-]{1,128})$/);
+  if (cmpMatch && method === 'PATCH') {
+    const missing = requireD1();
+    if (missing) return missing;
+    const auth = await requirePerm('complaints_manage');
+    if (auth.ok === false) return auth.response;
+    const body = (await request.json().catch(() => ({}))) as {
+      status?: string;
+      priority?: string;
+      adminNote?: string;
+    };
+    const updated = await updateComplaintD1(env.DB!, cmpMatch[1], body);
+    if (!updated) return scopedErrorResponse('NOT_FOUND', 'Complaint not found.', 404, corsOrigin);
+    return scopedJsonResponse({ ok: true, id: cmpMatch[1] }, 200, corsOrigin);
+  }
+
+  if (path === '/api/contact' && method === 'POST') {
+    const missing = requireD1();
+    if (missing) return missing;
+    const clientIp =
+      request.headers.get('cf-connecting-ip')?.trim() ||
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'worker-ip';
+    const rate = checkAdminRateLimit(`contact:${clientIp}`);
+    if (rate.allowed === false) {
+      return scopedErrorResponse(rate.code, rate.message, rate.status, corsOrigin);
+    }
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const customerName = String(body.name || body.customerName || '').trim();
+    const phone = String(body.phone || '').trim();
+    const message = String(body.message || '').trim();
+    if (!customerName || !message) {
+      return scopedErrorResponse('VALIDATION_ERROR', 'Name and message are required.', 400, corsOrigin);
+    }
+    const id = `cnt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const referenceCode = `HRF-CNT-${Math.floor(100000 + Math.random() * 900000)}`;
+    await createComplaintD1(env.DB!, {
+      id,
+      referenceCode,
+      customerName,
+      phone: phone || 'N/A',
+      email: String(body.email || '').trim(),
+      category: 'Contact Inquiry',
+      showroomId: '',
+      showroomName: '',
+      message,
+    });
+    return scopedJsonResponse({ ok: true, id, referenceCode }, 201, corsOrigin);
+  }
+
+  // Admins RBAC management in D1
+  if (path === '/api/admins') {
+    const missing = requireD1();
+    if (missing) return missing;
+    if (method === 'GET') {
+      const auth = await requirePerm('admin_manage', false);
+      if (auth.ok === false) return auth.response;
+      const items = await queryAdminsD1(env.DB!);
+      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    }
+    if (method === 'POST') {
+      const auth = await requirePerm(undefined, true);
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as {
+        uid?: string;
+        email?: string;
+        username?: string;
+        name?: string;
+        displayName?: string;
+        phone?: string;
+        role?: StaffRole;
+        permissions?: string[];
+        status?: 'active' | 'suspended' | 'disabled';
+        password?: string;
+        allowSuperAdminCreation?: boolean;
+      };
+      const cleanEmail = String(body.email || '').trim().toLowerCase();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return scopedErrorResponse('INVALID_EMAIL', 'Valid email is required.', 400, corsOrigin);
+      }
+      const role = (body.role || 'admin') as StaffRole;
+      if (role === 'super_admin' || role === 'primary_super_admin') {
+        if (!auth.staff.isPrimarySuperAdmin || body.allowSuperAdminCreation !== true) {
+          return scopedErrorResponse(
+            'PERMISSION_DENIED',
+            'Only Primary Super Admin can authorize creating a Super Admin.',
+            403,
+            corsOrigin
+          );
+        }
+      }
+      const uid = String(body.uid || `adm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).trim();
+      await upsertAdminWithRbacD1({
+        db: env.DB!,
+        uid,
+        email: cleanEmail,
+        username: body.username,
+        name: body.name,
+        displayName: String(body.displayName || body.name || cleanEmail),
+        phone: body.phone,
+        role,
+        permissions: Array.isArray(body.permissions) ? body.permissions : DEFAULT_ROLE_PERMISSIONS[role] || [],
+        status: body.status === 'suspended' || body.status === 'disabled' ? body.status : 'active',
+        creatorEmail: auth.staff.email,
+      });
+      if (typeof body.password === 'string' && body.password.length >= 8) {
+        await setAdminPasswordD1({ db: env.DB!, targetUidOrEmail: uid, newPassword: body.password });
+      }
+      return scopedJsonResponse({ ok: true, uid, email: cleanEmail }, 201, corsOrigin);
+    }
+  }
+
+  const adminMatch = path.match(/^\/api\/admins\/([a-zA-Z0-9_.@-]{1,160})$/);
+  if (adminMatch && method === 'PATCH') {
+    const missing = requireD1();
+    if (missing) return missing;
+    const auth = await requirePerm(undefined, true);
+    if (auth.ok === false) return auth.response;
+    const targetId = decodeURIComponent(adminMatch[1]);
+    if (PROTECTED_SUPER_ADMIN_EMAILS.has(targetId.toLowerCase()) || targetId === auth.staff.uid) {
+      return scopedErrorResponse(
+        'PERMISSION_DENIED',
+        'Protected Super Admin or self cannot be disabled or demoted.',
+        403,
+        corsOrigin
+      );
+    }
+    const body = (await request.json().catch(() => ({}))) as {
+      status?: 'active' | 'suspended' | 'disabled';
+    };
+    const nextStatus =
+      body.status === 'suspended' || body.status === 'disabled' ? body.status : 'active';
+    const updated = await updateAdminStatusD1({
+      db: env.DB!,
+      uidOrEmail: targetId,
+      status: nextStatus,
+    });
+    if (!updated) return scopedErrorResponse('NOT_FOUND', 'Admin record not found.', 404, corsOrigin);
+    return scopedJsonResponse({ ok: true, id: targetId, status: nextStatus }, 200, corsOrigin);
+  }
+
+  return null;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -3232,15 +4808,63 @@ export default {
       }
 
       if (url.pathname === '/api/health' && request.method === 'GET') {
-        return jsonResponse({
-          success: true,
-          ok: true,
-          brand: 'Home Recipe Foods',
-          runtime: 'cloudflare-worker',
-          firebaseProjectId: getFirebaseRuntimeConfig(env).projectId,
-          r2MediaBound: Boolean(env.PRODUCT_IMAGES),
-          r2BindingName: 'PRODUCT_IMAGES',
-        });
+        return scopedJsonResponse(
+          {
+            success: true,
+            ok: true,
+            brand: 'Home Recipe Foods',
+            runtime: 'cloudflare-worker',
+            firebaseProjectId: getFirebaseRuntimeConfig(env).projectId,
+            d1Bound: Boolean(env.DB),
+            r2MediaBound: Boolean(env.PRODUCT_IMAGES),
+            r2BindingName: 'PRODUCT_IMAGES',
+            r2BucketName: DEFAULT_R2_BUCKET_NAME,
+          },
+          200,
+          corsOrigin
+        );
+      }
+
+      const d1RestResponse = await handleD1RestRoutesWorker(request, env, url, corsOrigin);
+      if (d1RestResponse) {
+        return d1RestResponse;
+      }
+
+      if (url.pathname === '/api/store/snapshot' && request.method === 'GET') {
+        return handlePublicStoreSnapshotWorker(env);
+      }
+
+      const publicStoreMatch = url.pathname.match(/^\/api\/store\/([a-z0-9_]{1,40})$/);
+      if (publicStoreMatch && request.method === 'GET') {
+        return handlePublicStoreCollectionWorker(env, publicStoreMatch[1]);
+      }
+
+      if (url.pathname === '/api/admin/store/sync') {
+        if (request.method === 'POST') {
+          return handleAdminStoreSyncWorker(request, env, corsOrigin);
+        }
+      }
+
+      const adminStoreUpsertMatch = url.pathname.match(
+        /^\/api\/admin\/store\/([a-z0-9_]{1,40})\/upsert$/
+      );
+      if (adminStoreUpsertMatch) {
+        if (request.method === 'POST') {
+          return handleAdminStoreUpsertWorker(request, env, corsOrigin, adminStoreUpsertMatch[1]);
+        }
+      }
+
+      const adminStoreRecordMatch = url.pathname.match(
+        /^\/api\/admin\/store\/([a-z0-9_]{1,40})\/([a-zA-Z0-9_-]{1,128})$/
+      );
+      if (adminStoreRecordMatch) {
+        const [, colName, recId] = adminStoreRecordMatch;
+        if (request.method === 'PATCH') {
+          return handleAdminStorePatchWorker(request, env, corsOrigin, colName, recId);
+        }
+        if (request.method === 'DELETE') {
+          return handleAdminStoreDeleteWorker(request, env, corsOrigin, colName, recId);
+        }
       }
 
       if (url.pathname === '/api/auth/session-init' && request.method === 'POST') {
@@ -3279,10 +4903,12 @@ export default {
       }
 
       if (
-        (url.pathname === '/api/chat/ai' || url.pathname === '/api/ai-assistant') &&
+        (url.pathname === '/api/chat/ai' ||
+          url.pathname === '/api/ai-assistant' ||
+          url.pathname === '/api/ai') &&
         request.method === 'POST'
       ) {
-        return handleAiChat(request, env);
+        return handleAiChat(request, env, url, corsOrigin);
       }
 
       if (url.pathname.startsWith('/api/admin/') || url.pathname.startsWith('/api/auth/')) {
@@ -3294,10 +4920,11 @@ export default {
         );
       }
 
-      return errorResponse(
+      return scopedErrorResponse(
         'API_ROUTE_NOT_FOUND',
         `API endpoint ${url.pathname} not found.`,
-        404
+        404,
+        corsOrigin
       );
     }
 
