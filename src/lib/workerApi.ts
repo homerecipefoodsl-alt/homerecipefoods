@@ -31,6 +31,9 @@ function mapFriendlyApiErrorMessage(status: number, code: string, fallbackMessag
   if (status === 429) {
     return 'অনুরোধের সীমা অতিক্রম করেছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।';
   }
+  if (code === 'D1_NOT_CONFIGURED') {
+    return 'Cloudflare Worker-এ D1 ডাটাবেজ বাইন্ডিং (DB) যুক্ত নেই (d1_not_configured)। Dashboard → Worker → Settings → Bindings-এ D1 বাইন্ডিং যুক্ত করুন অথবা wrangler.jsonc-এ d1_databases যোগ করে ডিপ্লয় করুন।';
+  }
   return fallbackMessage;
 }
 

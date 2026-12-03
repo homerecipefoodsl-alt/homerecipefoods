@@ -37,19 +37,29 @@ npx wrangler deploy
 (Or with Bun: `bun install --frozen-lockfile && bun run build && npx wrangler deploy`.)
 Verify that `dist/index.html` and `dist/assets/*` were generated cleanly (without `_redirects`).
 
-### 3. Cloudflare R2 Media Bucket & Custom Domain (One-Time)
-Product, category, and media images are stored in Cloudflare R2 via the `PRODUCT_IMAGES` binding in `wrangler.jsonc`:
-1. In **Cloudflare Dashboard → R2 Object Storage → `home-recipe-foods-images`** (APAC)
-2. Under **Settings → Custom Domains**, ensure **`images.homerecipefoods.com.bd`** is connected & Active (`Public Development URL` `*.r2.dev` disabled)
-3. Under **Worker `homerecipefoods` → Settings → Bindings**, confirm R2 bucket binding **`PRODUCT_IMAGES`** → **`home-recipe-foods-images`**
+### 3. Cloudflare D1 Database & R2 Media Bucket Bindings
+`wrangler.jsonc` sets `"keep_vars": true` (which only preserves Variables/Secrets — **not** resource bindings unless listed in `wrangler.jsonc`).
+1. **D1 Database (`DB`)**: Add your Cloudflare D1 database binding inside `wrangler.jsonc` so `wrangler deploy` never detaches Dashboard-added D1 bindings on deploy:
+   ```jsonc
+   "d1_databases": [
+     {
+       "binding": "DB",
+       "database_name": "your-d1-database-name",
+       "database_id": "your-d1-database-uuid"
+     }
+   ]
+   ```
+   Apply migrations once (`0001_initial_schema.sql`, `0002_indexes.sql`), and verify `https://homerecipefoods.com.bd/api/health` returns `"d1Bound": true`.
+2. **R2 Bucket (`PRODUCT_IMAGES`)**: In **Cloudflare Dashboard → R2 Object Storage → `home-recipe-foods-images`** (APAC), connect custom domain **`images.homerecipefoods.com.bd`** (`*.r2.dev` disabled) and keep `PRODUCT_IMAGES` bound to `home-recipe-foods-images`.
 
 ### 4. Configure Secrets (One-Time)
-Upload your Firebase Service Account JSON (for project **`homerecipefoods`**) and Gemini API key as Worker Secrets:
+Upload your `SESSION_SECRET` (random 32+ char string for HMAC-SHA256 admin cookies), Gemini API key, and optional Firebase Service Account JSON as Worker Secrets:
 
 ```bash
 npx wrangler login
-npx wrangler secret put FIREBASE_SERVICE_ACCOUNT_JSON
+npx wrangler secret put SESSION_SECRET
 npx wrangler secret put GEMINI_API_KEY
+npx wrangler secret put FIREBASE_SERVICE_ACCOUNT_JSON
 npx wrangler deploy
 ```
 

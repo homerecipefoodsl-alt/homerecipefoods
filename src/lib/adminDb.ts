@@ -749,6 +749,9 @@ export function formatAdminFirestoreError(
   ) {
     return 'ইন্টারনেট বা সার্ভার সংযোগের কারণে সংরক্ষণ করা যায়নি (unavailable)। অনুগ্রহ করে আবার চেষ্টা করুন।';
   }
+  if (rawCode === 'd1_not_configured' || lowerMessage.includes('d1 database binding')) {
+    return `${categoryPrefix}Cloudflare Worker-এ D1 ডাটাবেজ বাইন্ডিং (DB) যুক্ত অবস্থায় পাওয়া যাচ্ছে না (d1_not_configured)। Cloudflare Dashboard → Worker → Settings → Bindings-এ D1 বাইন্ডিং (Variable name: DB) যুক্ত আছে কি না অথবা ডিপ্লয়ের কারণে wrangler.jsonc থেকে মুছে গেছে কি না যাচাই করুন।`;
+  }
   if (err instanceof Error && rawCode === '' && rawMessage) {
     return `${categoryPrefix}${rawMessage}`;
   }

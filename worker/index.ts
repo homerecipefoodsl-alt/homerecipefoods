@@ -5325,8 +5325,38 @@ async function handleD1RestRoutesWorker(
   return null;
 }
 
+function isD1BindingCandidate(val: unknown): val is D1DatabaseLike {
+  return (
+    Boolean(val) &&
+    typeof val === 'object' &&
+    typeof (val as { prepare?: unknown }).prepare === 'function' &&
+    typeof (val as { batch?: unknown }).batch === 'function'
+  );
+}
+
+function resolveD1Binding(env: Env): { db: D1DatabaseLike | null; bindingName: string | null } {
+  const envRecord = env as unknown as Record<string, unknown>;
+  const preferred = ['DB', 'db', 'D1', 'd1', 'DATABASE', 'HRF_DB', 'HOMERECIPE_DB'];
+  for (const key of preferred) {
+    if (isD1BindingCandidate(envRecord[key])) {
+      return { db: envRecord[key], bindingName: key };
+    }
+  }
+  for (const [key, val] of Object.entries(envRecord)) {
+    if (isD1BindingCandidate(val)) {
+      return { db: val, bindingName: key };
+    }
+  }
+  return { db: null, bindingName: null };
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, rawEnv: Env): Promise<Response> {
+    const resolvedD1 = resolveD1Binding(rawEnv);
+    const env: Env =
+      resolvedD1.db && !rawEnv.DB
+        ? { ...rawEnv, DB: resolvedD1.db }
+        : rawEnv;
     const url = new URL(request.url);
 
     if (url.pathname.startsWith('/api/')) {
@@ -5457,6 +5487,8 @@ export default {
             runtime: 'cloudflare-worker',
             firebaseProjectId: getFirebaseRuntimeConfig(env).projectId,
             d1Bound: Boolean(env.DB),
+            d1BindingName: resolvedD1.bindingName,
+            sessionSecretSet: Boolean(env.SESSION_SECRET && env.SESSION_SECRET.trim().length >= 16),
             r2MediaBound: Boolean(env.PRODUCT_IMAGES),
             r2BindingName: 'PRODUCT_IMAGES',
             r2BucketName: DEFAULT_R2_BUCKET_NAME,
