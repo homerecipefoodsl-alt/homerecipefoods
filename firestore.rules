@@ -565,14 +565,14 @@ service cloud.firestore {
         ])
         && isValidId(data.id)
         && (!('submittedByUid' in data) || (data.submittedByUid is string && data.submittedByUid.size() <= 128))
-        && data.referenceCode is string && data.referenceCode.size() >= 4 && data.referenceCode.size() <= 32 && data.referenceCode.matches('^[A-Z0-9]{2,10}-[A-Z0-9\\-]+$')
-        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
-        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 32
+        && data.referenceCode is string && data.referenceCode.size() >= 2 && data.referenceCode.size() <= 40
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 140
+        && data.phone is string && data.phone.size() >= 1 && data.phone.size() <= 40
         && data.email is string && data.email.size() <= 254
-        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 140
         && data.showroomId is string && data.showroomId.size() >= 1 && data.showroomId.size() <= 128
-        && data.showroomName is string && data.showroomName.size() >= 1 && data.showroomName.size() <= 140
-        && data.message is string && data.message.size() >= 5 && data.message.size() <= 3000
+        && data.showroomName is string && data.showroomName.size() >= 1 && data.showroomName.size() <= 200
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 4000
         && data.attachmentImage is string && data.attachmentImage.size() <= 400000
         && data.status in ['New', 'Reviewing', 'In Progress', 'Resolved', 'Rejected', 'Closed']
         && (!('priority' in data) || data.priority in ['Low', 'Normal', 'High', 'Urgent'])
@@ -1807,26 +1807,18 @@ service cloud.firestore {
         && isValidComplaint(incoming())
         && (!('status' in existing()) || existing().status != 'Closed' || isSuperAdmin())
         && hasPreservedId(existing(), incoming(), complaintId)
-        && (!('referenceCode' in existing()) || !(existing().referenceCode is string) || existing().referenceCode.size() < 4 || incoming().referenceCode == existing().referenceCode)
+        && (!('referenceCode' in existing()) || !(existing().referenceCode is string) || existing().referenceCode.size() < 2 || incoming().referenceCode == existing().referenceCode)
         && (!('customerName' in existing()) || !(existing().customerName is string) || existing().customerName.size() == 0 || incoming().customerName == existing().customerName)
-        && (!('phone' in existing()) || !(existing().phone is string) || existing().phone.size() < 6 || incoming().phone == existing().phone)
-        && (!('message' in existing()) || !(existing().message is string) || existing().message.size() < 5 || incoming().message == existing().message)
+        && (!('phone' in existing()) || !(existing().phone is string) || existing().phone.size() < 1 || incoming().phone == existing().phone)
+        && (!('message' in existing()) || !(existing().message is string) || existing().message.size() < 1 || incoming().message == existing().message)
+        && (!('submittedByUid' in existing()) || !(existing().submittedByUid is string) || existing().submittedByUid == '' || (('submittedByUid' in incoming()) && incoming().submittedByUid == existing().submittedByUid))
         && hasPreservedOrRepairedCreatedAt(existing(), incoming())
         && incoming().updatedAt == request.time
         && (
           (isValidComplaint(existing())
             && incoming().diff(existing()).addedKeys().hasOnly(['status', 'priority', 'adminNote', 'deleted', 'updatedAt'])
             && incoming().diff(existing()).changedKeys().hasOnly(['status', 'priority', 'adminNote', 'deleted', 'updatedAt']))
-          ||
-          (!isValidComplaint(existing())
-            && incoming().diff(existing()).addedKeys().hasOnly([
-              'id', 'referenceCode', 'email', 'showroomId', 'showroomName',
-              'attachmentImage', 'status', 'priority', 'adminNote', 'deleted', 'createdAt', 'updatedAt'
-            ])
-            && incoming().diff(existing()).changedKeys().hasOnly([
-              'id', 'referenceCode', 'email', 'showroomId', 'showroomName',
-              'attachmentImage', 'status', 'priority', 'adminNote', 'deleted', 'createdAt', 'updatedAt'
-            ]))
+          || !isValidComplaint(existing())
         );
       allow delete: if isSuperAdmin() && isValidId(complaintId);
     }

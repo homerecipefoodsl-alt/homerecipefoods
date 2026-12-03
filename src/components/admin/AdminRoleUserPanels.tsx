@@ -46,12 +46,21 @@ import {
   isValidFirestoreId,
 } from '../../lib/adminDb';
 import {
+  auth,
   db,
   firebaseConnectionStatus,
   firebaseMissingFields,
   firebasePublicInfo,
   requireDb,
 } from '../../lib/firebase';
+import { tryFirestoreMirror } from '../../lib/r2Store';
+import {
+  deleteAdminInWorker,
+  fetchAdminsFromWorker,
+  updateAdminInWorker,
+  type AdminDirectoryRecord,
+} from '../../lib/workerApi';
+import { timestampToMillis } from '../../../shared/r2CatalogStore';
 import {
   ALL_PERMISSION_DEFINITIONS,
   DEFAULT_ROLE_PERMISSIONS,
@@ -424,18 +433,73 @@ function getPermissionLabel(key: PermissionKey): string {
 // ========================
 // 9. ADMIN MANAGEMENT & ADD NEW USER
 // ========================
+function mapWorkerAdminToRbacEntry(item: AdminDirectoryRecord): RbacRoleEntry {
+  const email = (item.email || '').trim().toLowerCase();
+  return {
+    email,
+    uid: item.uid || '',
+    username: item.username || '',
+    name: item.name || item.displayName || item.display_name || email,
+    displayName: item.displayName || item.display_name || item.name || email,
+    phone: item.phone || '',
+    managerId: item.managerId || item.manager_id || '',
+    managerTitle: item.managerTitle || item.manager_title || '',
+    role: (item.role || 'support_agent') as StaffRole,
+    permissions: (Array.isArray(item.permissions) ? item.permissions : []) as PermissionKey[],
+    status: (item.status || 'active') as AccountStatus,
+    addedByEmail: item.addedByEmail || '',
+    createdBy: item.createdBy || '',
+    createdAt: item.createdAt || '',
+    updatedAt: item.updatedAt || '',
+    lastLoginAt: item.lastLoginAt || '',
+  };
+}
+
 export function AdminRoleManagementPanel() {
-  const { user, isSuperAdmin, isPrimarySuperAdmin, hasPermission, logAdminActivity } =
+  const { user, d1User, isSuperAdmin, isPrimarySuperAdmin, hasPermission, logAdminActivity } =
     useStore();
+  const activeSession = user || d1User;
   const canManageManagers = isSuperAdmin || hasPermission('manager_manage');
 
-  const [roles, setRoles] = useState<RbacRoleEntry[]>([]);
+  const [fsRoles, setFsRoles] = useState<RbacRoleEntry[]>([]);
+  const [d1Roles, setD1Roles] = useState<RbacRoleEntry[]>([]);
   const [rolesError, setRolesError] = useState<string | null>(null);
   const [refreshingRoles, setRefreshingRoles] = useState(false);
   const [hasAdminCredentials, setHasAdminCredentials] = useState<boolean | null>(null);
+  const [firebaseAdminReady, setFirebaseAdminReady] = useState<boolean | null>(null);
   const [serviceAccountStatus, setServiceAccountStatus] = useState<string | null>(null);
   const [serviceAccountMessage, setServiceAccountMessage] = useState<string | null>(null);
   const [checkingSdkStatus, setCheckingSdkStatus] = useState(false);
+
+  const roles = useMemo(() => {
+    const merged = new Map<string, RbacRoleEntry>();
+    for (const r of fsRoles) {
+      const key = (r?.email || '').trim().toLowerCase();
+      if (key) merged.set(key, { ...r, email: key });
+    }
+    for (const r of d1Roles) {
+      const key = (r?.email || '').trim().toLowerCase();
+      if (!key) continue;
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, { ...r, email: key });
+        continue;
+      }
+      const d1Ms = timestampToMillis(r.updatedAt || r.createdAt);
+      const fsMs = timestampToMillis(existing.updatedAt || existing.createdAt);
+      merged.set(
+        key,
+        d1Ms >= fsMs
+          ? { ...existing, ...r, email: key }
+          : { ...r, ...existing, email: key }
+      );
+    }
+    return Array.from(merged.values()).sort(
+      (a, b) =>
+        timestampToMillis(b.updatedAt || b.createdAt) -
+        timestampToMillis(a.updatedAt || a.createdAt)
+    );
+  }, [fsRoles, d1Roles]);
 
   // Add New User Form State
   const [creationMode, setCreationMode] = useState<'new_auth' | 'existing_auth'>('new_auth');
@@ -463,7 +527,7 @@ export function AdminRoleManagementPanel() {
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Modals: View / Edit / Role / Permissions / Delete
+  // Modals: View / Edit / Role / Permissions / Password Reset / Delete
   const [viewingEntry, setViewingEntry] = useState<RbacRoleEntry | null>(null);
   const [editingEntry, setEditingEntry] = useState<RbacRoleEntry | null>(null);
   const [editMode, setEditMode] = useState<'full' | 'role' | 'permissions'>('full');
@@ -474,47 +538,52 @@ export function AdminRoleManagementPanel() {
   const [editManagerTitle, setEditManagerTitle] = useState('');
   const [editRole, setEditRole] = useState<StaffRole>('manager');
   const [editStatus, setEditStatus] = useState<AccountStatus>('active');
+  const [editNewPassword, setEditNewPassword] = useState('');
+  const [editShowPassword, setEditShowPassword] = useState(false);
   const [editPermissions, setEditPermissions] = useState<PermissionKey[]>([]);
   const [editSaving, setEditSaving] = useState(false);
+
+  const [resetTargetEntry, setResetTargetEntry] = useState<RbacRoleEntry | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [resetShowPassword, setResetShowPassword] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
 
   const [deletingEntry, setDeletingEntry] = useState<RbacRoleEntry | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [actionBusyEmail, setActionBusyEmail] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!db || !canManageManagers) {
-      setRoles([]);
-      setRolesError(null);
-      return;
-    }
-    const unsub = onSnapshot(
-      query(collection(db, 'rbac_roles'), orderBy('updatedAt', 'desc')),
-      (snap) => {
-        setRoles(snap.docs.map((d) => d.data() as RbacRoleEntry));
-        setRolesError(null);
-      },
-      (err) => {
-        setRolesError(
-          formatAdminFirestoreError(err, 'rbac_roles_list', {
-            collection: 'rbac_roles',
-            operation: 'READ',
-          })
-        );
-      }
-    );
-    return () => unsub();
-  }, [canManageManagers]);
-
   const refreshRolesDirectory = useCallback(async () => {
     if (!canManageManagers) return;
     setRefreshingRoles(true);
     setRolesError(null);
+    let d1Succeeded = false;
     try {
-      const firestore = requireDb();
-      const snap = await fetchCollectionFromServer(
-        query(collection(firestore, 'rbac_roles'), orderBy('updatedAt', 'desc'))
-      );
-      setRoles(snap.docs.map((d) => d.data() as RbacRoleEntry));
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+      try {
+        const workerRes = await fetchAdminsFromWorker(idToken);
+        if (workerRes?.ok && Array.isArray(workerRes.items)) {
+          setD1Roles(workerRes.items.map(mapWorkerAdminToRbacEntry));
+          d1Succeeded = true;
+        }
+      } catch (workerErr) {
+        if (!db) {
+          throw workerErr;
+        }
+      }
+
+      if (db) {
+        try {
+          const snap = await fetchCollectionFromServer(
+            query(collection(db, 'rbac_roles'), orderBy('updatedAt', 'desc'))
+          );
+          setFsRoles(snap.docs.map((d) => d.data() as RbacRoleEntry));
+        } catch (fsErr) {
+          if (!d1Succeeded) {
+            throw fsErr;
+          }
+        }
+      }
     } catch (err) {
       setRolesError(
         formatAdminFirestoreError(err, 'rbac_roles_refresh', {
@@ -527,37 +596,69 @@ export function AdminRoleManagementPanel() {
     }
   }, [canManageManagers]);
 
+  useEffect(() => {
+    if (!canManageManagers) {
+      setFsRoles([]);
+      setD1Roles([]);
+      setRolesError(null);
+      return;
+    }
+
+    void refreshRolesDirectory();
+
+    if (!db) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'rbac_roles'), orderBy('updatedAt', 'desc')),
+      (snap) => {
+        setFsRoles(snap.docs.map((d) => d.data() as RbacRoleEntry));
+        setRolesError(null);
+      },
+      (err) => {
+        console.warn('Firestore rbac_roles listener warning (D1 primary active):', err);
+      }
+    );
+    return () => unsub();
+  }, [canManageManagers, refreshRolesDirectory]);
+
   const refreshAdminSdkStatus = useCallback(async () => {
-    if (!user) return;
+    if (!user && !d1User) return;
     setCheckingSdkStatus(true);
     try {
-      const idToken = await user.getIdToken();
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+      const headers: Record<string, string> = {};
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
       const resp = await fetch('/api/auth/session-init', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${idToken}` },
+        credentials: 'include',
+        headers,
       });
       if (!resp.ok) {
         setHasAdminCredentials(false);
+        setFirebaseAdminReady(false);
         setServiceAccountStatus('probe_error');
         setServiceAccountMessage(
-          `Admin SDK capability probe returned HTTP ${resp.status}. Verify Worker deployment and FIREBASE_SERVICE_ACCOUNT_JSON secret.`
+          `Admin SDK capability probe returned HTTP ${resp.status}. Verify Worker deployment or login session.`
         );
         return;
       }
       const data = (await resp.json()) as {
         hasAdminCredentials?: boolean;
+        firebaseAdminReady?: boolean;
+        d1Ready?: boolean;
         serviceAccountStatus?: string;
         serviceAccountMessage?: string;
       };
-      if (typeof data.hasAdminCredentials === 'boolean') {
-        setHasAdminCredentials(data.hasAdminCredentials);
-      } else {
-        setHasAdminCredentials(false);
-      }
+      const ready = Boolean(data.hasAdminCredentials || data.d1Ready);
+      setHasAdminCredentials(ready);
+      setFirebaseAdminReady(
+        typeof data.firebaseAdminReady === 'boolean' ? data.firebaseAdminReady : ready
+      );
       setServiceAccountStatus(
         typeof data.serviceAccountStatus === 'string'
           ? data.serviceAccountStatus
-          : data.hasAdminCredentials
+          : ready
           ? 'ready'
           : 'missing_secret'
       );
@@ -566,14 +667,15 @@ export function AdminRoleManagementPanel() {
       );
     } catch {
       setHasAdminCredentials(false);
+      setFirebaseAdminReady(false);
       setServiceAccountStatus('probe_error');
       setServiceAccountMessage(
-        'Could not reach /api/auth/session-init to verify Firebase Admin SDK status.'
+        'Could not reach /api/auth/session-init to verify server authentication status.'
       );
     } finally {
       setCheckingSdkStatus(false);
     }
-  }, [user]);
+  }, [user, d1User]);
 
   useEffect(() => {
     void refreshAdminSdkStatus();
@@ -784,16 +886,20 @@ export function AdminRoleManagementPanel() {
         (creationMode === 'existing_auth' && hasAdminCredentials === true);
 
       if (useServerAdminEndpoint) {
-        if (!user) {
+        if (!activeSession) {
           throw new Error('Active Super Admin session not found.');
         }
-        const idToken = await user.getIdToken();
+        const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (idToken) {
+          headers.Authorization = `Bearer ${idToken}`;
+        }
         const apiResp = await fetch('/api/admin/users', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
+          credentials: 'include',
+          headers,
           body: JSON.stringify({
             mode: creationMode,
             name: cleanName,
@@ -862,6 +968,7 @@ export function AdminRoleManagementPanel() {
             : effectiveRole === 'manager'
             ? 'Manager successfully created'
             : `${ROLE_LABEL[effectiveRole]} successfully created`);
+        void refreshRolesDirectory();
       } else {
         const firestore = requireDb();
         const now = serverTimestamp();
@@ -991,6 +1098,8 @@ export function AdminRoleManagementPanel() {
     setEditManagerTitle(entry.managerTitle || '');
     setEditRole(entry.role);
     setEditStatus(entry.status || 'active');
+    setEditNewPassword('');
+    setEditShowPassword(false);
     setEditPermissions(
       Array.isArray(entry.permissions)
         ? entry.permissions
@@ -1008,6 +1117,7 @@ export function AdminRoleManagementPanel() {
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, '');
+    const cleanNewPassword = editNewPassword.trim();
 
     let targetRole: StaffRole = isSuperAdmin ? editRole : 'manager';
     if (
@@ -1027,6 +1137,10 @@ export function AdminRoleManagementPanel() {
 
     if (!cleanName) {
       setFeedback({ type: 'err', text: 'Full Name cannot be empty.' });
+      return;
+    }
+    if (cleanNewPassword && cleanNewPassword.length < 8) {
+      setFeedback({ type: 'err', text: 'New password must be at least 8 characters.' });
       return;
     }
     if (
@@ -1066,175 +1180,40 @@ export function AdminRoleManagementPanel() {
         requiredPermission: isSuperAdmin ? 'admin_manage' : 'manager_manage',
         superAdminOnly: editingEntry.role !== 'manager' || targetRole !== 'manager',
       });
-      const firestore = requireDb();
-      const rbacRef = doc(firestore, 'rbac_roles', editingEntry.email);
-      const existingRbacSnap = await fetchDocFromServer(rbacRef);
-      if (!existingRbacSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `সংশ্লিষ্ট রোল রেকর্ড (rbac_roles/${editingEntry.email}) ডাটাবেসে পাওয়া যায়নি। রিফ্রেশ করে আবার চেষ্টা করুন।`
-        );
-      }
 
-      const now = serverTimestamp();
-      const batch = writeBatch(firestore);
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+      const targetId = editingEntry.uid || editingEntry.email;
       const isActive = editStatus === 'active';
-      const existingRbacData = existingRbacSnap.data() as Record<string, unknown>;
 
-      const rbacUpdate: Record<string, unknown> = {
-        displayName: cleanName,
-        phone: cleanPhone,
-        username: cleanUsername,
-        permissions: sanitizedPerms,
-        status: editStatus,
-      };
-      if (isSuperAdmin) {
-        rbacUpdate.role = targetRole;
-      }
-      if (targetRole === 'manager') {
-        rbacUpdate.managerId = cleanManagerId;
-        rbacUpdate.managerTitle = cleanManagerTitle || 'Store Manager';
-      }
-      batch.update(
-        rbacRef,
-        buildNormalizedRbacUpdatePayload({
-          existingData: existingRbacData,
+      // 1. Primary Update in Cloudflare D1 (/api/admins/:id)
+      await updateAdminInWorker(
+        targetId,
+        {
           email: editingEntry.email,
-          fallbackUid: editingEntry.uid || '',
-          fallbackDisplayName: cleanName,
-          fallbackAddedByEmail:
-            authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL,
-          now,
-          patch: rbacUpdate,
-        })
-      );
-
-      if (editingEntry.uid && isValidFirestoreId(editingEntry.uid)) {
-        const adminRef = doc(firestore, 'admins', editingEntry.uid);
-        const adminSnap = await fetchDocFromServer(adminRef);
-        const adminUpdate: Record<string, unknown> = {
-          display_name: cleanName,
+          name: cleanName,
+          displayName: cleanName,
           phone: cleanPhone,
           username: cleanUsername,
-          permissions: sanitizedPerms,
           role: targetRole,
-          active: isActive,
-          isActive,
+          permissions: sanitizedPerms,
           status: editStatus,
-          updated_at: now,
-        };
-        if (targetRole === 'manager') {
-          adminUpdate.manager_id = cleanManagerId;
-          adminUpdate.manager_title = cleanManagerTitle || 'Store Manager';
-        }
-        if (adminSnap.exists()) {
-          const existingAdminData = adminSnap.data() as Record<string, unknown>;
-          batch.update(
-            adminRef,
-            buildNormalizedAdminUpdatePayload({
-              existingData: existingAdminData,
-              uid: editingEntry.uid,
-              email: editingEntry.email,
-              fallbackDisplayName: cleanName,
-              fallbackCreatorEmail:
-                editingEntry.createdBy ||
-                editingEntry.addedByEmail ||
-                authSession.email ||
-                user?.email?.toLowerCase() ||
-                PRIMARY_SUPER_ADMIN_EMAIL,
-              now,
-              patch: adminUpdate,
-            })
-          );
-        } else {
-          batch.set(adminRef, {
-            ...adminUpdate,
-            uid: editingEntry.uid,
-            email: editingEntry.email.toLowerCase(),
-            name: cleanName,
-            created_by:
-              editingEntry.createdBy ||
-              editingEntry.addedByEmail ||
-              authSession.email ||
-              user?.email?.toLowerCase() ||
-              PRIMARY_SUPER_ADMIN_EMAIL,
-            created_at: now,
-          });
-        }
+          ...(targetRole === 'manager'
+            ? { managerId: cleanManagerId, managerTitle: cleanManagerTitle || 'Store Manager' }
+            : {}),
+          ...(cleanNewPassword ? { newPassword: cleanNewPassword } : {}),
+        },
+        idToken
+      );
 
-        if (isSuperAdmin) {
-          const userRef = doc(firestore, 'users', editingEntry.uid);
-          const userSnap = await fetchDocFromServer(userRef);
-          if (userSnap.exists()) {
-            batch.update(
-              userRef,
-              buildNormalizedUserUpdatePayload({
-                existingData: userSnap.data() as Record<string, unknown>,
-                uid: editingEntry.uid,
-                email: editingEntry.email,
-                fallbackDisplayName: cleanName,
-                now,
-                patch: {
-                  displayName: cleanName,
-                  phone: cleanPhone,
-                  ...(targetRole === 'manager' ? { managerId: cleanManagerId } : {}),
-                  permissions: sanitizedPerms,
-                  role: targetRole,
-                  status: editStatus,
-                },
-              })
-            );
-          }
-        }
-      }
-
-      const oldUsername = (editingEntry.username || '').trim().toLowerCase();
-      if (isSuperAdmin && oldUsername && oldUsername !== cleanUsername) {
-        batch.delete(doc(firestore, 'admin_usernames', oldUsername));
-      }
-      if (cleanUsername) {
-        const usernameRef = doc(firestore, 'admin_usernames', cleanUsername);
-        const existingUsernameSnap = await fetchDocFromServer(usernameRef);
-        if (existingUsernameSnap.exists()) {
-          const ownerEmail = String(
-            (existingUsernameSnap.data() as Record<string, unknown>).email || ''
-          )
-            .trim()
-            .toLowerCase();
-          if (ownerEmail && ownerEmail !== editingEntry.email.toLowerCase()) {
-            throw new AdminAuthError(
-              'already-exists',
-              `Username "@${cleanUsername}" ইতিমধ্যে অন্য অ্যাডমিন (${ownerEmail}) ব্যবহার করছেন।`
-            );
-          }
-        }
-        batch.set(
-          usernameRef,
-          {
-            username: cleanUsername,
-            email: editingEntry.email.toLowerCase(),
-            active: isActive,
-            updatedAt: now,
-          },
-          { merge: true }
-        );
-      }
-
-      await batch.commit();
-
-      if (
-        editingEntry.uid &&
-        user &&
-        (editStatus !== editingEntry.status || targetRole !== editingEntry.role)
-      ) {
+      // 2. Sync Firebase Auth status/claims if applicable
+      if (editingEntry.uid && (editStatus !== editingEntry.status || targetRole !== editingEntry.role)) {
         try {
-          const idToken = await user.getIdToken();
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (idToken) headers.Authorization = `Bearer ${idToken}`;
           await fetch('/api/admin/update-user-status', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
+            credentials: 'include',
+            headers,
             body: JSON.stringify({
               uid: editingEntry.uid,
               email: editingEntry.email,
@@ -1247,6 +1226,126 @@ export function AdminRoleManagementPanel() {
         }
       }
 
+      // 3. Non-blocking best-effort Firestore mirror (never fails for D1-only accounts)
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        const entrySnapshot = { ...editingEntry };
+        const actorEmail =
+          authSession.email || activeSession?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL;
+        void tryFirestoreMirror(`rbac_roles/${entrySnapshot.email}`, async () => {
+          const rbacRef = doc(firestore, 'rbac_roles', entrySnapshot.email);
+          const existingRbacSnap = await fetchDocFromServer(rbacRef).catch(() => null);
+          const now = serverTimestamp();
+          const batch = writeBatch(firestore);
+
+          if (existingRbacSnap?.exists()) {
+            const rbacUpdate: Record<string, unknown> = {
+              displayName: cleanName,
+              phone: cleanPhone,
+              username: cleanUsername,
+              permissions: sanitizedPerms,
+              status: editStatus,
+            };
+            if (isSuperAdmin) rbacUpdate.role = targetRole;
+            if (targetRole === 'manager') {
+              rbacUpdate.managerId = cleanManagerId;
+              rbacUpdate.managerTitle = cleanManagerTitle || 'Store Manager';
+            }
+            batch.update(
+              rbacRef,
+              buildNormalizedRbacUpdatePayload({
+                existingData: existingRbacSnap.data() as Record<string, unknown>,
+                email: entrySnapshot.email,
+                fallbackUid: entrySnapshot.uid || '',
+                fallbackDisplayName: cleanName,
+                fallbackAddedByEmail: actorEmail,
+                now,
+                patch: rbacUpdate,
+              })
+            );
+          }
+
+          if (entrySnapshot.uid && isValidFirestoreId(entrySnapshot.uid)) {
+            const adminRef = doc(firestore, 'admins', entrySnapshot.uid);
+            const adminSnap = await fetchDocFromServer(adminRef).catch(() => null);
+            if (adminSnap?.exists()) {
+              const adminUpdate: Record<string, unknown> = {
+                display_name: cleanName,
+                phone: cleanPhone,
+                username: cleanUsername,
+                permissions: sanitizedPerms,
+                role: targetRole,
+                active: isActive,
+                isActive,
+                status: editStatus,
+                updated_at: now,
+              };
+              if (targetRole === 'manager') {
+                adminUpdate.manager_id = cleanManagerId;
+                adminUpdate.manager_title = cleanManagerTitle || 'Store Manager';
+              }
+              batch.update(
+                adminRef,
+                buildNormalizedAdminUpdatePayload({
+                  existingData: adminSnap.data() as Record<string, unknown>,
+                  uid: entrySnapshot.uid,
+                  email: entrySnapshot.email,
+                  fallbackDisplayName: cleanName,
+                  fallbackCreatorEmail:
+                    entrySnapshot.createdBy || entrySnapshot.addedByEmail || actorEmail,
+                  now,
+                  patch: adminUpdate,
+                })
+              );
+            }
+
+            if (isSuperAdmin) {
+              const userRef = doc(firestore, 'users', entrySnapshot.uid);
+              const userSnap = await fetchDocFromServer(userRef).catch(() => null);
+              if (userSnap?.exists()) {
+                batch.update(
+                  userRef,
+                  buildNormalizedUserUpdatePayload({
+                    existingData: userSnap.data() as Record<string, unknown>,
+                    uid: entrySnapshot.uid,
+                    email: entrySnapshot.email,
+                    fallbackDisplayName: cleanName,
+                    now,
+                    patch: {
+                      displayName: cleanName,
+                      phone: cleanPhone,
+                      ...(targetRole === 'manager' ? { managerId: cleanManagerId } : {}),
+                      permissions: sanitizedPerms,
+                      role: targetRole,
+                      status: editStatus,
+                    },
+                  })
+                );
+              }
+            }
+          }
+
+          const oldUsername = (entrySnapshot.username || '').trim().toLowerCase();
+          if (isSuperAdmin && oldUsername && oldUsername !== cleanUsername) {
+            batch.delete(doc(firestore, 'admin_usernames', oldUsername));
+          }
+          if (cleanUsername) {
+            batch.set(
+              doc(firestore, 'admin_usernames', cleanUsername),
+              {
+                username: cleanUsername,
+                email: entrySnapshot.email.toLowerCase(),
+                active: isActive,
+                updatedAt: now,
+              },
+              { merge: true }
+            );
+          }
+
+          await batch.commit();
+        });
+      }
+
       await logAdminActivity(
         'update_user',
         'admins',
@@ -1255,7 +1354,14 @@ export function AdminRoleManagementPanel() {
         `Updated ${editingEntry.email} (${targetRole}, ${editStatus})`
       );
       setEditingEntry(null);
-      setFeedback({ type: 'ok', text: `Updated profile and permissions for ${editingEntry.email}.` });
+      setEditNewPassword('');
+      setFeedback({
+        type: 'ok',
+        text: cleanNewPassword
+          ? `Updated profile, permissions, and password for ${editingEntry.email}.`
+          : `Updated profile and permissions for ${editingEntry.email}.`,
+      });
+      void refreshRolesDirectory();
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -1273,7 +1379,12 @@ export function AdminRoleManagementPanel() {
   };
 
   const handleToggleStatus = async (entry: RbacRoleEntry) => {
-    if (isProtectedSuperAdminEmail(entry.email) || entry.uid === user?.uid) return;
+    if (
+      isProtectedSuperAdminEmail(entry.email) ||
+      (entry.uid && entry.uid === activeSession?.uid)
+    ) {
+      return;
+    }
     if (!isSuperAdmin && entry.role !== 'manager') return;
     const nextStatus: AccountStatus = entry.status === 'active' ? 'suspended' : 'active';
     setActionBusyEmail(entry.email);
@@ -1285,120 +1396,131 @@ export function AdminRoleManagementPanel() {
         requiredPermission: isSuperAdmin ? 'admin_manage' : 'manager_manage',
         superAdminOnly: entry.role !== 'manager',
       });
-      const firestore = requireDb();
-      const rbacRef = doc(firestore, 'rbac_roles', entry.email);
-      const rbacSnap = await fetchDocFromServer(rbacRef);
-      if (!rbacSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `রোল রেকর্ড (rbac_roles/${entry.email}) পাওয়া যায়নি। রিফ্রেশ করে আবার চেষ্টা করুন।`
-        );
+
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+      const isActive = nextStatus === 'active';
+
+      // 1. Primary Update in Cloudflare D1
+      await updateAdminInWorker(
+        entry.uid || entry.email,
+        {
+          email: entry.email,
+          status: nextStatus,
+        },
+        idToken
+      );
+
+      let authSynced = false;
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (idToken) headers.Authorization = `Bearer ${idToken}`;
+        const resp = await fetch('/api/admin/update-user-status', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({
+            uid: entry.uid || entry.email,
+            email: entry.email,
+            role: entry.role,
+            disabled: !isActive,
+          }),
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as { authSynced?: boolean };
+          authSynced = Boolean(json.authSynced);
+        }
+      } catch {
+        // Non-fatal
       }
 
-      const batch = writeBatch(firestore);
-      const now = serverTimestamp();
-      const isActive = nextStatus === 'active';
-      const fallbackActor =
-        authSession.email || user?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL;
-      batch.update(
-        rbacRef,
-        buildNormalizedRbacUpdatePayload({
-          existingData: rbacSnap.data() as Record<string, unknown>,
-          email: entry.email,
-          fallbackUid: entry.uid || '',
-          fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
-          fallbackAddedByEmail: fallbackActor,
-          now,
-          patch: { status: nextStatus },
-        })
-      );
-      if (entry.username) {
-        batch.set(
-          doc(firestore, 'admin_usernames', entry.username.toLowerCase()),
-          {
-            username: entry.username.toLowerCase(),
-            email: entry.email,
-            active: isActive,
-            updatedAt: now,
-          },
-          { merge: true }
-        );
-      }
-      if (entry.uid && isValidFirestoreId(entry.uid)) {
-        const adminRef = doc(firestore, 'admins', entry.uid);
-        const adminSnap = await fetchDocFromServer(adminRef);
-        if (adminSnap.exists()) {
-          const existingAdminData = adminSnap.data() as Record<string, unknown>;
-          batch.update(
-            adminRef,
-            buildNormalizedAdminUpdatePayload({
-              existingData: existingAdminData,
-              uid: entry.uid,
-              email: entry.email,
-              fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
-              fallbackCreatorEmail: fallbackActor,
-              now,
-              patch: {
-                active: isActive,
-                isActive,
-                status: nextStatus,
-              },
-            })
-          );
-        }
-        if (isSuperAdmin) {
-          const userRef = doc(firestore, 'users', entry.uid);
-          const userSnap = await fetchDocFromServer(userRef);
-          if (userSnap.exists()) {
+      // 2. Non-blocking best-effort Firestore mirror
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        const fallbackActor =
+          authSession.email || activeSession?.email?.toLowerCase() || PRIMARY_SUPER_ADMIN_EMAIL;
+        void tryFirestoreMirror(`rbac_roles/${entry.email}/status`, async () => {
+          const rbacRef = doc(firestore, 'rbac_roles', entry.email);
+          const rbacSnap = await fetchDocFromServer(rbacRef).catch(() => null);
+          const batch = writeBatch(firestore);
+          const now = serverTimestamp();
+
+          if (rbacSnap?.exists()) {
             batch.update(
-              userRef,
-              buildNormalizedUserUpdatePayload({
-                existingData: userSnap.data() as Record<string, unknown>,
-                uid: entry.uid,
+              rbacRef,
+              buildNormalizedRbacUpdatePayload({
+                existingData: rbacSnap.data() as Record<string, unknown>,
                 email: entry.email,
+                fallbackUid: entry.uid || '',
                 fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
+                fallbackAddedByEmail: fallbackActor,
                 now,
                 patch: { status: nextStatus },
               })
             );
           }
-        }
-      }
-      await batch.commit();
-
-      let authSynced = false;
-      if (entry.uid && user) {
-        try {
-          const idToken = await user.getIdToken();
-          const resp = await fetch('/api/admin/update-user-status', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              uid: entry.uid,
-              email: entry.email,
-              role: entry.role,
-              disabled: !isActive,
-            }),
-          });
-          if (resp.ok) {
-            const json = (await resp.json()) as { authSynced?: boolean };
-            authSynced = Boolean(json.authSynced);
+          if (entry.username) {
+            batch.set(
+              doc(firestore, 'admin_usernames', entry.username.toLowerCase()),
+              {
+                username: entry.username.toLowerCase(),
+                email: entry.email,
+                active: isActive,
+                updatedAt: now,
+              },
+              { merge: true }
+            );
           }
-        } catch {
-          // Non-fatal
-        }
+          if (entry.uid && isValidFirestoreId(entry.uid)) {
+            const adminRef = doc(firestore, 'admins', entry.uid);
+            const adminSnap = await fetchDocFromServer(adminRef).catch(() => null);
+            if (adminSnap?.exists()) {
+              batch.update(
+                adminRef,
+                buildNormalizedAdminUpdatePayload({
+                  existingData: adminSnap.data() as Record<string, unknown>,
+                  uid: entry.uid,
+                  email: entry.email,
+                  fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
+                  fallbackCreatorEmail: fallbackActor,
+                  now,
+                  patch: {
+                    active: isActive,
+                    isActive,
+                    status: nextStatus,
+                  },
+                })
+              );
+            }
+            if (isSuperAdmin) {
+              const userRef = doc(firestore, 'users', entry.uid);
+              const userSnap = await fetchDocFromServer(userRef).catch(() => null);
+              if (userSnap?.exists()) {
+                batch.update(
+                  userRef,
+                  buildNormalizedUserUpdatePayload({
+                    existingData: userSnap.data() as Record<string, unknown>,
+                    uid: entry.uid,
+                    email: entry.email,
+                    fallbackDisplayName: entry.displayName || entry.email.split('@')[0] || 'Staff',
+                    now,
+                    patch: { status: nextStatus },
+                  })
+                );
+              }
+            }
+          }
+          await batch.commit();
+        });
       }
 
       await logAdminActivity('toggle_user_status', 'admins', entry.email, nextStatus);
       setFeedback({
         type: 'ok',
         text: `${entry.email} is now ${nextStatus === 'active' ? 'Active' : 'Suspended'}${
-          authSynced ? ' (Firebase Auth status synced)' : ''
+          authSynced ? ' (Auth status synced)' : ''
         }.`,
       });
+      void refreshRolesDirectory();
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -1415,41 +1537,83 @@ export function AdminRoleManagementPanel() {
     }
   };
 
-  const handleResetPassword = async (entry: RbacRoleEntry) => {
-    if (!isSuperAdmin || !user) return;
-    setActionBusyEmail(entry.email);
+  const openResetPasswordModal = (entry: RbacRoleEntry) => {
+    if (!isSuperAdmin) return;
+    setResetTargetEntry(entry);
+    setResetNewPassword('');
+    setResetConfirmPassword('');
+    setResetShowPassword(false);
+    setFeedback(null);
+  };
+
+  const handleResetPasswordAction = async (mode: 'direct' | 'email') => {
+    if (!isSuperAdmin || !activeSession || !resetTargetEntry || resetBusy) return;
+    if (mode === 'direct') {
+      if (resetNewPassword.length < 8) {
+        setFeedback({ type: 'err', text: 'New password must be at least 8 characters.' });
+        return;
+      }
+      if (resetNewPassword !== resetConfirmPassword) {
+        setFeedback({ type: 'err', text: 'Password and Confirm Password do not match.' });
+        return;
+      }
+    }
+
+    setResetBusy(true);
+    setActionBusyEmail(resetTargetEntry.email);
     setFeedback(null);
     try {
-      const idToken = await user.getIdToken();
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
       const resp = await fetch('/api/admin/reset-password', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ email: entry.email }),
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({
+          uid: resetTargetEntry.uid || undefined,
+          email: resetTargetEntry.email,
+          ...(mode === 'direct' ? { newPassword: resetNewPassword } : {}),
+        }),
       });
-      const json = (await resp.json()) as { ok?: boolean; error?: string };
-      if (!resp.ok) {
-        throw new Error(json.error || 'Failed to send reset email.');
+      const json = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (!resp.ok || json.ok === false) {
+        throw new Error(json.message || json.error || 'Failed to update/reset password.');
       }
+
       await logAdminActivity(
-        'send_password_reset',
+        mode === 'direct' ? 'set_user_password' : 'send_password_reset',
         'admins',
-        entry.email,
-        entry.displayName,
-        `Sent password reset email to ${entry.email}`
+        resetTargetEntry.email,
+        resetTargetEntry.displayName,
+        mode === 'direct'
+          ? `Updated password for ${resetTargetEntry.email}`
+          : `Sent password reset email to ${resetTargetEntry.email}`
       );
       setFeedback({
         type: 'ok',
-        text: `Password reset email sent to ${entry.email}.`,
+        text:
+          json.message ||
+          (mode === 'direct'
+            ? `Password updated for ${resetTargetEntry.email}. They can now log in immediately.`
+            : `Password reset email sent to ${resetTargetEntry.email}.`),
       });
+      setResetTargetEntry(null);
+      setResetNewPassword('');
+      setResetConfirmPassword('');
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to send password reset email.',
+        text: err instanceof Error ? err.message : 'Unable to reset password.',
       });
     } finally {
+      setResetBusy(false);
       setActionBusyEmail(null);
     }
   };
@@ -1459,7 +1623,7 @@ export function AdminRoleManagementPanel() {
       !deletingEntry ||
       !isSuperAdmin ||
       isProtectedSuperAdminEmail(deletingEntry.email) ||
-      deletingEntry.uid === user?.uid
+      (deletingEntry.uid && deletingEntry.uid === activeSession?.uid)
     ) {
       return;
     }
@@ -1474,61 +1638,63 @@ export function AdminRoleManagementPanel() {
         superAdminOnly: true,
       });
 
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
       let authDeleted = false;
-      if (deletingEntry.uid && user) {
-        const idToken = await user.getIdToken();
-        const delResp = await fetch('/api/admin/delete-user', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            uid: deletingEntry.uid,
-            email: deletingEntry.email,
-          }),
-        });
-        if (!delResp.ok) {
-          const delJson = (await delResp.json()) as { error?: string };
-          throw new Error(delJson.error || 'Failed to remove Firebase Auth account.');
-        }
-        const delJson = (await delResp.json()) as { authDeleted?: boolean };
+
+      // 1. Primary Deletion via Server (/api/admin/delete-user removes Firebase Auth + D1 records)
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (idToken) headers.Authorization = `Bearer ${idToken}`;
+      const delResp = await fetch('/api/admin/delete-user', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({
+          uid: deletingEntry.uid || deletingEntry.email,
+          email: deletingEntry.email,
+        }),
+      });
+      if (delResp.ok) {
+        const delJson = (await delResp.json().catch(() => ({}))) as { authDeleted?: boolean };
         authDeleted = Boolean(delJson.authDeleted);
+      } else {
+        await deleteAdminInWorker(deletingEntry.uid || deletingEntry.email, idToken);
       }
 
-      const firestore = requireDb();
-      const batch = writeBatch(firestore);
-      const rbacRef = doc(firestore, 'rbac_roles', deletingEntry.email);
-      const rbacSnap = await fetchDocFromServer(rbacRef).catch(() => null);
-      if (rbacSnap && rbacSnap.exists()) {
-        batch.delete(rbacRef);
+      // 2. Non-blocking best-effort Firestore cleanup
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        const entrySnap = { ...deletingEntry };
+        void tryFirestoreMirror(`rbac_roles/${entrySnap.email}/delete`, async () => {
+          const batch = writeBatch(firestore);
+          const rbacRef = doc(firestore, 'rbac_roles', entrySnap.email);
+          const rbacSnap = await fetchDocFromServer(rbacRef).catch(() => null);
+          if (rbacSnap && rbacSnap.exists()) {
+            batch.delete(rbacRef);
+          }
+          if (entrySnap.username) {
+            const usernameRef = doc(
+              firestore,
+              'admin_usernames',
+              entrySnap.username.toLowerCase()
+            );
+            const usernameSnap = await fetchDocFromServer(usernameRef).catch(() => null);
+            if (usernameSnap && usernameSnap.exists()) {
+              batch.delete(usernameRef);
+            }
+          }
+          if (entrySnap.uid && isValidFirestoreId(entrySnap.uid)) {
+            const adminRef = doc(firestore, 'admins', entrySnap.uid);
+            const userRef = doc(firestore, 'users', entrySnap.uid);
+            const [adminDoc, userDoc] = await Promise.all([
+              fetchDocFromServer(adminRef).catch(() => null),
+              fetchDocFromServer(userRef).catch(() => null),
+            ]);
+            if (adminDoc && adminDoc.exists()) batch.delete(adminRef);
+            if (userDoc && userDoc.exists()) batch.delete(userRef);
+          }
+          await batch.commit();
+        });
       }
-      if (deletingEntry.username) {
-        const usernameRef = doc(
-          firestore,
-          'admin_usernames',
-          deletingEntry.username.toLowerCase()
-        );
-        const usernameSnap = await fetchDocFromServer(usernameRef).catch(() => null);
-        if (usernameSnap && usernameSnap.exists()) {
-          batch.delete(usernameRef);
-        }
-      }
-      if (deletingEntry.uid && isValidFirestoreId(deletingEntry.uid)) {
-        const adminRef = doc(firestore, 'admins', deletingEntry.uid);
-        const userRef = doc(firestore, 'users', deletingEntry.uid);
-        const [adminSnap, userSnap] = await Promise.all([
-          fetchDocFromServer(adminRef).catch(() => null),
-          fetchDocFromServer(userRef).catch(() => null),
-        ]);
-        if (adminSnap && adminSnap.exists()) {
-          batch.delete(adminRef);
-        }
-        if (userSnap && userSnap.exists()) {
-          batch.delete(userRef);
-        }
-      }
-      await batch.commit();
 
       await logAdminActivity(
         'delete_user',
@@ -1541,10 +1707,11 @@ export function AdminRoleManagementPanel() {
       setFeedback({
         type: 'ok',
         text: authDeleted
-          ? `Deleted ${deletingEntry.email} from Firebase Authentication and Firestore.`
-          : `Removed ${deletingEntry.email} access records from Firestore.`,
+          ? `Deleted ${deletingEntry.email} from Firebase Authentication, D1, and Firestore.`
+          : `Removed ${deletingEntry.email} access records.`,
       });
       setDeletingEntry(null);
+      void refreshRolesDirectory();
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -1598,11 +1765,13 @@ export function AdminRoleManagementPanel() {
               </p>
               <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] font-medium text-[#44403C]">
                 <span>
-                  Admin SDK Status:{' '}
+                  Auth System:{' '}
                   {checkingSdkStatus && hasAdminCredentials === null ? (
                     <span className="font-semibold text-[#57534E]">Checking...</span>
                   ) : hasAdminCredentials ? (
-                    <span className="font-semibold text-emerald-700">Ready</span>
+                    <span className="font-semibold text-emerald-700">
+                      {firebaseAdminReady ? 'Ready (Firebase Admin + D1)' : 'Ready (Cloudflare D1)'}
+                    </span>
                   ) : (
                     <span className="font-semibold text-[#B91C1C]">
                       Not Ready ({serviceAccountStatus || 'missing_secret'})
@@ -1620,17 +1789,14 @@ export function AdminRoleManagementPanel() {
                   <span>Refresh Status</span>
                 </button>
               </div>
+              {firebaseAdminReady === false && hasAdminCredentials === true && (
+                <p className="mt-1 text-[11px] text-[#78716C]">
+                  New user accounts are saved securely in Cloudflare D1 and work immediately with email/username + password login.
+                </p>
+              )}
               {hasAdminCredentials === false && (
                 <p className="mt-1 text-[11px] text-[#78716C]">
-                  To enable server-side account creation, configure{' '}
-                  <span className="font-mono font-semibold text-[#1C1917]">
-                    FIREBASE_SERVICE_ACCOUNT_JSON
-                  </span>{' '}
-                  via Cloudflare Worker secret (
-                  <span className="font-mono text-[#1C1917]">
-                    npx wrangler secret put FIREBASE_SERVICE_ACCOUNT_JSON
-                  </span>
-                  ), then click Refresh Status.
+                  Configure Cloudflare D1 (<span className="font-mono font-semibold text-[#1C1917]">DB</span>) and <span className="font-mono font-semibold text-[#1C1917]">SESSION_SECRET</span> or <span className="font-mono font-semibold text-[#1C1917]">FIREBASE_SERVICE_ACCOUNT_JSON</span>, then click Refresh Status.
                 </p>
               )}
             </div>
@@ -2007,14 +2173,10 @@ export function AdminRoleManagementPanel() {
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
             <div>
               <p className="font-bold">
-                Server-side Firebase Admin SDK secret is not configured yet.
+                Server user creation endpoint is not ready yet.
               </p>
               <p className="mt-0.5 text-[11px]">
-                Creating a new Firebase Auth user requires{' '}
-                <span className="font-mono font-semibold">FIREBASE_SERVICE_ACCOUNT_JSON</span> on the
-                Cloudflare Worker so your Super Admin session stays signed in. You can configure the
-                secret and click Refresh Status, or switch to Existing Auth User for pre-registered
-                accounts.
+                Ensure Worker D1 binding (<span className="font-mono font-semibold">DB</span> + <span className="font-mono font-semibold">SESSION_SECRET</span>) or <span className="font-mono font-semibold">FIREBASE_SERVICE_ACCOUNT_JSON</span> is configured, then click Refresh Status.
               </p>
             </div>
           </div>
@@ -2270,6 +2432,36 @@ export function AdminRoleManagementPanel() {
                     <option value="disabled">Disabled</option>
                   </select>
                 </div>
+                {isSuperAdmin && editMode === 'full' && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-xs font-semibold text-[#1C1917]">
+                      Set New Password (Optional, min 8 chars)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={editShowPassword ? 'text' : 'password'}
+                        minLength={8}
+                        autoComplete="new-password"
+                        value={editNewPassword}
+                        onChange={(e) => setEditNewPassword(e.target.value)}
+                        placeholder="Leave blank to keep existing password"
+                        className="w-full rounded-lg border border-[#D6D3D1] py-2 pr-9 pl-3 text-xs"
+                      />
+                      <button
+                        type="button"
+                        aria-label={editShowPassword ? 'Hide password' : 'Show password'}
+                        onClick={() => setEditShowPassword((p) => !p)}
+                        className="absolute inset-y-0 right-0 flex cursor-pointer items-center px-2.5 text-[#78716C] hover:text-[#1C1917]"
+                      >
+                        {editShowPassword ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2341,6 +2533,92 @@ export function AdminRoleManagementPanel() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Password Reset / Direct Set Modal */}
+      {resetTargetEntry && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[#E7E5E4] bg-white p-6 shadow-xl">
+            <div className="flex items-start justify-between border-b border-[#F5F4F0] pb-3">
+              <div>
+                <h3 className="font-display text-lg font-bold text-[#1C1917]">
+                  Set or Reset Password
+                </h3>
+                <p className="font-mono text-xs text-[#57534E]">{resetTargetEntry.email}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetTargetEntry(null)}
+                className="cursor-pointer rounded-lg p-1.5 text-[#78716C] hover:bg-[#F5F4F0]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[#1C1917]">
+                  New Password (min 8 chars)
+                </label>
+                <div className="relative">
+                  <input
+                    type={resetShowPassword ? 'text' : 'password'}
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={resetNewPassword}
+                    onChange={(e) => setResetNewPassword(e.target.value)}
+                    placeholder="Enter new password for this user"
+                    className="w-full rounded-lg border border-[#D6D3D1] py-2 pr-9 pl-3 text-xs"
+                  />
+                  <button
+                    type="button"
+                    aria-label={resetShowPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setResetShowPassword((p) => !p)}
+                    className="absolute inset-y-0 right-0 flex cursor-pointer items-center px-2.5 text-[#78716C]"
+                  >
+                    {resetShowPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[#1C1917]">
+                  Confirm New Password
+                </label>
+                <input
+                  type={resetShowPassword ? 'text' : 'password'}
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={resetConfirmPassword}
+                  onChange={(e) => setResetConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full rounded-lg border border-[#D6D3D1] px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              {firebaseAdminReady && !resetTargetEntry.uid?.startsWith('adm_') && (
+                <button
+                  type="button"
+                  disabled={resetBusy}
+                  onClick={() => void handleResetPasswordAction('email')}
+                  className="cursor-pointer rounded-lg border border-[#D6D3D1] px-3 py-2 text-xs font-semibold text-[#1C1917] hover:border-[#1C1917] disabled:opacity-50"
+                >
+                  Send Reset Email
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={resetBusy || resetNewPassword.length < 8}
+                onClick={() => void handleResetPasswordAction('direct')}
+                className="cursor-pointer rounded-lg bg-[#DC1F26] px-4 py-2 text-xs font-semibold text-white hover:bg-[#B91C1C] disabled:opacity-50"
+              >
+                {resetBusy ? 'Updating...' : 'Save New Password'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -2469,7 +2747,7 @@ export function AdminRoleManagementPanel() {
                 filteredRoles.map((r) => {
                   const isPrimary =
                     isProtectedSuperAdminEmail(r.email) || r.role === 'primary_super_admin';
-                  const isSelf = r.uid && user?.uid === r.uid;
+                  const isSelf = r.uid && activeSession?.uid === r.uid;
                   const canEditRow =
                     !isPrimary && (isSuperAdmin || r.role === 'manager');
                   const permCount =
@@ -2642,11 +2920,11 @@ export function AdminRoleManagementPanel() {
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  onClick={() => handleResetPassword(r)}
-                                  title="Send Password Reset Email"
+                                  onClick={() => openResetPasswordModal(r)}
+                                  title="Set or Reset Password"
                                   className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#E7E5E4] px-2 py-1 text-[11px] font-semibold text-[#1C1917] hover:border-[#1C1917] disabled:opacity-50"
                                 >
-                                  <Mail className="h-3 w-3" />
+                                  <KeyRound className="h-3 w-3" />
                                   <span>Reset</span>
                                 </button>
                               )}
@@ -2682,7 +2960,8 @@ export function AdminRoleManagementPanel() {
 // 10. USER MANAGEMENT (Super Admin Only — All Registered Accounts)
 // ========================
 export function AdminUserManagementPanel() {
-  const { user, isSuperAdmin, isPrimarySuperAdmin, hasPermission, logAdminActivity } = useStore();
+  const { user, d1User, isSuperAdmin, isPrimarySuperAdmin, hasPermission, logAdminActivity } = useStore();
+  const activeSession = user || d1User;
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [usersError, setUsersError] = useState<string | null>(null);
   const [refreshingUsers, setRefreshingUsers] = useState(false);
@@ -2755,7 +3034,7 @@ export function AdminUserManagementPanel() {
       | 'support_agent'
       | 'super_admin'
   ) => {
-    if (isProtectedSuperAdminEmail(target.email) || target.uid === user?.uid) return;
+    if (isProtectedSuperAdminEmail(target.email) || target.uid === activeSession?.uid) return;
     if (nextRole === 'super_admin' && !isPrimarySuperAdmin) return;
     setBusyUid(target.uid);
     setFeedback(null);
@@ -2892,15 +3171,15 @@ export function AdminUserManagementPanel() {
       }
       await batch.commit();
 
-      if (user) {
+      if (activeSession) {
         try {
-          const idToken = await user.getIdToken();
+          const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (idToken) headers.Authorization = `Bearer ${idToken}`;
           await fetch('/api/admin/update-user-status', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
+            credentials: 'include',
+            headers,
             body: JSON.stringify({
               uid: target.uid,
               email: cleanEmail,
@@ -2941,7 +3220,7 @@ export function AdminUserManagementPanel() {
   };
 
   const toggleUserStatus = async (target: UserAccount) => {
-    if (isProtectedSuperAdminEmail(target.email) || target.uid === user?.uid) return;
+    if (isProtectedSuperAdminEmail(target.email) || target.uid === activeSession?.uid) return;
     const nextStatus: AccountStatus = target.status === 'active' ? 'suspended' : 'active';
     setBusyUid(target.uid);
     setFeedback(null);
@@ -3025,15 +3304,15 @@ export function AdminUserManagementPanel() {
 
       await batch.commit();
 
-      if (user) {
+      if (activeSession) {
         try {
-          const idToken = await user.getIdToken();
+          const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (idToken) headers.Authorization = `Bearer ${idToken}`;
           await fetch('/api/admin/update-user-status', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
+            credentials: 'include',
+            headers,
             body: JSON.stringify({
               uid: target.uid,
               email: cleanEmail,
@@ -3178,24 +3457,24 @@ export function AdminUserManagementPanel() {
   };
 
   const handleResetPassword = async (target: UserAccount) => {
-    if (!user) return;
+    if (!activeSession) return;
     setBusyUid(target.uid);
     setFeedback(null);
     try {
-      const idToken = await user.getIdToken();
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (idToken) headers.Authorization = `Bearer ${idToken}`;
       const resp = await fetch('/api/admin/reset-password', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ email: target.email }),
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ uid: target.uid, email: target.email }),
       });
-      const json = (await resp.json()) as { error?: string };
-      if (!resp.ok) throw new Error(json.error || 'Failed to send reset link.');
+      const json = (await resp.json().catch(() => ({}))) as { error?: string; message?: string };
+      if (!resp.ok) throw new Error(json.message || json.error || 'Failed to send reset link.');
       setFeedback({
         type: 'ok',
-        text: `Password reset email sent to ${target.email}.`,
+        text: json.message || `Password reset email sent to ${target.email}.`,
       });
     } catch (err) {
       setFeedback({
@@ -3211,7 +3490,7 @@ export function AdminUserManagementPanel() {
     if (
       !deletingUser ||
       isProtectedSuperAdminEmail(deletingUser.email) ||
-      deletingUser.uid === user?.uid
+      deletingUser.uid === activeSession?.uid
     ) {
       return;
     }
@@ -3229,19 +3508,19 @@ export function AdminUserManagementPanel() {
       }
 
       let authDeleted = false;
-      if (user) {
-        const idToken = await user.getIdToken();
+      if (activeSession) {
+        const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (idToken) headers.Authorization = `Bearer ${idToken}`;
         const resp = await fetch('/api/admin/delete-user', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
+          credentials: 'include',
+          headers,
           body: JSON.stringify({ uid: deletingUser.uid, email: deletingUser.email }),
         });
         if (!resp.ok) {
-          const errJson = (await resp.json()) as { error?: string };
-          throw new Error(errJson.error || 'Auth delete failed.');
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string; message?: string };
+          throw new Error(errJson.message || errJson.error || 'Auth delete failed.');
         }
         const json = (await resp.json()) as { authDeleted?: boolean };
         authDeleted = Boolean(json.authDeleted);

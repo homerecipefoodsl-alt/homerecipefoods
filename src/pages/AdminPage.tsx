@@ -39,6 +39,7 @@ import { BrandLogo } from '../components/BrandLogo';
 import { useStore } from '../context/StoreContext';
 import {
   OperationType,
+  auth,
   db,
   firebaseConnectionStatus,
   firebaseMissingFields,
@@ -50,6 +51,11 @@ import {
   fetchCollectionFromServer,
   formatAdminFirestoreError,
 } from '../lib/adminDb';
+import {
+  fetchAdminsFromWorker,
+  fetchComplaintsFromWorker,
+} from '../lib/workerApi';
+import { timestampToMillis } from '../../shared/r2CatalogStore';
 import type {
   ActivityLog,
   ChatSession,
@@ -552,7 +558,7 @@ export function MahmudLoginScreen() {
 
               <button
                 type="submit"
-                disabled={submitting || loginLockoutRemainingSec > 0 || !isFirebaseConfigured}
+                disabled={submitting || loginLockoutRemainingSec > 0}
                 className="mt-2 w-full cursor-pointer rounded-lg bg-[#DC1F26] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#B91C1C] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {submitting ? 'Authenticating...' : 'Login'}
@@ -583,6 +589,7 @@ export function AdminPage() {
     allCategories,
     allShowrooms,
     user,
+    d1User,
     authReady,
     staffRole,
     permissions,
@@ -601,15 +608,61 @@ export function AdminPage() {
     refreshStoreData,
   } = useStore();
 
-  const [complaints, setComplaints] = useState<Complaint[]>([]);
+  const [fsComplaints, setFsComplaints] = useState<Complaint[]>([]);
+  const [d1Complaints, setD1Complaints] = useState<Complaint[]>([]);
   const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
-  const [staffRoles, setStaffRoles] = useState<RbacRoleEntry[]>([]);
+  const [fsStaffRoles, setFsStaffRoles] = useState<RbacRoleEntry[]>([]);
+  const [d1StaffRoles, setD1StaffRoles] = useState<RbacRoleEntry[]>([]);
   const [registeredUsers, setRegisteredUsers] = useState<UserAccount[]>([]);
   const [recentActivities, setRecentActivities] = useState<ActivityLog[]>([]);
   const [adminDataError, setAdminDataError] = useState<string | null>(null);
   const [refreshingAdminData, setRefreshingAdminData] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [seedDone, setSeedDone] = useState(false);
+
+  const complaints = useMemo(() => {
+    const merged = new Map<string, Complaint>();
+    for (const c of fsComplaints) {
+      if (c?.id) merged.set(c.id, c);
+    }
+    for (const c of d1Complaints) {
+      if (!c?.id) continue;
+      const existing = merged.get(c.id);
+      if (!existing) {
+        merged.set(c.id, c);
+        continue;
+      }
+      const d1Ms = timestampToMillis(c.updatedAt || c.createdAt);
+      const fsMs = timestampToMillis(existing.updatedAt || existing.createdAt);
+      if (d1Ms >= fsMs) {
+        merged.set(c.id, c);
+      }
+    }
+    return Array.from(merged.values()).sort(
+      (a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt)
+    );
+  }, [fsComplaints, d1Complaints]);
+
+  const staffRoles = useMemo(() => {
+    const merged = new Map<string, RbacRoleEntry>();
+    for (const r of fsStaffRoles) {
+      const key = (r?.email || '').trim().toLowerCase();
+      if (key) merged.set(key, { ...r, email: key });
+    }
+    for (const r of d1StaffRoles) {
+      const key = (r?.email || '').trim().toLowerCase();
+      if (!key) continue;
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, { ...r, email: key });
+        continue;
+      }
+      const d1Ms = timestampToMillis(r.updatedAt || r.createdAt);
+      const fsMs = timestampToMillis(existing.updatedAt || existing.createdAt);
+      merged.set(key, d1Ms >= fsMs ? { ...existing, ...r, email: key } : { ...r, ...existing, email: key });
+    }
+    return Array.from(merged.values());
+  }, [fsStaffRoles, d1StaffRoles]);
 
   useEffect(() => {
     document.title = 'Admin Console – Home Recipe Foods';
@@ -622,12 +675,67 @@ export function AdminPage() {
   const canStaffDirectory = isSuperAdmin || hasPermission('manager_manage');
   const canLogs = isSuperAdmin || hasPermission('dashboard_view') || hasPermission('reports_view');
 
-  // Granular Firestore subscriptions strictly aligned with user permissions
+  const loadD1AdminCollections = useCallback(async () => {
+    const token = await auth?.currentUser?.getIdToken().catch(() => undefined);
+    const results = await Promise.allSettled([
+      canComplaints ? fetchComplaintsFromWorker(token) : Promise.resolve(null),
+      canStaffDirectory ? fetchAdminsFromWorker(token) : Promise.resolve(null),
+    ]);
+    let complaintsLoaded = false;
+    let adminsLoaded = false;
+
+    const cmpRes = results[0];
+    if (canComplaints && cmpRes.status === 'fulfilled' && cmpRes.value) {
+      complaintsLoaded = true;
+      setD1Complaints(cmpRes.value.items as unknown as Complaint[]);
+    }
+
+    const admRes = results[1];
+    if (canStaffDirectory && admRes.status === 'fulfilled' && admRes.value) {
+      adminsLoaded = true;
+      setD1StaffRoles(
+        admRes.value.items.map((a) => ({
+          email: a.email.toLowerCase(),
+          uid: a.uid || '',
+          username: a.username || '',
+          name: a.name || a.displayName || a.email,
+          displayName: a.displayName || a.display_name || a.name || a.email,
+          phone: a.phone || '',
+          managerId: a.managerId || a.manager_id || '',
+          managerTitle: a.managerTitle || a.manager_title || '',
+          role: (a.role || 'staff') as StaffRole,
+          permissions: (a.permissions || []) as RbacRoleEntry['permissions'],
+          status: (a.status || 'active') as RbacRoleEntry['status'],
+          addedByEmail: a.addedByEmail || '',
+          createdBy: a.createdBy || '',
+          createdAt: a.createdAt || '',
+          updatedAt: a.updatedAt || '',
+        }))
+      );
+    }
+
+    return { complaintsLoaded, adminsLoaded };
+  }, [canComplaints, canStaffDirectory]);
+
+  // Cloudflare D1 + Firestore subscriptions strictly aligned with user permissions
   useEffect(() => {
-    if (!authReady || !staffRole || accountStatus !== 'active' || !db) {
-      setComplaints([]);
+    if (!authReady || !staffRole || accountStatus !== 'active') {
+      setFsComplaints([]);
+      setD1Complaints([]);
       setChatSessions([]);
-      setStaffRoles([]);
+      setFsStaffRoles([]);
+      setD1StaffRoles([]);
+      setRegisteredUsers([]);
+      setRecentActivities([]);
+      return;
+    }
+
+    void loadD1AdminCollections();
+
+    if (!db) {
+      setFsComplaints([]);
+      setChatSessions([]);
+      setFsStaffRoles([]);
       setRegisteredUsers([]);
       setRecentActivities([]);
       return;
@@ -641,21 +749,10 @@ export function AdminPage() {
         onSnapshot(
           query(collection(activeDb, 'complaints'), orderBy('createdAt', 'desc')),
           (snap) => {
-            setComplaints(snap.docs.map((d) => ({ ...(d.data() as Complaint), id: d.id })));
+            setFsComplaints(snap.docs.map((d) => ({ ...(d.data() as Complaint), id: d.id })));
           },
           (err) => {
-            setAdminDataError(
-              formatAdminFirestoreError(err, 'complaints_listen', {
-                collection: 'complaints',
-                operation: 'READ',
-                staffRole,
-              })
-            );
-            try {
-              handleFirestoreError(err, OperationType.LIST, 'complaints');
-            } catch {
-              // Handled cleanly
-            }
+            console.warn('Firestore complaints listener warning (D1 primary active):', err);
           }
         )
       );
@@ -693,18 +790,12 @@ export function AdminPage() {
         onSnapshot(
           collection(activeDb, 'rbac_roles'),
           (snap) => {
-            setStaffRoles(
+            setFsStaffRoles(
               snap.docs.map((d) => ({ ...(d.data() as RbacRoleEntry), email: d.id }))
             );
           },
           (err) => {
-            setAdminDataError(
-              formatAdminFirestoreError(err, 'rbac_roles_listen', {
-                collection: 'rbac_roles',
-                operation: 'READ',
-                staffRole,
-              })
-            );
+            console.warn('Firestore rbac_roles listener warning (D1 primary active):', err);
           }
         )
       );
@@ -720,13 +811,7 @@ export function AdminPage() {
             );
           },
           (err) => {
-            setAdminDataError(
-              formatAdminFirestoreError(err, 'users_listen', {
-                collection: 'users',
-                operation: 'READ',
-                staffRole,
-              })
-            );
+            console.warn('Firestore users listener warning:', err);
           }
         )
       );
@@ -742,13 +827,7 @@ export function AdminPage() {
             );
           },
           (err) => {
-            setAdminDataError(
-              formatAdminFirestoreError(err, 'activity_logs_listen', {
-                collection: 'activity_logs',
-                operation: 'READ',
-                staffRole,
-              })
-            );
+            console.warn('Firestore activity_logs listener warning:', err);
           }
         )
       );
@@ -766,6 +845,7 @@ export function AdminPage() {
     canStaffDirectory,
     isSuperAdmin,
     canLogs,
+    loadD1AdminCollections,
   ]);
 
   const refreshAdminData = useCallback(async () => {
@@ -775,18 +855,24 @@ export function AdminPage() {
     const failedParts: string[] = [];
 
     try {
-      await refreshStoreData();
+      const [, d1Status] = await Promise.all([
+        refreshStoreData(),
+        authReady && staffRole && accountStatus === 'active'
+          ? loadD1AdminCollections()
+          : Promise.resolve({ complaintsLoaded: false, adminsLoaded: false }),
+      ]);
 
       if (activeDb && authReady && staffRole && accountStatus === 'active') {
-        const jobs: Array<{ key: string; promise: Promise<void> }> = [];
+        const jobs: Array<{ key: string; optionalIfD1?: boolean; promise: Promise<void> }> = [];
 
         if (canComplaints) {
           jobs.push({
             key: 'complaints',
+            optionalIfD1: d1Status.complaintsLoaded,
             promise: fetchCollectionFromServer(
               query(collection(activeDb, 'complaints'), orderBy('createdAt', 'desc'))
             ).then((snap) => {
-              setComplaints(snap.docs.map((d) => ({ ...(d.data() as Complaint), id: d.id })));
+              setFsComplaints(snap.docs.map((d) => ({ ...(d.data() as Complaint), id: d.id })));
             }),
           });
         }
@@ -805,9 +891,10 @@ export function AdminPage() {
         if (canStaffDirectory) {
           jobs.push({
             key: 'rbac_roles',
+            optionalIfD1: d1Status.adminsLoaded,
             promise: fetchCollectionFromServer(collection(activeDb, 'rbac_roles')).then(
               (snap) => {
-                setStaffRoles(
+                setFsStaffRoles(
                   snap.docs.map((d) => ({ ...(d.data() as RbacRoleEntry), email: d.id }))
                 );
               }
@@ -817,6 +904,7 @@ export function AdminPage() {
         if (isSuperAdmin) {
           jobs.push({
             key: 'users',
+            optionalIfD1: d1Status.adminsLoaded,
             promise: fetchCollectionFromServer(collection(activeDb, 'users')).then((snap) => {
               setRegisteredUsers(
                 snap.docs.map((d) => ({ ...(d.data() as UserAccount), uid: d.id }))
@@ -827,6 +915,7 @@ export function AdminPage() {
         if (canLogs) {
           jobs.push({
             key: 'activity_logs',
+            optionalIfD1: true,
             promise: fetchCollectionFromServer(
               query(collection(activeDb, 'activity_logs'), orderBy('timestamp', 'desc'), limit(8))
             ).then((snap) => {
@@ -839,7 +928,7 @@ export function AdminPage() {
 
         const results = await Promise.allSettled(jobs.map((j) => j.promise));
         results.forEach((res, idx) => {
-          if (res.status === 'rejected') {
+          if (res.status === 'rejected' && !jobs[idx].optionalIfD1) {
             failedParts.push(jobs[idx].key);
           }
         });
@@ -855,6 +944,7 @@ export function AdminPage() {
     }
   }, [
     refreshStoreData,
+    loadD1AdminCollections,
     authReady,
     staffRole,
     accountStatus,
@@ -1078,7 +1168,9 @@ export function AdminPage() {
     );
   }
 
-  if (!user) {
+  const activeUser = user || d1User;
+
+  if (!activeUser) {
     return <MahmudLoginScreen />;
   }
 
@@ -1099,7 +1191,7 @@ export function AdminPage() {
                 : 'Access Restricted (403)'}
             </h1>
             <p className="mt-2 text-xs leading-relaxed text-[#57534E]">
-              Your account ({user.email}) is not active in the authorized admin, manager, or support directory, or requires a password-based administrator sign-in.
+              Your account ({activeUser.email}) is not active in the authorized admin, manager, or support directory, or requires a password-based administrator sign-in.
             </p>
             <p className="font-bn mt-1.5 text-[11px] text-[#78716C]">
               আপনার অ্যাকাউন্টটি অনুমোদিত অ্যাডমিন বা ম্যানেজার তালিকায় সক্রিয় নয়।
@@ -1191,7 +1283,7 @@ export function AdminPage() {
                 <span>{seeding ? 'Saving...' : 'Seed Missing Catalog Items'}</span>
               </button>
             )}
-            <span className="font-mono text-xs text-[#D6D3D1]">{user.email}</span>
+            <span className="font-mono text-xs text-[#D6D3D1]">{activeUser.email}</span>
             <button
               type="button"
               onClick={signOutAdmin}

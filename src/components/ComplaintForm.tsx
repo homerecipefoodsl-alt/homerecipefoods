@@ -6,6 +6,7 @@ import { CANONICAL_OUTLET_SHOWROOMS, isDemoOrDummyShowroom } from '../data/outle
 import { getShowroomText } from '../lib/bilingual';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
 import { compressImageToDataUrl, generateComplaintReference } from '../lib/utils';
+import { submitComplaintToWorker } from '../lib/workerApi';
 import type { ComplaintCategory } from '../types';
 
 const DEFAULT_COMPLAINT_CATEGORIES: ComplaintCategory[] = [
@@ -148,11 +149,6 @@ export function ComplaintForm() {
     e.preventDefault();
     setError(null);
 
-    if (!db) {
-      setError('Database connection is unavailable right now. Please call our hotline.');
-      return;
-    }
-
     if (customerName.trim().length < 2) {
       setError('Please enter your full name.');
       return;
@@ -178,40 +174,82 @@ export function ComplaintForm() {
       'HRF';
     const referenceCode = rawRef.replace(/^HRF-/, `${prefix}-`);
     const selectedOption = showroomOptions.find((s) => s.id === showroomId);
+    const cleanCustomerName = customerName.trim().slice(0, 120);
+    const cleanPhone = phone.trim().slice(0, 32);
+    const cleanEmail = email.trim().slice(0, 254);
+    const cleanShowroomId = selectedOption?.id ?? 'general';
+    const cleanShowroomName = selectedOption?.saveName ?? 'General / Multiple Outlets';
+    const cleanMessage = message.trim().slice(0, 3000);
 
     try {
-      await setDoc(doc(db, 'complaints', id), {
-        id,
-        referenceCode,
-        submittedByUid: user?.uid || '',
-        customerName: customerName.trim().slice(0, 120),
-        phone: phone.trim().slice(0, 32),
-        email: email.trim().slice(0, 254),
-        category,
-        showroomId: selectedOption?.id ?? 'general',
-        showroomName: selectedOption?.saveName ?? 'General / Multiple Outlets',
-        message: message.trim().slice(0, 3000),
-        attachmentImage,
-        status: 'New',
-        priority: 'Normal',
-        adminNote: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      let savedViaWorker = false;
+      let finalRef = referenceCode;
 
-      setSubmittedRef(referenceCode);
+      try {
+        const res = await submitComplaintToWorker({
+          id,
+          referenceCode,
+          customerName: cleanCustomerName,
+          phone: cleanPhone,
+          email: cleanEmail,
+          category,
+          showroomId: cleanShowroomId,
+          showroomName: cleanShowroomName,
+          message: cleanMessage,
+          attachmentImage,
+        });
+        savedViaWorker = true;
+        if (res.referenceCode) {
+          finalRef = res.referenceCode;
+        }
+      } catch (workerErr) {
+        if (!db) {
+          throw workerErr;
+        }
+      }
+
+      if (db) {
+        try {
+          await setDoc(doc(db, 'complaints', id), {
+            id,
+            referenceCode: finalRef,
+            submittedByUid: user?.uid || '',
+            customerName: cleanCustomerName,
+            phone: cleanPhone,
+            email: cleanEmail,
+            category,
+            showroomId: cleanShowroomId,
+            showroomName: cleanShowroomName,
+            message: cleanMessage,
+            attachmentImage,
+            status: 'New',
+            priority: 'Normal',
+            adminNote: '',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (fsErr) {
+          if (!savedViaWorker) {
+            try {
+              handleFirestoreError(fsErr, OperationType.CREATE, `complaints/${id}`);
+            } catch {
+              // Logged cleanly
+            }
+            throw fsErr;
+          }
+        }
+      } else if (!savedViaWorker) {
+        throw new Error('Complaint storage is unavailable right now.');
+      }
+
+      setSubmittedRef(finalRef);
       setCustomerName('');
       setPhone('');
       setEmail('');
       setMessage('');
       setAttachmentImage('');
-    } catch (err) {
+    } catch {
       setError('Unable to submit your complaint right now. Please try again.');
-      try {
-        handleFirestoreError(err, OperationType.CREATE, `complaints/${id}`);
-      } catch {
-        // Logged cleanly
-      }
     } finally {
       setSubmitting(false);
     }

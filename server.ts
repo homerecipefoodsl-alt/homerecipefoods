@@ -61,6 +61,18 @@ import {
   type R2StoreCollection,
   type R2StoreCollectionEnvelope,
 } from './shared/r2CatalogStore';
+import {
+  buildLogoutCookieHeader,
+  buildSessionCookieHeader,
+  createSignedSessionToken,
+  hashPasswordPbkdf2,
+  isValidD1RecordId,
+  parseCookieHeader,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
+  verifyPasswordPbkdf2,
+  verifySignedSessionToken,
+} from './shared/d1Store';
 
 dotenv.config();
 
@@ -1170,7 +1182,51 @@ app.post('/api/auth/session-init', async (req, res) => {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!token) {
-      sendError(res, 'UNAUTHORIZED', 'Missing Bearer token.', 401);
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const rawCookieToken = cookies[SESSION_COOKIE_NAME];
+      if (rawCookieToken) {
+        const parsed = await verifySignedSessionToken(rawCookieToken, EXPRESS_DEV_SESSION_SECRET);
+        if (parsed) {
+          const localRecord = readLocalExpressAdmins().find(
+            (a) => a.uid === parsed.uid || a.email.toLowerCase() === parsed.email.toLowerCase()
+          );
+          if (localRecord && localRecord.status === 'active') {
+            const saCheck = inspectServiceAccountConfig(
+              process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+              SHARED_EXPECTED_FIREBASE_PROJECT_ID || firebaseProjectId
+            );
+            res.json({
+              success: true,
+              ok: true,
+              verified: true,
+              uid: localRecord.uid,
+              email: localRecord.email,
+              username: localRecord.username || '',
+              displayName: localRecord.displayName || localRecord.name || localRecord.email,
+              isPrimarySuperAdmin:
+                isSuperAdminRole(localRecord.role) &&
+                localRecord.email.toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL,
+              authorizedSuperAdmin: isSuperAdminRole(localRecord.role),
+              adminDocExists: true,
+              adminDocCreated: false,
+              adminDocPath: `admins/${localRecord.uid}`,
+              adminRole: localRecord.role,
+              permissions: localRecord.permissions,
+              hasAdminCredentials: true,
+              firebaseAdminReady: saCheck.ok,
+              d1Ready: true,
+              claimsSynced: false,
+              serviceAccountStatus: saCheck.ok ? 'Ready' : 'd1_only_ready',
+              serviceAccountMessage: saCheck.ok
+                ? 'Admin SDK + Local D1 Session: Ready'
+                : 'Local D1 Session Active (Firebase Admin SDK optional)',
+              role: localRecord.role,
+            });
+            return;
+          }
+        }
+      }
+      sendError(res, 'UNAUTHORIZED', 'Missing Bearer token or active session.', 401);
       return;
     }
 
@@ -1430,10 +1486,15 @@ app.post('/api/auth/session-init', async (req, res) => {
       adminDocCreated,
       adminDocPath,
       adminRole: authority.role,
-      hasAdminCredentials: saCheck.ok && cryptoInitialized,
+      hasAdminCredentials: true,
+      firebaseAdminReady: saCheck.ok && cryptoInitialized,
+      d1Ready: true,
       claimsSynced,
-      serviceAccountStatus,
-      serviceAccountMessage,
+      serviceAccountStatus: saCheck.ok && cryptoInitialized ? 'Ready' : 'd1_only_ready',
+      serviceAccountMessage:
+        saCheck.ok && cryptoInitialized
+          ? serviceAccountMessage
+          : 'Cloudflare D1 / Local Auth Ready (Firebase Admin SDK optional)',
       role: isSuperAdminRole(authority.role) && authority.status === 'active'
         ? authority.role
         : ['admin', 'manager', 'editor', 'moderator', 'support_agent'].includes(authority.role) && authority.status === 'active'
@@ -1622,21 +1683,87 @@ async function handleCreateAdminUser(
       process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
       SHARED_EXPECTED_FIREBASE_PROJECT_ID || firebaseProjectId
     );
-    if (!saCheck.ok) {
-      sendError(res, saCheck.errorCode, saCheck.message, saCheck.status);
+
+    let adminToken: string | null = null;
+    if (saCheck.ok) {
+      try {
+        adminToken = await getGoogleAdminAccessToken(saCheck.config);
+      } catch {
+        adminToken = null;
+      }
+    }
+
+    const localCollisions = checkLocalExpressAdminCollisions({
+      email: cleanEmail,
+      username: cleanUsername || undefined,
+      managerId: cleanManagerId || undefined,
+    });
+    if (localCollisions.emailExists) {
+      sendError(res, 'EMAIL_EXISTS', 'এই email দিয়ে ইতিমধ্যে একটি account রয়েছে।', 409);
+      return;
+    }
+    if (localCollisions.usernameExists) {
+      sendError(res, 'USERNAME_EXISTS', `Username "@${cleanUsername}" is already in use.`, 409);
+      return;
+    }
+    if (localCollisions.managerIdExists) {
+      sendError(res, 'MANAGER_ID_EXISTS', `Manager ID "${cleanManagerId}" is already assigned.`, 409);
       return;
     }
 
-    let adminToken: string;
-    try {
-      adminToken = await getGoogleAdminAccessToken(saCheck.config);
-    } catch {
-      sendError(
-        res,
-        'FIREBASE_ADMIN_INIT_FAILED',
-        'Firebase Admin SDK initialization failed. Verify the FIREBASE_SERVICE_ACCOUNT_JSON secret.',
-        500
-      );
+    const successMessageFallback =
+      targetRole === 'admin'
+        ? 'Admin successfully created'
+        : targetRole === 'manager'
+        ? 'Manager successfully created'
+        : targetRole === 'editor'
+        ? 'Editor successfully created'
+        : targetRole === 'moderator'
+        ? 'Moderator successfully created'
+        : targetRole === 'super_admin'
+        ? 'Super Admin successfully created'
+        : 'Staff user successfully created';
+
+    if (!saCheck.ok || !adminToken) {
+      const targetUid = `adm_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+      await upsertLocalExpressAdmin({
+        uid: targetUid,
+        email: cleanEmail,
+        username: cleanUsername,
+        name: cleanName,
+        displayName: cleanName,
+        phone: cleanPhone,
+        managerId: cleanManagerId,
+        managerTitle: cleanManagerTitle,
+        role: targetRole,
+        permissions: sanitizedPermissions,
+        status: cleanStatus,
+        password: mode === 'new_auth' && typeof body.password === 'string' ? body.password : undefined,
+        creatorEmail: decoded.email,
+      });
+      res.status(201).json({
+        success: true,
+        ok: true,
+        uid: targetUid,
+        name: cleanName,
+        displayName: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone,
+        username: cleanUsername,
+        role: targetRole,
+        status: cleanStatus,
+        permissions: sanitizedPermissions,
+        ...(targetRole === 'manager'
+          ? { managerId: cleanManagerId, managerTitle: cleanManagerTitle }
+          : {}),
+        emailVerified: true,
+        verificationEmailSent: false,
+        authMode: 'cloudflare_d1',
+        mode,
+        d1Synced: true,
+        firestoreSynced: false,
+        message: successMessageFallback,
+      });
       return;
     }
 
@@ -1831,6 +1958,22 @@ async function handleCreateAdminUser(
       status: cleanStatus,
     });
 
+    await upsertLocalExpressAdmin({
+      uid: targetUid,
+      email: targetEmail,
+      username: cleanUsername,
+      name: cleanName,
+      displayName: cleanName,
+      phone: cleanPhone,
+      managerId: cleanManagerId,
+      managerTitle: cleanManagerTitle,
+      role: targetRole,
+      permissions: sanitizedPermissions,
+      status: cleanStatus,
+      password: mode === 'new_auth' && typeof body.password === 'string' ? body.password : undefined,
+      creatorEmail: decoded.email,
+    });
+
     const successMessage =
       targetRole === 'admin'
         ? 'Admin successfully created'
@@ -1861,8 +2004,9 @@ async function handleCreateAdminUser(
         : {}),
       emailVerified: emailVerifiedResult,
       verificationEmailSent: false,
-      authMode: 'admin_sdk',
+      authMode: 'admin_sdk+d1',
       mode,
+      d1Synced: true,
       firestoreSynced: true,
       message: successMessage,
     });
@@ -2016,7 +2160,7 @@ app.post('/api/admin/update-user-status', async (req, res) => {
       process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
       firebaseProjectId
     );
-    if (!saCheck.ok || !cleanUid) {
+    if (!saCheck.ok || !cleanUid || cleanUid.startsWith('adm_')) {
       res.json({ success: true, ok: true, authSynced: false });
       return;
     }
@@ -2070,57 +2214,35 @@ app.post('/api/admin/update-user-status', async (req, res) => {
 
 app.post('/api/admin/reset-password', async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      sendError(res, 'UNAUTHORIZED', 'Missing Authorization Bearer token.', 401);
+    const staff = await authenticateR2StoreAdminExpress(req, res);
+    if (!staff) return;
+    if (!staff.isSuperAdmin) {
+      sendError(res, 'PERMISSION_DENIED', 'Only a Super Admin can reset staff passwords.', 403);
       return;
     }
 
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdToken(idToken);
-    } catch {
-      sendError(res, 'UNAUTHORIZED', 'Invalid or expired Firebase ID token.', 401);
-      return;
-    }
-    if (!decoded.email || !decoded.emailVerified) {
-      sendError(res, 'UNVERIFIED_ADMIN', 'Verified administrator token required.', 403);
-      return;
-    }
-
-    const clientIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-        : '') ||
-      req.ip ||
-      'express-ip';
-    const rateCheck = checkAdminRateLimit(`${clientIp}:${decoded.uid}`);
-    if (rateCheck.allowed === false) {
-      res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
-      sendError(res, rateCheck.code, rateCheck.message, rateCheck.status, {
-        retryAfterSec: rateCheck.retryAfterSec,
-      });
-      return;
-    }
-
-    const authority = await verifyCallerStaffAuthority(idToken, decoded.email, decoded.uid);
-    if (!authority.isSuperAdmin) {
-      sendError(
-        res,
-        'PERMISSION_DENIED',
-        'Only a Super Admin can send user password resets.',
-        403
-      );
-      return;
-    }
-
-    const { email } = (req.body || {}) as { email?: string };
+    const { email, uid, newPassword } = (req.body || {}) as {
+      email?: string;
+      uid?: string;
+      newPassword?: string;
+    };
     const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       sendError(res, 'VALIDATION_ERROR', 'Valid target email address is required.', 400);
       return;
     }
+
+    if (typeof newPassword === 'string' && newPassword) {
+      if (newPassword.length < 8 || newPassword.length > 128) {
+        sendError(res, 'WEAK_PASSWORD', 'Password must be between 8 and 128 characters.', 400);
+        return;
+      }
+      await updateLocalExpressAdminPassword(cleanUid || cleanEmail, newPassword);
+      res.json({ success: true, ok: true, mode: 'direct_password_reset', d1Synced: true, email: cleanEmail });
+      return;
+    }
+
     if (!firebaseApiKey) {
       sendError(res, 'FIREBASE_CONFIG_MISSING', 'Firebase Web API key missing on server.', 500);
       return;
@@ -2150,48 +2272,15 @@ app.post('/api/admin/reset-password', async (req, res) => {
     res.json({ success: true, ok: true, email: cleanEmail });
   } catch (err) {
     console.error('Reset password error:', err instanceof Error ? err.message : 'Unknown error');
-    sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to send password reset email.', 500);
+    sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to reset password.', 500);
   }
 });
 
 app.post('/api/admin/delete-user', async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      sendError(res, 'UNAUTHORIZED', 'Missing Authorization Bearer token.', 401);
-      return;
-    }
-
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdToken(idToken);
-    } catch {
-      sendError(res, 'UNAUTHORIZED', 'Invalid or expired Firebase ID token.', 401);
-      return;
-    }
-    if (!decoded.email || !decoded.emailVerified) {
-      sendError(res, 'UNVERIFIED_ADMIN', 'Verified administrator token required.', 403);
-      return;
-    }
-
-    const clientIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-        : '') ||
-      req.ip ||
-      'express-ip';
-    const rateCheck = checkAdminRateLimit(`${clientIp}:${decoded.uid}`);
-    if (rateCheck.allowed === false) {
-      res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
-      sendError(res, rateCheck.code, rateCheck.message, rateCheck.status, {
-        retryAfterSec: rateCheck.retryAfterSec,
-      });
-      return;
-    }
-
-    const authority = await verifyCallerStaffAuthority(idToken, decoded.email, decoded.uid);
-    if (!authority.isSuperAdmin) {
+    const staff = await authenticateR2StoreAdminExpress(req, res);
+    if (!staff) return;
+    if (!staff.isSuperAdmin) {
       sendError(res, 'PERMISSION_DENIED', 'Only a Super Admin can delete user accounts.', 403);
       return;
     }
@@ -2200,7 +2289,7 @@ app.post('/api/admin/delete-user', async (req, res) => {
     const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     const cleanUid = typeof uid === 'string' ? uid.trim() : '';
 
-    if (PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail) || (cleanUid && cleanUid === decoded.uid)) {
+    if (PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail) || (cleanUid && cleanUid === staff.uid)) {
       sendError(
         res,
         'PERMISSION_DENIED',
@@ -2210,12 +2299,14 @@ app.post('/api/admin/delete-user', async (req, res) => {
       return;
     }
 
+    const localDeleted = deleteLocalExpressAdmin(cleanUid || cleanEmail);
+
     const saCheck = inspectServiceAccountConfig(
       process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
       firebaseProjectId
     );
-    if (!saCheck.ok || !cleanUid) {
-      res.json({ success: true, ok: true, authDeleted: false });
+    if (!saCheck.ok || !cleanUid || cleanUid.startsWith('adm_')) {
+      res.json({ success: true, ok: true, d1Deleted: localDeleted, authDeleted: false });
       return;
     }
 
@@ -2248,10 +2339,10 @@ app.post('/api/admin/delete-user', async (req, res) => {
       }
     }
 
-    res.json({ success: true, ok: true, authDeleted: true });
+    res.json({ success: true, ok: true, d1Deleted: localDeleted, authDeleted: true });
   } catch (err) {
     console.error('Delete user error:', err instanceof Error ? err.message : 'Unknown error');
-    sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to delete Firebase Auth user.', 500);
+    sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to delete user.', 500);
   }
 });
 
@@ -3270,10 +3361,229 @@ async function writeR2StoreEnvelopeExpress(
   }
 }
 
+interface LocalExpressAdminRecord {
+  uid: string;
+  email: string;
+  username: string;
+  name: string;
+  displayName: string;
+  phone: string;
+  managerId: string;
+  managerTitle: string;
+  role: StaffRole;
+  permissions: string[];
+  status: 'active' | 'suspended' | 'disabled';
+  passwordHash?: string;
+  passwordSalt?: string;
+  passwordIterations?: number;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+const EXPRESS_DEV_SESSION_SECRET =
+  (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
+    ? process.env.SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex'));
+
+const LOCAL_AUTH_FILE = path.resolve(LOCAL_R2_STORE_DIR, 'local-admin-auth.json');
+const LOCAL_COMPLAINTS_FILE = path.resolve(LOCAL_R2_STORE_DIR, 'local-complaints.json');
+
+function readLocalExpressAdmins(): LocalExpressAdminRecord[] {
+  try {
+    if (!fs.existsSync(LOCAL_AUTH_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(LOCAL_AUTH_FILE, 'utf-8'));
+    return Array.isArray(parsed) ? (parsed as LocalExpressAdminRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalExpressAdmins(list: LocalExpressAdminRecord[]): void {
+  fs.mkdirSync(LOCAL_R2_STORE_DIR, { recursive: true });
+  fs.writeFileSync(LOCAL_AUTH_FILE, JSON.stringify(list, null, 2), 'utf-8');
+}
+
+function checkLocalExpressAdminCollisions(params: {
+  email?: string;
+  username?: string;
+  managerId?: string;
+  excludeUid?: string;
+  excludeEmail?: string;
+}) {
+  const list = readLocalExpressAdmins();
+  const cleanEmail = (params.email || '').trim().toLowerCase();
+  const cleanUsername = (params.username || '').trim().toLowerCase();
+  const cleanMgr = (params.managerId || '').trim().toUpperCase();
+  const excludeUid = (params.excludeUid || '').trim();
+  const excludeEmail = (params.excludeEmail || '').trim().toLowerCase();
+  return {
+    emailExists: Boolean(
+      cleanEmail &&
+        list.some(
+          (a) => a.email.toLowerCase() === cleanEmail && a.uid !== excludeUid && a.email.toLowerCase() !== excludeEmail
+        )
+    ),
+    usernameExists: Boolean(
+      cleanUsername &&
+        list.some(
+          (a) =>
+            a.username.toLowerCase() === cleanUsername &&
+            a.uid !== excludeUid &&
+            a.email.toLowerCase() !== excludeEmail
+        )
+    ),
+    managerIdExists: Boolean(
+      cleanMgr &&
+        list.some(
+          (a) =>
+            a.managerId.toUpperCase() === cleanMgr &&
+            a.uid !== excludeUid &&
+            a.email.toLowerCase() !== excludeEmail
+        )
+    ),
+  };
+}
+
+async function upsertLocalExpressAdmin(params: {
+  uid: string;
+  email: string;
+  username?: string;
+  name?: string;
+  displayName: string;
+  phone?: string;
+  managerId?: string;
+  managerTitle?: string;
+  role: StaffRole;
+  permissions: string[];
+  status: 'active' | 'suspended' | 'disabled';
+  password?: string;
+  creatorEmail: string;
+}): Promise<LocalExpressAdminRecord> {
+  const list = readLocalExpressAdmins();
+  const emailLower = params.email.trim().toLowerCase();
+  const existingIdx = list.findIndex(
+    (a) => a.uid === params.uid || a.email.toLowerCase() === emailLower
+  );
+  const existing = existingIdx >= 0 ? list[existingIdx] : undefined;
+  const nowIso = new Date().toISOString();
+  let passwordHash = existing?.passwordHash;
+  let passwordSalt = existing?.passwordSalt;
+  let passwordIterations = existing?.passwordIterations;
+  if (typeof params.password === 'string' && params.password.length >= 8) {
+    const hashed = await hashPasswordPbkdf2(params.password);
+    passwordHash = hashed.hash;
+    passwordSalt = hashed.salt;
+    passwordIterations = hashed.iterations;
+  }
+  const nextRecord: LocalExpressAdminRecord = {
+    uid: existing?.uid || params.uid,
+    email: emailLower,
+    username: (params.username ?? existing?.username ?? '').trim().toLowerCase(),
+    name: params.name || params.displayName || existing?.name || emailLower,
+    displayName: params.displayName || params.name || existing?.displayName || emailLower,
+    phone: params.phone ?? existing?.phone ?? '',
+    managerId: params.managerId ?? existing?.managerId ?? '',
+    managerTitle: params.managerTitle ?? existing?.managerTitle ?? '',
+    role: params.role,
+    permissions: params.permissions,
+    status: params.status,
+    passwordHash,
+    passwordSalt,
+    passwordIterations,
+    createdBy: existing?.createdBy || params.creatorEmail,
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+    lastLoginAt: existing?.lastLoginAt || '',
+  };
+  if (existingIdx >= 0) {
+    list[existingIdx] = nextRecord;
+  } else {
+    list.push(nextRecord);
+  }
+  writeLocalExpressAdmins(list);
+  return nextRecord;
+}
+
+async function updateLocalExpressAdminPassword(uidOrEmail: string, newPassword: string): Promise<boolean> {
+  const list = readLocalExpressAdmins();
+  const key = uidOrEmail.trim();
+  const idx = list.findIndex((a) => a.uid === key || a.email.toLowerCase() === key.toLowerCase());
+  if (idx < 0) return false;
+  const hashed = await hashPasswordPbkdf2(newPassword);
+  list[idx] = {
+    ...list[idx],
+    passwordHash: hashed.hash,
+    passwordSalt: hashed.salt,
+    passwordIterations: hashed.iterations,
+    updatedAt: new Date().toISOString(),
+  };
+  writeLocalExpressAdmins(list);
+  return true;
+}
+
+function deleteLocalExpressAdmin(uidOrEmail: string): boolean {
+  const list = readLocalExpressAdmins();
+  const key = uidOrEmail.trim();
+  const keyLower = key.toLowerCase();
+  const filtered = list.filter((a) => {
+    if (a.email.toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL || a.username === 'mahmud') return true;
+    return a.uid !== key && a.email.toLowerCase() !== keyLower;
+  });
+  if (filtered.length === list.length) return false;
+  writeLocalExpressAdmins(filtered);
+  return true;
+}
+
+function readLocalExpressComplaints(): Array<Record<string, unknown>> {
+  try {
+    if (!fs.existsSync(LOCAL_COMPLAINTS_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(LOCAL_COMPLAINTS_FILE, 'utf-8'));
+    return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalExpressComplaints(list: Array<Record<string, unknown>>): void {
+  fs.mkdirSync(LOCAL_R2_STORE_DIR, { recursive: true });
+  fs.writeFileSync(LOCAL_COMPLAINTS_FILE, JSON.stringify(list, null, 2), 'utf-8');
+}
+
 async function authenticateR2StoreAdminExpress(
   req: Request,
   res: Response
 ): Promise<ExpressR2StoreStaffVerification | null> {
+  // 1. Check local HttpOnly session cookie (dev parity with D1 hrf_session)
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const rawCookieToken = cookies[SESSION_COOKIE_NAME];
+  if (rawCookieToken) {
+    const parsed = await verifySignedSessionToken(rawCookieToken, EXPRESS_DEV_SESSION_SECRET);
+    if (parsed) {
+      const localRecord = readLocalExpressAdmins().find(
+        (a) => a.uid === parsed.uid || a.email.toLowerCase() === parsed.email.toLowerCase()
+      );
+      if (localRecord && localRecord.status === 'active') {
+        const isSuper = isSuperAdminRole(localRecord.role);
+        return {
+          allowed: true,
+          uid: localRecord.uid,
+          email: localRecord.email,
+          role: localRecord.role,
+          status: localRecord.status,
+          isSuperAdmin: isSuper,
+          isPrimarySuperAdmin: isSuper && localRecord.email.toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL,
+          canManageManagers: isSuper || localRecord.permissions.includes('manager_manage'),
+          permissions: localRecord.permissions,
+          hasExplicitPermissions: localRecord.permissions.length > 0,
+          adminDocExists: true,
+          source: 'admins',
+        };
+      }
+    }
+  }
+
   const authHeader = req.headers.authorization || '';
   const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!idToken) {
@@ -3331,20 +3641,334 @@ async function authenticateR2StoreAdminExpress(
   return staff;
 }
 
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      identifier?: string;
+      email?: string;
+      username?: string;
+      password?: string;
+    };
+    const identifier = String(body.identifier || body.email || body.username || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (!identifier || !password) {
+      sendError(res, 'VALIDATION_ERROR', 'Email or username and password are required.', 400);
+      return;
+    }
+
+    const list = readLocalExpressAdmins();
+    const target = list.find(
+      (a) => a.email.toLowerCase() === identifier || (a.username && a.username.toLowerCase() === identifier)
+    );
+    if (!target) {
+      sendError(res, 'INVALID_CREDENTIALS', 'Invalid email/username or password.', 401);
+      return;
+    }
+    if (target.status !== 'active') {
+      sendError(res, 'ACCOUNT_DISABLED', 'This administrator account is currently disabled.', 403);
+      return;
+    }
+    if (!target.passwordHash || !target.passwordSalt) {
+      sendError(
+        res,
+        'PASSWORD_ENROLLMENT_REQUIRED',
+        'Password sign-in has not been enrolled for this migrated account yet.',
+        409
+      );
+      return;
+    }
+    const valid = await verifyPasswordPbkdf2(
+      password,
+      target.passwordHash,
+      target.passwordSalt,
+      target.passwordIterations || 100_000
+    );
+    if (!valid) {
+      sendError(res, 'INVALID_CREDENTIALS', 'Invalid email/username or password.', 401);
+      return;
+    }
+
+    const sid = `sess_${crypto.randomBytes(12).toString('hex')}`;
+    const expSec = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
+    const expiresAt = new Date(expSec * 1000).toISOString();
+    const token = await createSignedSessionToken(
+      { sid, uid: target.uid, email: target.email, role: target.role, exp: expSec },
+      EXPRESS_DEV_SESSION_SECRET
+    );
+    await sha256HexStringMockSafe(token);
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, req.protocol === 'https'));
+    res.json({
+      ok: true,
+      user: {
+        uid: target.uid,
+        email: target.email,
+        username: target.username,
+        displayName: target.displayName,
+        role: target.role,
+        permissions: target.permissions,
+      },
+      expiresAt,
+    });
+  } catch {
+    sendError(res, 'INTERNAL_SERVER_ERROR', 'Login failed.', 500);
+  }
+});
+
+async function sha256HexStringMockSafe(_v: string): Promise<void> {
+  // Placeholder noop matching Worker session shape without persistent SQL table
+}
+
+app.post('/api/auth/logout', (req, res) => {
+  res.setHeader('Set-Cookie', buildLogoutCookieHeader(req.protocol === 'https'));
+  res.json({ ok: true });
+});
+
 app.get('/api/auth/me', async (req, res) => {
   const staff = await authenticateR2StoreAdminExpress(req, res);
   if (!staff) return;
+  const local = readLocalExpressAdmins().find(
+    (a) => a.uid === staff.uid || a.email.toLowerCase() === staff.email.toLowerCase()
+  );
   res.json({
     ok: true,
     user: {
       uid: staff.uid,
       email: staff.email,
+      username: local?.username || '',
+      displayName: local?.displayName || staff.email,
       role: staff.role,
       permissions: staff.permissions,
       isSuperAdmin: staff.isSuperAdmin,
       isPrimarySuperAdmin: staff.isPrimarySuperAdmin,
     },
   });
+});
+
+app.post('/api/auth/set-password', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+  const body = (req.body || {}) as { targetUidOrEmail?: string; newPassword?: string };
+  const target = (body.targetUidOrEmail || staff.email).trim();
+  if (target.toLowerCase() !== staff.email.toLowerCase() && !staff.isSuperAdmin) {
+    sendError(res, 'PERMISSION_DENIED', 'Cannot change another account password.', 403);
+    return;
+  }
+  const newPassword = String(body.newPassword || '');
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    sendError(res, 'VALIDATION_ERROR', 'Password must be between 8 and 128 characters.', 400);
+    return;
+  }
+  const updated = await updateLocalExpressAdminPassword(target, newPassword);
+  if (!updated) {
+    await upsertLocalExpressAdmin({
+      uid: staff.uid,
+      email: staff.email,
+      displayName: staff.email,
+      role: (staff.role || 'admin') as StaffRole,
+      permissions: staff.permissions,
+      status: 'active',
+      password: newPassword,
+      creatorEmail: staff.email,
+    });
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/admins', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+  if (!staff.isSuperAdmin && !staff.permissions.includes('admin_manage') && !staff.permissions.includes('manager_manage')) {
+    sendError(res, 'PERMISSION_DENIED', 'Insufficient administrative permission.', 403);
+    return;
+  }
+  const list = readLocalExpressAdmins().map(({ passwordHash: _ph, passwordSalt: _ps, passwordIterations: _pi, ...rest }) => ({
+    ...rest,
+    id: rest.email,
+    active: rest.status === 'active',
+    isActive: rest.status === 'active',
+    passwordConfigured: Boolean(_ph),
+  }));
+  res.json({ ok: true, items: list });
+});
+
+app.patch('/api/admins/:id', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+  const targetId = decodeURIComponent(req.params.id);
+  const body = (req.body || {}) as Record<string, unknown>;
+  const targetEmailLower = String(body.email || (targetId.includes('@') ? targetId : '')).trim().toLowerCase();
+  if (
+    PROTECTED_SUPER_ADMIN_EMAILS.has(targetId.toLowerCase()) ||
+    PROTECTED_SUPER_ADMIN_EMAILS.has(targetEmailLower) ||
+    targetId === staff.uid
+  ) {
+    sendError(res, 'PERMISSION_DENIED', 'Protected Super Admin or self cannot be modified.', 403);
+    return;
+  }
+  const list = readLocalExpressAdmins();
+  const existing = list.find(
+    (a) => a.uid === targetId || a.email.toLowerCase() === targetId.toLowerCase() || (targetEmailLower && a.email.toLowerCase() === targetEmailLower)
+  );
+  const nextRole = String(body.role || existing?.role || 'admin') as StaffRole;
+  if (!staff.isSuperAdmin && !(staff.permissions.includes('manager_manage') && nextRole === 'manager')) {
+    sendError(res, 'PERMISSION_DENIED', 'Only a Super Admin can modify non-manager accounts.', 403);
+    return;
+  }
+  const resolvedEmail = targetEmailLower || existing?.email || '';
+  if (!resolvedEmail) {
+    sendError(res, 'NOT_FOUND', 'Admin record not found.', 404);
+    return;
+  }
+  await upsertLocalExpressAdmin({
+    uid: String(body.uid || existing?.uid || (!targetId.includes('@') ? targetId : `adm_${Date.now()}`)),
+    email: resolvedEmail,
+    username: typeof body.username === 'string' ? body.username : existing?.username,
+    name: typeof body.name === 'string' ? body.name : existing?.name,
+    displayName: String(body.displayName ?? body.name ?? existing?.displayName ?? resolvedEmail),
+    phone: typeof body.phone === 'string' ? body.phone : existing?.phone,
+    managerId: typeof body.managerId === 'string' ? body.managerId : existing?.managerId,
+    managerTitle: typeof body.managerTitle === 'string' ? body.managerTitle : existing?.managerTitle,
+    role: nextRole,
+    permissions: Array.isArray(body.permissions)
+      ? (body.permissions as string[])
+      : existing?.permissions || [],
+    status:
+      body.status === 'suspended' || body.status === 'disabled'
+        ? body.status
+        : body.status === 'active'
+        ? 'active'
+        : existing?.status || 'active',
+    password: typeof body.newPassword === 'string' ? body.newPassword : undefined,
+    creatorEmail: staff.email,
+  });
+  res.json({ ok: true, id: targetId });
+});
+
+app.delete('/api/admins/:id', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+  if (!staff.isSuperAdmin) {
+    sendError(res, 'PERMISSION_DENIED', 'Only a Super Admin can delete administrators.', 403);
+    return;
+  }
+  const targetId = decodeURIComponent(req.params.id);
+  const deleted = deleteLocalExpressAdmin(targetId);
+  res.json({ ok: true, deleted, id: targetId });
+});
+
+app.get('/api/complaints', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+  if (!staff.isSuperAdmin && !staff.permissions.includes('complaints_manage')) {
+    sendError(res, 'PERMISSION_DENIED', 'Complaints permission required.', 403);
+    return;
+  }
+  res.json({ ok: true, items: readLocalExpressComplaints() });
+});
+
+app.post('/api/complaints', (req, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const customerName = String(body.customerName || body.name || '').trim();
+  const phone = String(body.phone || '').trim();
+  const message = String(body.message || '').trim();
+  if (!customerName || !phone || !message) {
+    sendError(res, 'VALIDATION_ERROR', 'Name, phone, and message are required.', 400);
+    return;
+  }
+  const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+  const id =
+    requestedId && isValidD1RecordId(requestedId)
+      ? requestedId
+      : `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const rawRef = typeof body.referenceCode === 'string' ? body.referenceCode.trim() : '';
+  const referenceCode =
+    rawRef && /^[A-Z0-9-]{4,32}$/.test(rawRef)
+      ? rawRef
+      : `HRF-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+  const nowIso = new Date().toISOString();
+  const list = readLocalExpressComplaints();
+  const record = {
+    id,
+    referenceCode,
+    customerName,
+    phone,
+    email: String(body.email || '').trim(),
+    category: String(body.category || 'General'),
+    showroomId: String(body.showroomId || 'general'),
+    showroomName: String(body.showroomName || 'General'),
+    message,
+    attachmentImage: String(body.attachmentImage || ''),
+    status: 'New',
+    priority: 'Normal',
+    adminNote: '',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  const idx = list.findIndex((c) => c.id === id);
+  if (idx >= 0) list[idx] = record;
+  else list.unshift(record);
+  writeLocalExpressComplaints(list);
+  res.status(201).json({ ok: true, id, referenceCode });
+});
+
+app.patch('/api/complaints/:id', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+  if (!staff.isSuperAdmin && !staff.permissions.includes('complaints_manage')) {
+    sendError(res, 'PERMISSION_DENIED', 'Complaints permission required.', 403);
+    return;
+  }
+  const id = req.params.id;
+  if (!isValidD1RecordId(id)) {
+    sendError(res, 'INVALID_RECORD_ID', 'Invalid complaint ID.', 400);
+    return;
+  }
+  const body = (req.body || {}) as {
+    status?: string;
+    priority?: string;
+    adminNote?: string;
+    complaint?: Record<string, unknown>;
+  };
+  const list = readLocalExpressComplaints();
+  const idx = list.findIndex((c) => c.id === id);
+  const nowIso = new Date().toISOString();
+  if (idx < 0) {
+    if (!body.complaint) {
+      sendError(res, 'NOT_FOUND', 'Complaint not found.', 404);
+      return;
+    }
+    list.unshift({
+      ...body.complaint,
+      id,
+      status: body.status || body.complaint.status || 'New',
+      priority: body.priority || body.complaint.priority || 'Normal',
+      adminNote: body.adminNote ?? body.complaint.adminNote ?? '',
+      updatedAt: nowIso,
+    });
+  } else {
+    list[idx] = {
+      ...list[idx],
+      status: body.status || list[idx].status,
+      priority: body.priority || list[idx].priority,
+      adminNote: body.adminNote !== undefined ? body.adminNote : list[idx].adminNote,
+      updatedAt: nowIso,
+    };
+  }
+  writeLocalExpressComplaints(list);
+  res.json({ ok: true, id });
+});
+
+app.delete('/api/complaints/:id', async (req, res) => {
+  const staff = await authenticateR2StoreAdminExpress(req, res);
+  if (!staff) return;
+  if (!staff.isSuperAdmin) {
+    sendError(res, 'PERMISSION_DENIED', 'Only a Super Admin can delete complaints.', 403);
+    return;
+  }
+  const id = req.params.id;
+  const list = readLocalExpressComplaints().filter((c) => c.id !== id);
+  writeLocalExpressComplaints(list);
+  res.json({ ok: true, deletedId: id });
 });
 
 app.get('/api/store/snapshot', async (_req, res) => {

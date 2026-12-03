@@ -11,12 +11,16 @@ import {
 } from '../shared/aiContext';
 import { checkAdminRateLimit } from '../shared/adminRateLimit';
 import {
+  adminIdentityExistsD1,
   authenticateSessionCookieD1,
   buildLogoutCookieHeader,
   buildSessionCookieHeader,
+  createAdminSessionD1,
   createComplaintD1,
+  deleteAdminD1,
   deleteAiKnowledgeD1,
   deleteCategoryD1,
+  deleteComplaintD1,
   deleteGreetingD1,
   deleteHeroBannerD1,
   deleteHomepageSectionD1,
@@ -1557,9 +1561,56 @@ async function handleSessionInit(
   try {
     const authHeader = request.headers.get('authorization') || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    // Allow D1 cookie sessions to resolve session-init cleanly without Firebase Bearer token
     if (!token) {
-      return scopedErrorResponse('UNAUTHORIZED', 'Missing Bearer token.', 401, corsOrigin);
+      if (env.DB && env.SESSION_SECRET) {
+        const d1Session = await authenticateSessionCookieD1({
+          db: env.DB,
+          cookieHeader: request.headers.get('cookie'),
+          sessionSecret: env.SESSION_SECRET,
+        }).catch(() => null);
+        if (d1Session) {
+          const { projectId } = getFirebaseRuntimeConfig(env);
+          const saCheck = inspectSharedServiceAccountConfig(
+            env.FIREBASE_SERVICE_ACCOUNT_JSON,
+            SHARED_EXPECTED_FIREBASE_PROJECT_ID || projectId
+          );
+          return scopedJsonResponse(
+            {
+              success: true,
+              ok: true,
+              verified: true,
+              uid: d1Session.identity.uid,
+              email: d1Session.identity.email,
+              username: d1Session.identity.username,
+              displayName: d1Session.identity.displayName,
+              isPrimarySuperAdmin: d1Session.identity.isPrimarySuperAdmin,
+              authorizedSuperAdmin: d1Session.identity.isSuperAdmin,
+              adminDocExists: true,
+              adminDocCreated: false,
+              adminDocPath: `admins/${d1Session.identity.uid}`,
+              adminRole: d1Session.identity.role,
+              permissions: d1Session.identity.permissions,
+              hasAdminCredentials: true,
+              firebaseAdminReady: saCheck.ok,
+              d1Ready: true,
+              claimsSynced: false,
+              serviceAccountStatus: saCheck.ok ? 'Ready' : 'd1_only_ready',
+              serviceAccountMessage: saCheck.ok
+                ? 'Admin SDK + Cloudflare D1 Session: Ready'
+                : 'Cloudflare D1 Session Active (Firebase Admin SDK optional)',
+              authMode: 'cloudflare_d1',
+              role: d1Session.identity.role,
+            },
+            200,
+            corsOrigin
+          );
+        }
+      }
+      return scopedErrorResponse('UNAUTHORIZED', 'Missing Bearer token or active session.', 401, corsOrigin);
     }
+
     const { projectId, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
     const decoded = await verifyFirebaseIdTokenWorker(token, projectId);
     if (!decoded.email || !decoded.emailVerified) {
@@ -1592,13 +1643,17 @@ async function handleSessionInit(
     }
 
     const serviceAccountStatus = !saCheck.ok
-      ? saCheck.diagnosticStatus
+      ? env.DB
+        ? 'd1_ready'
+        : saCheck.diagnosticStatus
       : cryptoInitialized
       ? 'Ready'
       : 'initialization_error';
 
     const serviceAccountMessage = !saCheck.ok
-      ? saCheck.message
+      ? env.DB
+        ? 'Cloudflare D1 Auth + Storage Active'
+        : saCheck.message
       : cryptoInitialized
       ? 'Admin SDK Status: Ready'
       : 'Firebase Admin private key could not be initialized by Cloudflare Worker WebCrypto.';
@@ -1816,6 +1871,54 @@ async function handleSessionInit(
       }
     }
 
+    const extraHeaders: Record<string, string> = {};
+    if (
+      env.DB &&
+      authority.status === 'active' &&
+      ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor', 'moderator', 'support_agent'].includes(
+        authority.role
+      )
+    ) {
+      try {
+        const existingD1 = await getActiveStaffFromD1(env.DB, {
+          uid: decoded.uid,
+          email: decoded.email,
+        });
+        const staffRole = authority.role as StaffRole;
+        if (!existingD1) {
+          await upsertAdminWithRbacD1({
+            db: env.DB,
+            uid: decoded.uid,
+            email: decoded.email.trim().toLowerCase(),
+            displayName: decoded.name || decoded.email.trim().toLowerCase(),
+            role: staffRole,
+            permissions: DEFAULT_ROLE_PERMISSIONS[staffRole] || [],
+            status: 'active',
+            creatorEmail: 'session-init-sync',
+          });
+        }
+        if (env.SESSION_SECRET && env.SESSION_SECRET.trim().length >= 16) {
+          const activeD1 =
+            existingD1 ||
+            (await getActiveStaffFromD1(env.DB, { uid: decoded.uid, email: decoded.email }));
+          if (activeD1) {
+            const session = await createAdminSessionD1({
+              db: env.DB,
+              identity: activeD1,
+              sessionSecret: env.SESSION_SECRET,
+            });
+            const reqUrl = new URL(request.url);
+            extraHeaders['Set-Cookie'] = buildSessionCookieHeader(
+              session.token,
+              reqUrl.protocol === 'https:'
+            );
+          }
+        }
+      } catch {
+        // Non-blocking D1 mirror & cookie sync
+      }
+    }
+
     return scopedJsonResponse(
       {
         success: true,
@@ -1829,7 +1932,9 @@ async function handleSessionInit(
         adminDocCreated,
         adminDocPath,
         adminRole: authority.role,
-        hasAdminCredentials: saCheck.ok && cryptoInitialized,
+        hasAdminCredentials: Boolean((saCheck.ok && cryptoInitialized) || env.DB),
+        firebaseAdminReady: saCheck.ok && cryptoInitialized,
+        d1Ready: Boolean(env.DB),
         claimsSynced,
         serviceAccountStatus,
         serviceAccountMessage,
@@ -1842,7 +1947,8 @@ async function handleSessionInit(
           : 'customer',
       },
       200,
-      corsOrigin
+      corsOrigin,
+      extraHeaders
     );
   } catch {
     return scopedErrorResponse('UNAUTHORIZED', 'Invalid or expired Firebase ID token.', 401, corsOrigin);
@@ -1856,33 +1962,15 @@ async function handleAdminCreateUser(
   defaultMode: 'new_auth' | 'existing_auth' = 'new_auth'
 ): Promise<Response> {
   try {
-    const authHeader = request.headers.get('authorization') || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      return scopedErrorResponse('UNAUTHORIZED', 'Missing Authorization Bearer token.', 401, corsOrigin);
-    }
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
 
     const { projectId, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdTokenWorker(idToken, projectId);
-    } catch {
-      return scopedErrorResponse('UNAUTHORIZED', 'Invalid or expired Firebase ID token.', 401, corsOrigin);
-    }
-    if (!decoded.email || !decoded.emailVerified) {
-      return scopedErrorResponse(
-        'UNVERIFIED_ADMIN',
-        'Verified administrator token required.',
-        403,
-        corsOrigin
-      );
-    }
-
     const clientIp =
       request.headers.get('cf-connecting-ip')?.trim() ||
       request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
       'worker-ip';
-    const rateCheck = checkAdminRateLimit(`${clientIp}:${decoded.uid}`);
+    const rateCheck = checkAdminRateLimit(`${clientIp}:${auth.staff.uid}`);
     if (rateCheck.allowed === false) {
       return scopedErrorResponse(
         rateCheck.code,
@@ -1894,14 +1982,7 @@ async function handleAdminCreateUser(
       );
     }
 
-    const authority = await verifyCallerStaffAuthorityWorker(
-      idToken,
-      decoded.email,
-      projectId,
-      firestoreDatabaseId,
-      decoded.uid
-    );
-    if (!authority.isSuperAdmin) {
+    if (!auth.staff.isSuperAdmin) {
       return scopedErrorResponse(
         'PERMISSION_DENIED',
         'Only a verified Super Admin can create Admin, Manager, or Staff accounts.',
@@ -1979,7 +2060,7 @@ async function handleAdminCreateUser(
     const targetRole = cleanRole as StaffRole;
 
     if (targetRole === 'super_admin') {
-      if (!authority.isPrimarySuperAdmin || body.allowSuperAdminCreation !== true) {
+      if (!auth.staff.isPrimarySuperAdmin || body.allowSuperAdminCreation !== true) {
         return scopedErrorResponse(
           'PERMISSION_DENIED',
           'Only the primary Super Admin can explicitly authorize creating another Super Admin account.',
@@ -2036,22 +2117,142 @@ async function handleAdminCreateUser(
           ).slice(0, 100)
         : '';
 
+    // Check Cloudflare D1 collisions first
+    if (env.DB) {
+      const d1Collision = await adminIdentityExistsD1(env.DB, {
+        email: cleanEmail,
+        username: cleanUsername || undefined,
+        managerId: cleanManagerId || undefined,
+      });
+      if (d1Collision.emailExists) {
+        return scopedErrorResponse(
+          'EMAIL_EXISTS',
+          'এই email দিয়ে ইতিমধ্যে একটি account রয়েছে।',
+          409,
+          corsOrigin
+        );
+      }
+      if (d1Collision.usernameExists) {
+        return scopedErrorResponse(
+          'USERNAME_EXISTS',
+          `Username "@${cleanUsername}" is already in use.`,
+          409,
+          corsOrigin
+        );
+      }
+      if (d1Collision.managerIdExists) {
+        return scopedErrorResponse(
+          'MANAGER_ID_EXISTS',
+          `Manager ID "${cleanManagerId}" is already assigned.`,
+          409,
+          corsOrigin
+        );
+      }
+    }
+
     const saCheck = inspectSharedServiceAccountConfig(
       env.FIREBASE_SERVICE_ACCOUNT_JSON,
       SHARED_EXPECTED_FIREBASE_PROJECT_ID || projectId
     );
-    if (!saCheck.ok) {
-      return scopedErrorResponse(saCheck.errorCode, saCheck.message, saCheck.status, corsOrigin);
+
+    let adminToken: string | null = null;
+    if (saCheck.ok) {
+      try {
+        adminToken = await getGoogleAdminAccessTokenWorker(saCheck.config);
+      } catch {
+        adminToken = null;
+      }
     }
 
-    let adminToken: string;
-    try {
-      adminToken = await getGoogleAdminAccessTokenWorker(saCheck.config);
-    } catch {
-      return scopedErrorResponse(
-        'FIREBASE_ADMIN_INIT_FAILED',
-        'Firebase Admin SDK initialization failed. Verify the FIREBASE_SERVICE_ACCOUNT_JSON secret.',
-        500,
+    const successMessage =
+      targetRole === 'admin'
+        ? 'Admin successfully created'
+        : targetRole === 'manager'
+        ? 'Manager successfully created'
+        : targetRole === 'editor'
+        ? 'Editor successfully created'
+        : targetRole === 'moderator'
+        ? 'Moderator successfully created'
+        : targetRole === 'super_admin'
+        ? 'Super Admin successfully created'
+        : 'Staff user successfully created';
+
+    // D1-native creation path when Firebase Admin SDK is not configured (or token init failed)
+    if (!saCheck.ok || !adminToken) {
+      if (!env.DB) {
+        return scopedErrorResponse(
+          saCheck.ok ? 'FIREBASE_ADMIN_INIT_FAILED' : saCheck.errorCode,
+          saCheck.ok
+            ? 'Firebase Admin SDK initialization failed and D1 is not bound.'
+            : saCheck.message,
+          saCheck.ok ? 500 : saCheck.status,
+          corsOrigin
+        );
+      }
+
+      const randHex = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(6)), (b) =>
+        b.toString(16).padStart(2, '0')
+      ).join('');
+      const targetUid = `adm_${Date.now()}_${randHex}`;
+
+      await upsertAdminWithRbacD1({
+        db: env.DB,
+        uid: targetUid,
+        email: cleanEmail,
+        username: cleanUsername || undefined,
+        name: cleanName,
+        displayName: cleanName,
+        phone: cleanPhone || undefined,
+        managerId: cleanManagerId || undefined,
+        managerTitle: cleanManagerTitle || undefined,
+        role: targetRole,
+        permissions: sanitizedPermissions,
+        status: cleanStatus,
+        creatorEmail: auth.staff.email,
+      });
+
+      if (mode === 'new_auth' && typeof body.password === 'string' && body.password.length >= 8) {
+        await setAdminPasswordD1({
+          db: env.DB,
+          targetUidOrEmail: targetUid,
+          newPassword: body.password,
+        });
+      }
+
+      await recordActivityLogD1(env.DB, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'create',
+        module: 'admins',
+        recordId: targetUid,
+        details: { email: cleanEmail, role: targetRole, authMode: 'cloudflare_d1' },
+      });
+
+      return scopedJsonResponse(
+        {
+          success: true,
+          ok: true,
+          uid: targetUid,
+          name: cleanName,
+          displayName: cleanName,
+          email: cleanEmail,
+          phone: cleanPhone,
+          username: cleanUsername,
+          role: targetRole,
+          status: cleanStatus,
+          permissions: sanitizedPermissions,
+          ...(targetRole === 'manager'
+            ? { managerId: cleanManagerId, managerTitle: cleanManagerTitle }
+            : {}),
+          emailVerified: true,
+          verificationEmailSent: false,
+          authMode: 'cloudflare_d1',
+          mode,
+          d1Synced: true,
+          firestoreSynced: false,
+          message: successMessage,
+        },
+        201,
         corsOrigin
       );
     }
@@ -2124,7 +2325,7 @@ async function handleAdminCreateUser(
       if (lookup.ok === false) {
         return scopedErrorResponse(lookup.code, lookup.message, lookup.status, corsOrigin);
       }
-      if (lookup.uid === decoded.uid) {
+      if (lookup.uid === auth.staff.uid) {
         return scopedErrorResponse(
           'PERMISSION_DENIED',
           'You cannot overwrite your own active Super Admin record.',
@@ -2210,7 +2411,7 @@ async function handleAdminCreateUser(
       permissions: sanitizedPermissions,
       managerId: cleanManagerId,
       managerTitle: cleanManagerTitle,
-      creatorEmail: decoded.email,
+      creatorEmail: auth.staff.email,
       existingUserDoc,
     });
 
@@ -2242,18 +2443,37 @@ async function handleAdminCreateUser(
       status: cleanStatus,
     });
 
-    const successMessage =
-      targetRole === 'admin'
-        ? 'Admin successfully created'
-        : targetRole === 'manager'
-        ? 'Manager successfully created'
-        : targetRole === 'editor'
-        ? 'Editor successfully created'
-        : targetRole === 'moderator'
-        ? 'Moderator successfully created'
-        : targetRole === 'super_admin'
-        ? 'Super Admin successfully created'
-        : 'Staff user successfully created';
+    // Always mirror created user & PBKDF2 password hash into Cloudflare D1 for unified login resilience
+    let d1Synced = false;
+    if (env.DB) {
+      try {
+        await upsertAdminWithRbacD1({
+          db: env.DB,
+          uid: targetUid,
+          email: targetEmail,
+          username: cleanUsername || undefined,
+          name: cleanName,
+          displayName: cleanName,
+          phone: cleanPhone || undefined,
+          managerId: cleanManagerId || undefined,
+          managerTitle: cleanManagerTitle || undefined,
+          role: targetRole,
+          permissions: sanitizedPermissions,
+          status: cleanStatus,
+          creatorEmail: auth.staff.email,
+        });
+        if (mode === 'new_auth' && typeof body.password === 'string' && body.password.length >= 8) {
+          await setAdminPasswordD1({
+            db: env.DB,
+            targetUidOrEmail: targetUid,
+            newPassword: body.password,
+          });
+        }
+        d1Synced = true;
+      } catch {
+        d1Synced = false;
+      }
+    }
 
     return scopedJsonResponse(
       {
@@ -2273,8 +2493,9 @@ async function handleAdminCreateUser(
           : {}),
         emailVerified: emailVerifiedResult,
         verificationEmailSent: false,
-        authMode: 'admin_sdk',
+        authMode: d1Synced ? 'admin_sdk+d1' : 'admin_sdk',
         mode,
+        d1Synced,
         firestoreSynced: true,
         message: successMessage,
       },
@@ -2297,51 +2518,29 @@ async function handleAdminRollbackUser(
   corsOrigin: string | null
 ): Promise<Response> {
   try {
-    const authHeader = request.headers.get('authorization') || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      return scopedErrorResponse('UNAUTHORIZED', 'Missing Authorization Bearer token.', 401, corsOrigin);
-    }
-
-    const { projectId, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdTokenWorker(idToken, projectId);
-    } catch {
-      return scopedErrorResponse('UNAUTHORIZED', 'Invalid or expired Firebase ID token.', 401, corsOrigin);
-    }
-    if (!decoded.email || !decoded.emailVerified) {
-      return scopedErrorResponse(
-        'UNVERIFIED_ADMIN',
-        'Verified administrator token required.',
-        403,
-        corsOrigin
-      );
-    }
-
-    const authority = await verifyCallerStaffAuthorityWorker(
-      idToken,
-      decoded.email,
-      projectId,
-      firestoreDatabaseId,
-      decoded.uid
-    );
-    if (!authority.isSuperAdmin) {
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
+    if (!auth.staff.isSuperAdmin) {
       return scopedErrorResponse('PERMISSION_DENIED', 'Unauthorized rollback request.', 403, corsOrigin);
     }
 
     const body = (await request.json()) as { uid?: string };
     const targetUid = typeof body.uid === 'string' ? body.uid.trim() : '';
-    if (!targetUid || targetUid === decoded.uid) {
+    if (!targetUid || targetUid === auth.staff.uid) {
       return scopedErrorResponse('INVALID_REQUEST', 'Invalid rollback target UID.', 400, corsOrigin);
     }
 
+    if (env.DB) {
+      await deleteAdminD1({ db: env.DB, uidOrEmail: targetUid }).catch(() => undefined);
+    }
+
+    const { projectId } = getFirebaseRuntimeConfig(env);
     const saCheck = inspectSharedServiceAccountConfig(
       env.FIREBASE_SERVICE_ACCOUNT_JSON,
       SHARED_EXPECTED_FIREBASE_PROJECT_ID || projectId
     );
     if (!saCheck.ok) {
-      return scopedErrorResponse(saCheck.errorCode, saCheck.message, saCheck.status, corsOrigin);
+      return scopedJsonResponse({ success: true, ok: true, d1RolledBack: true }, 200, corsOrigin);
     }
 
     const adminToken = await getGoogleAdminAccessTokenWorker(saCheck.config);
@@ -2365,33 +2564,15 @@ async function handleAdminUpdateUserStatus(
   corsOrigin: string | null
 ): Promise<Response> {
   try {
-    const authHeader = request.headers.get('authorization') || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      return scopedErrorResponse('UNAUTHORIZED', 'Missing Authorization Bearer token.', 401, corsOrigin);
-    }
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
 
-    const { projectId, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdTokenWorker(idToken, projectId);
-    } catch {
-      return scopedErrorResponse('UNAUTHORIZED', 'Invalid or expired Firebase ID token.', 401, corsOrigin);
-    }
-    if (!decoded.email || !decoded.emailVerified) {
-      return scopedErrorResponse(
-        'UNVERIFIED_ADMIN',
-        'Verified administrator token required.',
-        403,
-        corsOrigin
-      );
-    }
-
+    const { projectId } = getFirebaseRuntimeConfig(env);
     const clientIp =
       request.headers.get('cf-connecting-ip')?.trim() ||
       request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
       'worker-ip';
-    const rateCheck = checkAdminRateLimit(`${clientIp}:${decoded.uid}`);
+    const rateCheck = checkAdminRateLimit(`${clientIp}:${auth.staff.uid}`);
     if (rateCheck.allowed === false) {
       return scopedErrorResponse(
         rateCheck.code,
@@ -2403,27 +2584,20 @@ async function handleAdminUpdateUserStatus(
       );
     }
 
-    const authority = await verifyCallerStaffAuthorityWorker(
-      idToken,
-      decoded.email,
-      projectId,
-      firestoreDatabaseId,
-      decoded.uid
-    );
-    if (!authority.allowed) {
-      return scopedErrorResponse('PERMISSION_DENIED', 'Insufficient privileges.', 403, corsOrigin);
-    }
-
     const body = (await request.json()) as {
       uid?: string;
       email?: string;
       role?: string;
       disabled?: boolean;
+      status?: 'active' | 'suspended' | 'disabled';
     };
     const cleanEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const cleanUid = typeof body.uid === 'string' ? body.uid.trim() : '';
 
-    if (PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail) || (cleanUid && cleanUid === decoded.uid)) {
+    if (
+      PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail) ||
+      (cleanUid && cleanUid === auth.staff.uid)
+    ) {
       return scopedErrorResponse(
         'PERMISSION_DENIED',
         'Protected Super Admin or current session cannot be disabled.',
@@ -2431,7 +2605,7 @@ async function handleAdminUpdateUserStatus(
         corsOrigin
       );
     }
-    if (!authority.isSuperAdmin && body.role !== 'manager') {
+    if (!auth.staff.isSuperAdmin && body.role !== 'manager') {
       return scopedErrorResponse(
         'PERMISSION_DENIED',
         'Only a Super Admin can modify non-manager accounts.',
@@ -2440,12 +2614,28 @@ async function handleAdminUpdateUserStatus(
       );
     }
 
+    const nextStatus: 'active' | 'suspended' | 'disabled' =
+      body.status === 'suspended' || body.status === 'disabled'
+        ? body.status
+        : body.disabled
+        ? 'disabled'
+        : 'active';
+
+    let d1Synced = false;
+    if (env.DB && (cleanUid || cleanEmail)) {
+      d1Synced = await updateAdminStatusD1({
+        db: env.DB,
+        uidOrEmail: cleanUid || cleanEmail,
+        status: nextStatus,
+      }).catch(() => false);
+    }
+
     const saCheck = inspectSharedServiceAccountConfig(
       env.FIREBASE_SERVICE_ACCOUNT_JSON,
       SHARED_EXPECTED_FIREBASE_PROJECT_ID || projectId
     );
-    if (!saCheck.ok || !cleanUid) {
-      return scopedJsonResponse({ success: true, ok: true, authSynced: false }, 200, corsOrigin);
+    if (!saCheck.ok || !cleanUid || cleanUid.startsWith('adm_')) {
+      return scopedJsonResponse({ success: true, ok: true, d1Synced, authSynced: false }, 200, corsOrigin);
     }
 
     const adminToken = await getGoogleAdminAccessTokenWorker(saCheck.config);
@@ -2461,15 +2651,15 @@ async function handleAdminUpdateUserStatus(
         },
         body: JSON.stringify({
           localId: cleanUid,
-          disableUser: Boolean(body.disabled),
+          disableUser: nextStatus !== 'active',
           ...(typeof body.role === 'string' && body.role
             ? {
                 customAttributes: JSON.stringify({
                   hrf_staff:
-                    !Boolean(body.disabled) &&
+                    nextStatus === 'active' &&
                     ['primary_super_admin', 'super_admin', 'admin', 'manager', 'editor'].includes(body.role),
                   role: body.role,
-                  staff_status: Boolean(body.disabled) ? 'disabled' : 'active',
+                  staff_status: nextStatus,
                 }),
               }
             : {}),
@@ -2479,6 +2669,10 @@ async function handleAdminUpdateUserStatus(
 
     if (!updateResp.ok) {
       const errJson = (await updateResp.json()) as { error?: { message?: string } };
+      const code = errJson.error?.message || 'AUTH_UPDATE_FAILED';
+      if (d1Synced && code.includes('USER_NOT_FOUND')) {
+        return scopedJsonResponse({ success: true, ok: true, d1Synced, authSynced: false }, 200, corsOrigin);
+      }
       return scopedErrorResponse(
         'AUTH_UPDATE_FAILED',
         errJson.error?.message || 'Failed to update Firebase Auth user status.',
@@ -2487,7 +2681,7 @@ async function handleAdminUpdateUserStatus(
       );
     }
 
-    return scopedJsonResponse({ success: true, ok: true, authSynced: true }, 200, corsOrigin);
+    return scopedJsonResponse({ success: true, ok: true, d1Synced, authSynced: true }, 200, corsOrigin);
   } catch {
     return scopedErrorResponse('INTERNAL_SERVER_ERROR', 'Failed to update user status.', 500, corsOrigin);
   }
@@ -2499,33 +2693,15 @@ async function handleAdminResetPassword(
   corsOrigin: string | null
 ): Promise<Response> {
   try {
-    const authHeader = request.headers.get('authorization') || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      return scopedErrorResponse('UNAUTHORIZED', 'Missing Authorization Bearer token.', 401, corsOrigin);
-    }
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
 
-    const { projectId, apiKey, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdTokenWorker(idToken, projectId);
-    } catch {
-      return scopedErrorResponse('UNAUTHORIZED', 'Invalid or expired Firebase ID token.', 401, corsOrigin);
-    }
-    if (!decoded.email || !decoded.emailVerified) {
-      return scopedErrorResponse(
-        'UNVERIFIED_ADMIN',
-        'Verified administrator token required.',
-        403,
-        corsOrigin
-      );
-    }
-
+    const { projectId, apiKey } = getFirebaseRuntimeConfig(env);
     const clientIp =
       request.headers.get('cf-connecting-ip')?.trim() ||
       request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
       'worker-ip';
-    const rateCheck = checkAdminRateLimit(`${clientIp}:${decoded.uid}`);
+    const rateCheck = checkAdminRateLimit(`${clientIp}:${auth.staff.uid}`);
     if (rateCheck.allowed === false) {
       return scopedErrorResponse(
         rateCheck.code,
@@ -2537,24 +2713,24 @@ async function handleAdminResetPassword(
       );
     }
 
-    const authority = await verifyCallerStaffAuthorityWorker(
-      idToken,
-      decoded.email,
-      projectId,
-      firestoreDatabaseId,
-      decoded.uid
-    );
-    if (!authority.isSuperAdmin) {
+    if (!auth.staff.isSuperAdmin) {
       return scopedErrorResponse(
         'PERMISSION_DENIED',
-        'Only a Super Admin can send user password resets.',
+        'Only a Super Admin can reset staff passwords.',
         403,
         corsOrigin
       );
     }
 
-    const body = (await request.json()) as { email?: string };
+    const body = (await request.json()) as {
+      email?: string;
+      uid?: string;
+      newPassword?: string;
+    };
     const cleanEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const cleanUid = typeof body.uid === 'string' ? body.uid.trim() : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       return scopedErrorResponse(
         'VALIDATION_ERROR',
@@ -2563,6 +2739,85 @@ async function handleAdminResetPassword(
         corsOrigin
       );
     }
+
+    // Direct password reset (works for both D1 and Firebase Auth users)
+    if (newPassword) {
+      if (newPassword.length < 8 || newPassword.length > 128) {
+        return scopedErrorResponse(
+          'WEAK_PASSWORD',
+          'Password must be between 8 and 128 characters.',
+          400,
+          corsOrigin
+        );
+      }
+
+      let d1Synced = false;
+      if (env.DB) {
+        const res = await setAdminPasswordD1({
+          db: env.DB,
+          targetUidOrEmail: cleanUid || cleanEmail,
+          newPassword,
+        });
+        d1Synced = res.ok;
+      }
+
+      let authSynced = false;
+      const saCheck = inspectSharedServiceAccountConfig(
+        env.FIREBASE_SERVICE_ACCOUNT_JSON,
+        SHARED_EXPECTED_FIREBASE_PROJECT_ID || projectId
+      );
+      if (saCheck.ok) {
+        try {
+          const adminToken = await getGoogleAdminAccessTokenWorker(saCheck.config);
+          let targetFbUid = cleanUid && !cleanUid.startsWith('adm_') ? cleanUid : '';
+          if (!targetFbUid) {
+            const lookup = await lookupFirebaseAuthUserByEmailWorker({
+              adminToken,
+              projectId: saCheck.config.project_id,
+              email: cleanEmail,
+            });
+            if (lookup.ok) targetFbUid = lookup.uid;
+          }
+          if (targetFbUid) {
+            const upd = await fetch(
+              `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+                saCheck.config.project_id
+              )}/accounts:update`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${adminToken}`,
+                },
+                body: JSON.stringify({
+                  localId: targetFbUid,
+                  password: newPassword,
+                }),
+              }
+            );
+            authSynced = upd.ok;
+          }
+        } catch {
+          authSynced = false;
+        }
+      }
+
+      if (!d1Synced && !authSynced) {
+        return scopedErrorResponse(
+          'USER_NOT_FOUND',
+          'Staff user password could not be updated in D1 or Firebase Auth.',
+          404,
+          corsOrigin
+        );
+      }
+
+      return scopedJsonResponse(
+        { success: true, ok: true, mode: 'direct_password_reset', d1Synced, authSynced, email: cleanEmail },
+        200,
+        corsOrigin
+      );
+    }
+
     if (!apiKey) {
       return scopedErrorResponse(
         'FIREBASE_CONFIG_MISSING',
@@ -2596,7 +2851,7 @@ async function handleAdminResetPassword(
   } catch {
     return scopedErrorResponse(
       'INTERNAL_SERVER_ERROR',
-      'Failed to send password reset email.',
+      'Failed to reset password.',
       500,
       corsOrigin
     );
@@ -2609,33 +2864,15 @@ async function handleAdminDeleteUser(
   corsOrigin: string | null
 ): Promise<Response> {
   try {
-    const authHeader = request.headers.get('authorization') || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      return scopedErrorResponse('UNAUTHORIZED', 'Missing Authorization Bearer token.', 401, corsOrigin);
-    }
+    const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+    if (auth.ok === false) return auth.response;
 
-    const { projectId, firestoreDatabaseId } = getFirebaseRuntimeConfig(env);
-    let decoded: VerifiedFirebaseToken;
-    try {
-      decoded = await verifyFirebaseIdTokenWorker(idToken, projectId);
-    } catch {
-      return scopedErrorResponse('UNAUTHORIZED', 'Invalid or expired Firebase ID token.', 401, corsOrigin);
-    }
-    if (!decoded.email || !decoded.emailVerified) {
-      return scopedErrorResponse(
-        'UNVERIFIED_ADMIN',
-        'Verified administrator token required.',
-        403,
-        corsOrigin
-      );
-    }
-
+    const { projectId } = getFirebaseRuntimeConfig(env);
     const clientIp =
       request.headers.get('cf-connecting-ip')?.trim() ||
       request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
       'worker-ip';
-    const rateCheck = checkAdminRateLimit(`${clientIp}:${decoded.uid}`);
+    const rateCheck = checkAdminRateLimit(`${clientIp}:${auth.staff.uid}`);
     if (rateCheck.allowed === false) {
       return scopedErrorResponse(
         rateCheck.code,
@@ -2647,14 +2884,7 @@ async function handleAdminDeleteUser(
       );
     }
 
-    const authority = await verifyCallerStaffAuthorityWorker(
-      idToken,
-      decoded.email,
-      projectId,
-      firestoreDatabaseId,
-      decoded.uid
-    );
-    if (!authority.isSuperAdmin) {
+    if (!auth.staff.isSuperAdmin) {
       return scopedErrorResponse(
         'PERMISSION_DENIED',
         'Only a Super Admin can delete user accounts.',
@@ -2667,7 +2897,7 @@ async function handleAdminDeleteUser(
     const cleanEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const cleanUid = typeof body.uid === 'string' ? body.uid.trim() : '';
 
-    if (PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail) || (cleanUid && cleanUid === decoded.uid)) {
+    if (PROTECTED_SUPER_ADMIN_EMAILS.has(cleanEmail) || (cleanUid && cleanUid === auth.staff.uid)) {
       return scopedErrorResponse(
         'PERMISSION_DENIED',
         'Protected Super Admin or current account cannot be deleted.',
@@ -2676,12 +2906,21 @@ async function handleAdminDeleteUser(
       );
     }
 
+    let d1Deleted = false;
+    if (env.DB && (cleanUid || cleanEmail)) {
+      const delD1 = await deleteAdminD1({
+        db: env.DB,
+        uidOrEmail: cleanUid || cleanEmail,
+      });
+      d1Deleted = delD1.deleted;
+    }
+
     const saCheck = inspectSharedServiceAccountConfig(
       env.FIREBASE_SERVICE_ACCOUNT_JSON,
       SHARED_EXPECTED_FIREBASE_PROJECT_ID || projectId
     );
-    if (!saCheck.ok || !cleanUid) {
-      return scopedJsonResponse({ success: true, ok: true, authDeleted: false }, 200, corsOrigin);
+    if (!saCheck.ok || !cleanUid || cleanUid.startsWith('adm_')) {
+      return scopedJsonResponse({ success: true, ok: true, d1Deleted, authDeleted: false }, 200, corsOrigin);
     }
 
     const adminToken = await getGoogleAdminAccessTokenWorker(saCheck.config);
@@ -2712,9 +2951,9 @@ async function handleAdminDeleteUser(
       }
     }
 
-    return scopedJsonResponse({ success: true, ok: true, authDeleted: true }, 200, corsOrigin);
+    return scopedJsonResponse({ success: true, ok: true, d1Deleted, authDeleted: true }, 200, corsOrigin);
   } catch {
-    return scopedErrorResponse('INTERNAL_SERVER_ERROR', 'Failed to delete Firebase Auth user.', 500, corsOrigin);
+    return scopedErrorResponse('INTERNAL_SERVER_ERROR', 'Failed to delete user.', 500, corsOrigin);
   }
 }
 
@@ -3463,7 +3702,7 @@ async function authenticateR2StoreAdminWorker(
   | { ok: true; staff: R2StoreStaffVerificationResult }
   | { ok: false; response: Response }
 > {
-  // 1. Cloudflare D1 HttpOnly session cookie (primary when D1 + SESSION_SECRET are active)
+  // 1. Cloudflare D1 HttpOnly session cookie (with Origin/Sec-Fetch-Site CSRF guard on mutations)
   if (env.DB && env.SESSION_SECRET) {
     try {
       const d1Session = await authenticateSessionCookieD1({
@@ -3472,6 +3711,39 @@ async function authenticateR2StoreAdminWorker(
         sessionSecret: env.SESSION_SECRET,
       });
       if (d1Session) {
+        const isMutation = ['POST', 'PATCH', 'PUT', 'DELETE'].includes(request.method);
+        const reqOrigin = request.headers.get('origin');
+        const fetchSite = request.headers.get('sec-fetch-site');
+        if (isMutation) {
+          if (reqOrigin) {
+            const allowedOrigin = resolveAllowedApiCorsOrigin(
+              reqOrigin,
+              new URL(request.url).origin,
+              env.APP_URL
+            );
+            if (!allowedOrigin) {
+              return {
+                ok: false,
+                response: scopedErrorResponse(
+                  'CSRF_ORIGIN_DENIED',
+                  'Untrusted cross-origin request rejected.',
+                  403,
+                  corsOrigin
+                ),
+              };
+            }
+          } else if (fetchSite === 'cross-site') {
+            return {
+              ok: false,
+              response: scopedErrorResponse(
+                'CSRF_SITE_DENIED',
+                'Cross-site cookie mutation rejected.',
+                403,
+                corsOrigin
+              ),
+            };
+          }
+        }
         return {
           ok: true,
           staff: {
@@ -4257,12 +4529,21 @@ async function handleD1RestRoutesWorker(
   if (path === '/api/auth/me' && method === 'GET') {
     const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
     if (auth.ok === false) return auth.response;
+    const extraInfo =
+      env.DB
+        ? await getActiveStaffFromD1(env.DB, {
+            uid: auth.staff.uid,
+            email: auth.staff.email,
+          }).catch(() => null)
+        : null;
     return scopedJsonResponse(
       {
         ok: true,
         user: {
           uid: auth.staff.uid,
           email: auth.staff.email,
+          username: extraInfo?.username || '',
+          displayName: extraInfo?.displayName || auth.staff.email,
           role: auth.staff.role,
           permissions: auth.staff.permissions,
           isSuperAdmin: auth.staff.isSuperAdmin,
@@ -4592,8 +4873,16 @@ async function handleD1RestRoutesWorker(
       if (!customerName || !phone || !message) {
         return scopedErrorResponse('VALIDATION_ERROR', 'Name, phone, and message are required.', 400, corsOrigin);
       }
-      const id = `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const referenceCode = `HRF-CMP-${Math.floor(100000 + Math.random() * 900000)}`;
+      const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+      const id =
+        requestedId && isValidD1RecordId(requestedId)
+          ? requestedId
+          : `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const rawRef = typeof body.referenceCode === 'string' ? body.referenceCode.trim() : '';
+      const referenceCode =
+        rawRef && /^[A-Z0-9-]{4,32}$/.test(rawRef)
+          ? rawRef
+          : `HRF-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
       await createComplaintD1(env.DB!, {
         id,
         referenceCode,
@@ -4601,8 +4890,8 @@ async function handleD1RestRoutesWorker(
         phone,
         email: String(body.email || '').trim(),
         category: String(body.category || 'General'),
-        showroomId: String(body.showroomId || ''),
-        showroomName: String(body.showroomName || ''),
+        showroomId: String(body.showroomId || 'general'),
+        showroomName: String(body.showroomName || 'General'),
         message,
         attachmentImage: String(body.attachmentImage || ''),
       });
@@ -4610,19 +4899,69 @@ async function handleD1RestRoutesWorker(
     }
   }
   const cmpMatch = path.match(/^\/api\/complaints\/([a-zA-Z0-9_-]{1,128})$/);
-  if (cmpMatch && method === 'PATCH') {
-    const missing = requireD1();
-    if (missing) return missing;
-    const auth = await requirePerm('complaints_manage');
-    if (auth.ok === false) return auth.response;
-    const body = (await request.json().catch(() => ({}))) as {
-      status?: string;
-      priority?: string;
-      adminNote?: string;
-    };
-    const updated = await updateComplaintD1(env.DB!, cmpMatch[1], body);
-    if (!updated) return scopedErrorResponse('NOT_FOUND', 'Complaint not found.', 404, corsOrigin);
-    return scopedJsonResponse({ ok: true, id: cmpMatch[1] }, 200, corsOrigin);
+  if (cmpMatch) {
+    const complaintId = cmpMatch[1];
+    if (method === 'PATCH') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await requirePerm('complaints_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as {
+        status?: string;
+        priority?: string;
+        adminNote?: string;
+        complaint?: Record<string, unknown>;
+      };
+      const fb = body.complaint && typeof body.complaint === 'object' ? body.complaint : undefined;
+      const updated = await updateComplaintD1(env.DB!, complaintId, {
+        status: typeof body.status === 'string' ? body.status : undefined,
+        priority: typeof body.priority === 'string' ? body.priority : undefined,
+        adminNote: typeof body.adminNote === 'string' ? body.adminNote : undefined,
+        fallbackComplaint: fb
+          ? {
+              referenceCode: typeof fb.referenceCode === 'string' ? fb.referenceCode : undefined,
+              customerName: typeof fb.customerName === 'string' ? fb.customerName : undefined,
+              phone: typeof fb.phone === 'string' ? fb.phone : undefined,
+              email: typeof fb.email === 'string' ? fb.email : undefined,
+              category: typeof fb.category === 'string' ? fb.category : undefined,
+              showroomId: typeof fb.showroomId === 'string' ? fb.showroomId : undefined,
+              showroomName: typeof fb.showroomName === 'string' ? fb.showroomName : undefined,
+              message: typeof fb.message === 'string' ? fb.message : undefined,
+              attachmentImage:
+                typeof fb.attachmentImage === 'string' ? fb.attachmentImage : undefined,
+              createdAt: typeof fb.createdAt === 'string' ? fb.createdAt : undefined,
+            }
+          : undefined,
+      });
+      if (!updated) return scopedErrorResponse('NOT_FOUND', 'Complaint not found.', 404, corsOrigin);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'update',
+        module: 'complaints',
+        recordId: complaintId,
+        details: {
+          status: body.status,
+          priority: body.priority,
+        },
+      });
+      return scopedJsonResponse({ ok: true, id: complaintId }, 200, corsOrigin);
+    }
+    if (method === 'DELETE') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await requirePerm(undefined, true);
+      if (auth.ok === false) return auth.response;
+      await deleteComplaintD1(env.DB!, complaintId);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'delete',
+        module: 'complaints',
+        recordId: complaintId,
+      });
+      return scopedJsonResponse({ ok: true, deletedId: complaintId }, 200, corsOrigin);
+    }
   }
 
   if (path === '/api/contact' && method === 'POST') {
@@ -4652,8 +4991,8 @@ async function handleD1RestRoutesWorker(
       phone: phone || 'N/A',
       email: String(body.email || '').trim(),
       category: 'Contact Inquiry',
-      showroomId: '',
-      showroomName: '',
+      showroomId: 'general',
+      showroomName: 'General',
       message,
     });
     return scopedJsonResponse({ ok: true, id, referenceCode }, 201, corsOrigin);
@@ -4664,9 +5003,24 @@ async function handleD1RestRoutesWorker(
     const missing = requireD1();
     if (missing) return missing;
     if (method === 'GET') {
-      const auth = await requirePerm('admin_manage', false);
+      const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
       if (auth.ok === false) return auth.response;
-      const items = await queryAdminsD1(env.DB!);
+      if (
+        !auth.staff.isSuperAdmin &&
+        !hasD1Permission(auth.staff, 'admin_manage') &&
+        !hasD1Permission(auth.staff, 'manager_manage')
+      ) {
+        return scopedErrorResponse(
+          'PERMISSION_DENIED',
+          'Insufficient administrative permission.',
+          403,
+          corsOrigin
+        );
+      }
+      const allItems = await queryAdminsD1(env.DB!);
+      const items = auth.staff.isSuperAdmin || hasD1Permission(auth.staff, 'admin_manage')
+        ? allItems
+        : allItems.filter((item) => item.role === 'manager' || item.email === auth.staff.email);
       return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
     }
     if (method === 'POST') {
@@ -4679,6 +5033,8 @@ async function handleD1RestRoutesWorker(
         name?: string;
         displayName?: string;
         phone?: string;
+        managerId?: string;
+        managerTitle?: string;
         role?: StaffRole;
         permissions?: string[];
         status?: 'active' | 'suspended' | 'disabled';
@@ -4700,17 +5056,31 @@ async function handleD1RestRoutesWorker(
           );
         }
       }
-      const uid = String(body.uid || `adm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).trim();
+      const cleanUsername = String(body.username || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '')
+        .slice(0, 64);
+      if (cleanUsername === 'mahmud') {
+        return scopedErrorResponse('VALIDATION_ERROR', 'Username "mahmud" is reserved.', 400, corsOrigin);
+      }
+      const uid = String(
+        body.uid || `adm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      ).trim();
       await upsertAdminWithRbacD1({
         db: env.DB!,
         uid,
         email: cleanEmail,
-        username: body.username,
+        username: cleanUsername || undefined,
         name: body.name,
         displayName: String(body.displayName || body.name || cleanEmail),
         phone: body.phone,
+        managerId: body.managerId,
+        managerTitle: body.managerTitle,
         role,
-        permissions: Array.isArray(body.permissions) ? body.permissions : DEFAULT_ROLE_PERMISSIONS[role] || [],
+        permissions: Array.isArray(body.permissions)
+          ? body.permissions
+          : DEFAULT_ROLE_PERMISSIONS[role] || [],
         status: body.status === 'suspended' || body.status === 'disabled' ? body.status : 'active',
         creatorEmail: auth.staff.email,
       });
@@ -4721,33 +5091,235 @@ async function handleD1RestRoutesWorker(
     }
   }
 
-  const adminMatch = path.match(/^\/api\/admins\/([a-zA-Z0-9_.@-]{1,160})$/);
-  if (adminMatch && method === 'PATCH') {
-    const missing = requireD1();
-    if (missing) return missing;
-    const auth = await requirePerm(undefined, true);
-    if (auth.ok === false) return auth.response;
+  const adminMatch = path.match(/^\/api\/admins\/([a-zA-Z0-9_.@%+-]{1,200})$/);
+  if (adminMatch) {
     const targetId = decodeURIComponent(adminMatch[1]);
-    if (PROTECTED_SUPER_ADMIN_EMAILS.has(targetId.toLowerCase()) || targetId === auth.staff.uid) {
-      return scopedErrorResponse(
-        'PERMISSION_DENIED',
-        'Protected Super Admin or self cannot be disabled or demoted.',
-        403,
-        corsOrigin
+    if (method === 'PATCH') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
+      if (auth.ok === false) return auth.response;
+
+      const body = (await request.json().catch(() => ({}))) as {
+        uid?: string;
+        email?: string;
+        username?: string;
+        name?: string;
+        displayName?: string;
+        phone?: string;
+        managerId?: string;
+        managerTitle?: string;
+        role?: StaffRole;
+        permissions?: string[];
+        status?: 'active' | 'suspended' | 'disabled';
+        newPassword?: string;
+      };
+
+      const targetEmailLower = (body.email || (targetId.includes('@') ? targetId : '')).trim().toLowerCase();
+      if (
+        PROTECTED_SUPER_ADMIN_EMAILS.has(targetId.toLowerCase()) ||
+        PROTECTED_SUPER_ADMIN_EMAILS.has(targetEmailLower) ||
+        targetId === auth.staff.uid ||
+        (targetEmailLower && targetEmailLower === auth.staff.email.toLowerCase())
+      ) {
+        return scopedErrorResponse(
+          'PERMISSION_DENIED',
+          'Protected Super Admin or current self account cannot be modified here.',
+          403,
+          corsOrigin
+        );
+      }
+
+      const existingAdmins = await queryAdminsD1(env.DB!);
+      const existing = existingAdmins.find(
+        (a) =>
+          String(a.uid || '') === targetId ||
+          String(a.email || '').toLowerCase() === targetId.toLowerCase() ||
+          (targetEmailLower && String(a.email || '').toLowerCase() === targetEmailLower)
       );
+
+      const nextRole = (body.role || existing?.role || 'admin') as StaffRole;
+      if (!auth.staff.isSuperAdmin && !(hasD1Permission(auth.staff, 'manager_manage') && nextRole === 'manager')) {
+        return scopedErrorResponse(
+          'PERMISSION_DENIED',
+          'Only a Super Admin can modify non-manager accounts.',
+          403,
+          corsOrigin
+        );
+      }
+
+      if (
+        (nextRole === 'super_admin' || nextRole === 'primary_super_admin') &&
+        !auth.staff.isPrimarySuperAdmin
+      ) {
+        return scopedErrorResponse(
+          'PERMISSION_DENIED',
+          'Only Primary Super Admin can assign Super Admin role.',
+          403,
+          corsOrigin
+        );
+      }
+
+      const nextStatus: 'active' | 'suspended' | 'disabled' =
+        body.status === 'suspended' || body.status === 'disabled'
+          ? body.status
+          : body.status === 'active'
+          ? 'active'
+          : (String(existing?.status || 'active') as 'active' | 'suspended' | 'disabled');
+
+      // Status-only quick toggle when no profile/role edit fields are supplied
+      const hasProfileEdit =
+        body.email !== undefined ||
+        body.name !== undefined ||
+        body.displayName !== undefined ||
+        body.role !== undefined ||
+        body.permissions !== undefined ||
+        body.username !== undefined ||
+        body.phone !== undefined ||
+        body.managerId !== undefined ||
+        body.managerTitle !== undefined;
+
+      if (!hasProfileEdit) {
+        const updated = await updateAdminStatusD1({
+          db: env.DB!,
+          uidOrEmail: targetId,
+          status: nextStatus,
+        });
+        if (!updated) return scopedErrorResponse('NOT_FOUND', 'Admin record not found.', 404, corsOrigin);
+      } else {
+        const resolvedEmail = (
+          body.email ||
+          String(existing?.email || (targetId.includes('@') ? targetId : ''))
+        )
+          .trim()
+          .toLowerCase();
+        if (!resolvedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolvedEmail)) {
+          return scopedErrorResponse('INVALID_EMAIL', 'Valid email address is required.', 400, corsOrigin);
+        }
+        const resolvedUid = String(body.uid || existing?.uid || (!targetId.includes('@') ? targetId : `adm_${Date.now()}`)).trim();
+        const cleanUsername =
+          body.username !== undefined
+            ? String(body.username)
+                .trim()
+                .toLowerCase()
+                .replace(/[^a-z0-9_-]/g, '')
+                .slice(0, 64)
+            : String(existing?.username || '').trim().toLowerCase();
+        if (cleanUsername === 'mahmud') {
+          return scopedErrorResponse('VALIDATION_ERROR', 'Username "mahmud" is reserved.', 400, corsOrigin);
+        }
+
+        const collision = await adminIdentityExistsD1(env.DB!, {
+          username: cleanUsername || undefined,
+          managerId: nextRole === 'manager' ? String(body.managerId ?? existing?.managerId ?? '') : undefined,
+          excludeUid: resolvedUid,
+          excludeEmail: resolvedEmail,
+        });
+        if (collision.usernameExists) {
+          return scopedErrorResponse(
+            'USERNAME_EXISTS',
+            `Username "@${cleanUsername}" is already in use.`,
+            409,
+            corsOrigin
+          );
+        }
+        if (collision.managerIdExists) {
+          return scopedErrorResponse(
+            'MANAGER_ID_EXISTS',
+            'Manager ID is already assigned.',
+            409,
+            corsOrigin
+          );
+        }
+
+        const validPermSet = new Set<string>(VALID_PERMISSIONS);
+        const permissions = Array.isArray(body.permissions)
+          ? body.permissions.filter((p): p is string => typeof p === 'string' && validPermSet.has(p))
+          : Array.isArray(existing?.permissions)
+          ? (existing.permissions as string[])
+          : DEFAULT_ROLE_PERMISSIONS[nextRole] || [];
+        const displayName = String(
+          body.displayName ?? body.name ?? existing?.displayName ?? existing?.name ?? resolvedEmail
+        ).trim();
+
+        await upsertAdminWithRbacD1({
+          db: env.DB!,
+          uid: resolvedUid,
+          email: resolvedEmail,
+          username: cleanUsername || undefined,
+          name: String(body.name ?? displayName).trim(),
+          displayName: displayName || resolvedEmail,
+          phone: String(body.phone ?? existing?.phone ?? '').trim(),
+          managerId:
+            nextRole === 'manager'
+              ? String(body.managerId ?? existing?.managerId ?? generateManagerId()).trim().toUpperCase()
+              : '',
+          managerTitle:
+            nextRole === 'manager'
+              ? String(body.managerTitle ?? existing?.managerTitle ?? 'Store Manager').trim()
+              : '',
+          role: nextRole,
+          permissions:
+            nextRole === 'super_admin' || nextRole === 'primary_super_admin'
+              ? [...VALID_PERMISSIONS]
+              : Array.from(new Set(permissions)),
+          status: nextStatus,
+          creatorEmail: auth.staff.email,
+        });
+        if (nextStatus !== 'active') {
+          await updateAdminStatusD1({ db: env.DB!, uidOrEmail: resolvedUid, status: nextStatus });
+        }
+      }
+
+      if (typeof body.newPassword === 'string' && body.newPassword.length >= 8) {
+        await setAdminPasswordD1({
+          db: env.DB!,
+          targetUidOrEmail: targetId,
+          newPassword: body.newPassword,
+        });
+      }
+
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'update',
+        module: 'admins',
+        recordId: targetId,
+        details: { status: nextStatus, role: nextRole },
+      });
+
+      return scopedJsonResponse({ ok: true, id: targetId, status: nextStatus }, 200, corsOrigin);
     }
-    const body = (await request.json().catch(() => ({}))) as {
-      status?: 'active' | 'suspended' | 'disabled';
-    };
-    const nextStatus =
-      body.status === 'suspended' || body.status === 'disabled' ? body.status : 'active';
-    const updated = await updateAdminStatusD1({
-      db: env.DB!,
-      uidOrEmail: targetId,
-      status: nextStatus,
-    });
-    if (!updated) return scopedErrorResponse('NOT_FOUND', 'Admin record not found.', 404, corsOrigin);
-    return scopedJsonResponse({ ok: true, id: targetId, status: nextStatus }, 200, corsOrigin);
+
+    if (method === 'DELETE') {
+      const missing = requireD1();
+      if (missing) return missing;
+      const auth = await requirePerm(undefined, true);
+      if (auth.ok === false) return auth.response;
+
+      if (
+        PROTECTED_SUPER_ADMIN_EMAILS.has(targetId.toLowerCase()) ||
+        targetId === auth.staff.uid ||
+        targetId.toLowerCase() === auth.staff.email.toLowerCase()
+      ) {
+        return scopedErrorResponse(
+          'PERMISSION_DENIED',
+          'Protected Super Admin or current account cannot be deleted.',
+          403,
+          corsOrigin
+        );
+      }
+
+      const del = await deleteAdminD1({ db: env.DB!, uidOrEmail: targetId });
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'delete',
+        module: 'admins',
+        recordId: del.uid || targetId,
+      });
+      return scopedJsonResponse({ ok: true, deleted: del.deleted, id: targetId }, 200, corsOrigin);
+    }
   }
 
   return null;

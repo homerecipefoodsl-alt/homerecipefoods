@@ -38,7 +38,7 @@ import {
 } from '../../lib/adminDb';
 import { resolveAssetUrl } from '../../lib/assets';
 import { getDynamicEnglishDate } from '../../lib/bilingual';
-import { db, requireDb } from '../../lib/firebase';
+import { auth, db, requireDb } from '../../lib/firebase';
 import {
   isForbiddenInlineImageUrl,
   uploadCatalogImageToStorage,
@@ -47,9 +47,14 @@ import {
 import {
   r2DeleteStoreItem,
   r2UpsertStoreItems,
+  serializeRecordForR2,
   tryFirestoreMirror,
 } from '../../lib/r2Store';
 import { getDynamicBengaliDate } from '../../lib/utils';
+import {
+  deleteComplaintInWorker,
+  updateComplaintInWorker,
+} from '../../lib/workerApi';
 import type {
   AiKnowledgeEntry,
   ChatMessage,
@@ -526,66 +531,92 @@ export function AdminComplaintsPanel({
       if (!isValidFirestoreId(selected.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'অবৈধ অভিযোগ আইডি।');
       }
-      const firestore = requireDb();
-      const complaintRef = doc(firestore, 'complaints', selected.id);
-      const existingSnap = await fetchDocFromServer(complaintRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          'সংশ্লিষ্ট অভিযোগ ডকুমেন্টটি Firestore-এ আর পাওয়া যায়নি। রিফ্রেশ করে আবার চেষ্টা করুন।'
-        );
-      }
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      if (existingData.status === 'Closed' && !isSuperAdmin) {
+      if (selected.status === 'Closed' && !isSuperAdmin) {
         throw new AdminAuthError(
           'rbac/missing-permission',
           'Closed অভিযোগ শুধুমাত্র Super Admin পরিবর্তন বা পুনরায় ওপেন করতে পারবেন।'
         );
       }
+
       const trimmedNote = adminNote.trim().slice(0, 2000);
-      const updatePayload: Record<string, unknown> = {
-        status: statusVal,
-        priority: priorityVal,
-        adminNote: trimmedNote,
-        updatedAt: serverTimestamp(),
-      };
-      if (typeof existingData.id !== 'string' || !isValidFirestoreId(existingData.id)) {
-        updatePayload.id = selected.id;
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+
+      // 1. Primary Update in Cloudflare D1 (auto-ingests legacy Firestore record if missing from D1)
+      const fallbackSnapshot = serializeRecordForR2({
+        ...selected,
+        id: selected.id,
+        referenceCode: selected.referenceCode,
+      }) as Record<string, unknown>;
+
+      await updateComplaintInWorker(
+        selected.id,
+        {
+          status: statusVal,
+          priority: priorityVal,
+          adminNote: trimmedNote,
+          complaint: fallbackSnapshot,
+        },
+        idToken
+      );
+
+      // 2. Non-blocking best-effort Firestore mirror
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        void tryFirestoreMirror(`complaints/${selected.id}`, async () => {
+          const complaintRef = doc(firestore, 'complaints', selected.id);
+          const existingSnap = await fetchDocFromServer(complaintRef).catch(() => null);
+          if (!existingSnap || !existingSnap.exists()) return;
+          const existingData = existingSnap.data() as Record<string, unknown>;
+          const updatePayload: Record<string, unknown> = {
+            status: statusVal,
+            priority: priorityVal,
+            adminNote: trimmedNote,
+            updatedAt: serverTimestamp(),
+          };
+          if (typeof existingData.id !== 'string' || !isValidFirestoreId(existingData.id)) {
+            updatePayload.id = selected.id;
+          }
+          if (
+            typeof existingData.referenceCode !== 'string' ||
+            !/^[A-Z0-9]{2,10}-[A-Z0-9-]+$/.test(existingData.referenceCode)
+          ) {
+            updatePayload.referenceCode = (
+              selected.referenceCode &&
+              /^[A-Z0-9]{2,10}-[A-Z0-9-]+$/.test(selected.referenceCode)
+                ? selected.referenceCode
+                : `HRF-${selected.id.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16) || 'CMP'}`
+            ).slice(0, 32);
+          }
+          if (typeof existingData.email !== 'string') {
+            updatePayload.email = String(selected.email || '').slice(0, 254);
+          }
+          if (
+            typeof existingData.showroomId !== 'string' ||
+            existingData.showroomId.trim().length < 1
+          ) {
+            updatePayload.showroomId = (selected.showroomId || 'general').slice(0, 128);
+          }
+          if (
+            typeof existingData.showroomName !== 'string' ||
+            existingData.showroomName.trim().length < 1
+          ) {
+            updatePayload.showroomName = (selected.showroomName || 'General').slice(0, 140);
+          }
+          if (typeof existingData.attachmentImage !== 'string') {
+            updatePayload.attachmentImage = '';
+          }
+          if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
+            updatePayload.createdAt = serverTimestamp();
+          }
+          for (const key of Object.keys(existingData)) {
+            if (!ALLOWED_COMPLAINT_KEYS.has(key)) {
+              updatePayload[key] = deleteField();
+            }
+          }
+          await updateDoc(complaintRef, updatePayload);
+        });
       }
-      if (
-        typeof existingData.referenceCode !== 'string' ||
-        !/^[A-Z0-9]{2,10}-[A-Z0-9-]+$/.test(existingData.referenceCode)
-      ) {
-        updatePayload.referenceCode = (
-          selected.referenceCode && /^[A-Z0-9]{2,10}-[A-Z0-9-]+$/.test(selected.referenceCode)
-            ? selected.referenceCode
-            : `HRF-${selected.id.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16) || 'CMP'}`
-        ).slice(0, 32);
-      }
-      if (typeof existingData.email !== 'string') {
-        updatePayload.email = String(selected.email || '').slice(0, 254);
-      }
-      if (typeof existingData.showroomId !== 'string' || existingData.showroomId.trim().length < 1) {
-        updatePayload.showroomId = (selected.showroomId || 'general').slice(0, 128);
-      }
-      if (
-        typeof existingData.showroomName !== 'string' ||
-        existingData.showroomName.trim().length < 1
-      ) {
-        updatePayload.showroomName = (selected.showroomName || 'General').slice(0, 140);
-      }
-      if (typeof existingData.attachmentImage !== 'string') {
-        updatePayload.attachmentImage = '';
-      }
-      if (!hasValidFirestoreTimestamp(existingData.createdAt)) {
-        updatePayload.createdAt = serverTimestamp();
-      }
-      for (const key of Object.keys(existingData)) {
-        if (!ALLOWED_COMPLAINT_KEYS.has(key)) {
-          updatePayload[key] = deleteField();
-        }
-      }
-      await updateDoc(complaintRef, updatePayload);
+
       await logAdminActivity(
         'update_complaint',
         'complaints',
@@ -603,6 +634,9 @@ export function AdminComplaintsPanel({
         type: 'ok',
         text: `Updated ${selected.referenceCode} to ${statusVal} (${priorityVal}).`,
       });
+      if (onRefresh) {
+        void onRefresh();
+      }
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -633,16 +667,21 @@ export function AdminComplaintsPanel({
       if (!isValidFirestoreId(complaint.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'অবৈধ অভিযোগ আইডি।');
       }
-      const firestore = requireDb();
-      const complaintRef = doc(firestore, 'complaints', complaint.id);
-      const existingSnap = await fetchDocFromServer(complaintRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          'সংশ্লিষ্ট অভিযোগ ডকুমেন্টটি Firestore-এ আর পাওয়া যায়নি।'
-        );
+
+      const idToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+      await deleteComplaintInWorker(complaint.id, idToken);
+
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        void tryFirestoreMirror(`complaints/${complaint.id}/delete`, async () => {
+          const complaintRef = doc(firestore, 'complaints', complaint.id);
+          const existingSnap = await fetchDocFromServer(complaintRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            await deleteDoc(complaintRef);
+          }
+        });
       }
-      await deleteDoc(complaintRef);
+
       await logAdminActivity(
         'delete_complaint',
         'complaints',
@@ -658,6 +697,9 @@ export function AdminComplaintsPanel({
         type: 'ok',
         text: `Deleted complaint ${complaint.referenceCode}.`,
       });
+      if (onRefresh) {
+        void onRefresh();
+      }
     } catch (err) {
       setFeedback({
         type: 'err',

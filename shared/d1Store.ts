@@ -1179,28 +1179,178 @@ export async function queryAdminsD1(db: D1DatabaseLike): Promise<Record<string, 
   // Never select password_hash, password_salt, or reset_token_hash
   const res = await db
     .prepare(
-      'SELECT uid, email, username, name, display_name, phone, manager_id, manager_title, role, permissions_json, active, is_active, status, created_by, created_at, updated_at, last_login_at FROM admins ORDER BY created_at ASC'
+      'SELECT uid, email, username, name, display_name, phone, manager_id, manager_title, role, permissions_json, active, is_active, status, CASE WHEN length(trim(password_hash)) > 0 THEN 1 ELSE 0 END AS password_configured, created_by, created_at, updated_at, last_login_at FROM admins ORDER BY created_at ASC'
     )
     .all();
-  return (res.results || []).map((row) => ({
-    uid: String(row.uid || ''),
-    email: String(row.email || ''),
-    username: String(row.username || ''),
-    name: String(row.name || ''),
-    display_name: String(row.display_name || ''),
-    phone: String(row.phone || ''),
-    manager_id: String(row.manager_id || ''),
-    manager_title: String(row.manager_title || ''),
-    role: String(row.role || 'admin'),
-    permissions: safeJsonParse<string[]>(row.permissions_json, []),
-    active: asBool(row.active, true),
-    isActive: asBool(row.is_active, true),
-    status: String(row.status || 'active'),
-    created_by: String(row.created_by || ''),
-    created_at: String(row.created_at || ''),
-    updated_at: String(row.updated_at || ''),
-    last_login_at: String(row.last_login_at || ''),
-  }));
+
+  const mapped = (res.results || []).map((row) => {
+    const uid = String(row.uid || '');
+    const email = String(row.email || '').trim().toLowerCase();
+    const displayName = String(row.display_name || row.name || email);
+    const managerId = String(row.manager_id || '');
+    const managerTitle = String(row.manager_title || '');
+    const permissions = safeJsonParse<string[]>(row.permissions_json, []);
+    const createdBy = String(row.created_by || '');
+    const createdAt = String(row.created_at || '');
+    const updatedAt = String(row.updated_at || '');
+    const lastLoginAt = String(row.last_login_at || '');
+    return {
+      id: email || uid,
+      uid,
+      email,
+      username: String(row.username || ''),
+      name: String(row.name || displayName),
+      displayName,
+      display_name: displayName,
+      phone: String(row.phone || ''),
+      managerId,
+      manager_id: managerId,
+      managerTitle,
+      manager_title: managerTitle,
+      role: String(row.role || 'admin'),
+      permissions,
+      active: asBool(row.active, true),
+      isActive: asBool(row.is_active, true),
+      status: String(row.status || 'active'),
+      passwordConfigured: asBool(row.password_configured, false),
+      createdBy,
+      created_by: createdBy,
+      addedByEmail: createdBy,
+      createdAt,
+      created_at: createdAt,
+      updatedAt,
+      updated_at: updatedAt,
+      lastLoginAt,
+      last_login_at: lastLoginAt,
+    };
+  });
+
+  // Merge any legacy rbac_roles rows that do not yet have a corresponding admins row
+  const seenEmails = new Set(mapped.map((m) => String(m.email).toLowerCase()).filter(Boolean));
+  const rbacRes = await db
+    .prepare(
+      'SELECT email, uid, username, name, display_name, phone, manager_id, manager_title, role, permissions_json, status, added_by_email, created_by, created_at, updated_at, last_login_at FROM rbac_roles ORDER BY created_at ASC'
+    )
+    .all()
+    .catch(() => ({ results: [] as Record<string, unknown>[] }));
+
+  for (const row of rbacRes.results || []) {
+    const email = String(row.email || '').trim().toLowerCase();
+    if (!email || seenEmails.has(email)) continue;
+    seenEmails.add(email);
+    const uid = String(row.uid || email);
+    const displayName = String(row.display_name || row.name || email);
+    const managerId = String(row.manager_id || '');
+    const managerTitle = String(row.manager_title || '');
+    const createdBy = String(row.created_by || row.added_by_email || '');
+    const status = String(row.status || 'active');
+    const isActive = status === 'active';
+    mapped.push({
+      id: email,
+      uid,
+      email,
+      username: String(row.username || ''),
+      name: String(row.name || displayName),
+      displayName,
+      display_name: displayName,
+      phone: String(row.phone || ''),
+      managerId,
+      manager_id: managerId,
+      managerTitle,
+      manager_title: managerTitle,
+      role: String(row.role || 'admin'),
+      permissions: safeJsonParse<string[]>(row.permissions_json, []),
+      active: isActive,
+      isActive,
+      status,
+      passwordConfigured: false,
+      createdBy,
+      created_by: createdBy,
+      addedByEmail: String(row.added_by_email || createdBy),
+      createdAt: String(row.created_at || ''),
+      created_at: String(row.created_at || ''),
+      updatedAt: String(row.updated_at || ''),
+      updated_at: String(row.updated_at || ''),
+      lastLoginAt: String(row.last_login_at || ''),
+      last_login_at: String(row.last_login_at || ''),
+    });
+  }
+
+  return mapped;
+}
+
+export async function adminIdentityExistsD1(
+  db: D1DatabaseLike,
+  params: { email?: string; username?: string; managerId?: string; excludeUid?: string; excludeEmail?: string }
+): Promise<{ emailExists: boolean; usernameExists: boolean; managerIdExists: boolean }> {
+  const cleanEmail = (params.email || '').trim().toLowerCase();
+  const cleanUsername = (params.username || '').trim().toLowerCase();
+  const cleanManagerId = (params.managerId || '').trim().toUpperCase();
+  const excludeUid = (params.excludeUid || '').trim();
+  const excludeEmail = (params.excludeEmail || '').trim().toLowerCase();
+
+  let emailExists = false;
+  if (cleanEmail) {
+    const row = await db
+      .prepare('SELECT uid, email FROM admins WHERE lower(email) = ? LIMIT 1')
+      .bind(cleanEmail)
+      .first();
+    if (row && String(row.uid || '') !== excludeUid && String(row.email || '').toLowerCase() !== excludeEmail) {
+      emailExists = true;
+    } else if (!row) {
+      const rbacRow = await db
+        .prepare('SELECT uid, email FROM rbac_roles WHERE lower(email) = ? LIMIT 1')
+        .bind(cleanEmail)
+        .first();
+      if (
+        rbacRow &&
+        String(rbacRow.uid || '') !== excludeUid &&
+        String(rbacRow.email || '').toLowerCase() !== excludeEmail
+      ) {
+        emailExists = true;
+      }
+    }
+  }
+
+  let usernameExists = false;
+  if (cleanUsername) {
+    const uRow = await db
+      .prepare('SELECT username, email FROM admin_usernames WHERE lower(username) = ? LIMIT 1')
+      .bind(cleanUsername)
+      .first();
+    if (uRow && String(uRow.email || '').trim().toLowerCase() !== excludeEmail && String(uRow.email || '').trim().toLowerCase() !== cleanEmail) {
+      usernameExists = true;
+    } else {
+      const aRow = await db
+        .prepare('SELECT uid, email FROM admins WHERE lower(username) = ? LIMIT 1')
+        .bind(cleanUsername)
+        .first();
+      if (
+        aRow &&
+        String(aRow.uid || '') !== excludeUid &&
+        String(aRow.email || '').trim().toLowerCase() !== excludeEmail
+      ) {
+        usernameExists = true;
+      }
+    }
+  }
+
+  let managerIdExists = false;
+  if (cleanManagerId) {
+    const mRow = await db
+      .prepare('SELECT uid, email FROM admins WHERE upper(manager_id) = ? LIMIT 1')
+      .bind(cleanManagerId)
+      .first();
+    if (
+      mRow &&
+      String(mRow.uid || '') !== excludeUid &&
+      String(mRow.email || '').trim().toLowerCase() !== excludeEmail
+    ) {
+      managerIdExists = true;
+    }
+  }
+
+  return { emailExists, usernameExists, managerIdExists };
 }
 
 export async function upsertAdminWithRbacD1(params: {
@@ -1224,7 +1374,22 @@ export async function upsertAdminWithRbacD1(params: {
   const nowIso = new Date().toISOString();
   const permsJson = JSON.stringify(params.permissions);
 
+  // Resolve canonical UID if an existing record for this email already exists with a different UID
+  const existingByEmail = await params.db
+    .prepare('SELECT uid FROM admins WHERE lower(email) = ? LIMIT 1')
+    .bind(emailLower)
+    .first()
+    .catch(() => null);
+  const existingUidForEmail =
+    typeof existingByEmail?.uid === 'string' && existingByEmail.uid.trim()
+      ? existingByEmail.uid.trim()
+      : '';
+  const targetUid = existingUidForEmail || params.uid.trim() || `adm_${Date.now()}`;
+
   const stmts: D1PreparedStatementLike[] = [
+    params.db
+      .prepare('DELETE FROM admin_usernames WHERE lower(email) = ? AND lower(username) != ?')
+      .bind(emailLower, usernameLower),
     params.db
       .prepare(
         `INSERT INTO admins (uid, email, username, name, display_name, phone, manager_id, manager_title, role, permissions_json, active, is_active, status, created_by, created_at, updated_at)
@@ -1236,7 +1401,7 @@ export async function upsertAdminWithRbacD1(params: {
            active=excluded.active, is_active=excluded.is_active, status=excluded.status, updated_at=excluded.updated_at`
       )
       .bind(
-        params.uid,
+        targetUid,
         emailLower,
         usernameLower,
         params.name || params.displayName,
@@ -1264,7 +1429,7 @@ export async function upsertAdminWithRbacD1(params: {
       )
       .bind(
         emailLower,
-        params.uid,
+        targetUid,
         usernameLower,
         params.name || params.displayName,
         params.displayName,
@@ -1304,6 +1469,10 @@ export async function updateAdminStatusD1(params: {
   const key = params.uidOrEmail.trim();
   const isActiveInt = params.status === 'active' ? 1 : 0;
   const nowIso = new Date().toISOString();
+  const row = await params.db
+    .prepare('SELECT uid, email FROM admins WHERE uid = ? OR lower(email) = ? LIMIT 1')
+    .bind(key, key.toLowerCase())
+    .first();
   const res = await params.db
     .prepare(
       'UPDATE admins SET active = ?, is_active = ?, status = ?, updated_at = ? WHERE uid = ? OR lower(email) = ?'
@@ -1314,7 +1483,69 @@ export async function updateAdminStatusD1(params: {
     .prepare('UPDATE rbac_roles SET status = ?, updated_at = ? WHERE uid = ? OR lower(email) = ?')
     .bind(params.status, nowIso, key, key.toLowerCase())
     .run();
-  return (res.meta?.changes ?? 0) > 0;
+  const targetEmail = String(row?.email || (key.includes('@') ? key : '')).trim().toLowerCase();
+  if (targetEmail) {
+    await params.db
+      .prepare('UPDATE admin_usernames SET active = ?, updated_at = ? WHERE lower(email) = ?')
+      .bind(isActiveInt, nowIso, targetEmail)
+      .run()
+      .catch(() => undefined);
+  }
+  if (isActiveInt === 0) {
+    await params.db
+      .prepare('UPDATE admin_sessions SET revoked_at = ? WHERE uid = ? OR lower(email) = ?')
+      .bind(nowIso, String(row?.uid || key), targetEmail || key.toLowerCase())
+      .run()
+      .catch(() => undefined);
+  }
+  return (res.meta?.changes ?? 0) > 0 || Boolean(targetEmail);
+}
+
+export async function deleteAdminD1(params: {
+  db: D1DatabaseLike;
+  uidOrEmail: string;
+}): Promise<{ deleted: boolean; uid: string; email: string }> {
+  const key = params.uidOrEmail.trim();
+  const keyLower = key.toLowerCase();
+  if (!key) return { deleted: false, uid: '', email: '' };
+
+  const adminRow = await params.db
+    .prepare('SELECT uid, email, username FROM admins WHERE uid = ? OR lower(email) = ? LIMIT 1')
+    .bind(key, keyLower)
+    .first();
+  const rbacRow = await params.db
+    .prepare('SELECT uid, email, username FROM rbac_roles WHERE uid = ? OR lower(email) = ? LIMIT 1')
+    .bind(key, keyLower)
+    .first();
+
+  const targetUid = String(adminRow?.uid || rbacRow?.uid || (key.includes('@') ? '' : key)).trim();
+  const targetEmail = String(adminRow?.email || rbacRow?.email || (key.includes('@') ? keyLower : '')).trim().toLowerCase();
+  const targetUsername = String(adminRow?.username || rbacRow?.username || '').trim().toLowerCase();
+
+  if (targetEmail === 'homerecipefoods.l@gmail.com' || targetUsername === 'mahmud') {
+    return { deleted: false, uid: targetUid, email: targetEmail };
+  }
+  if (!adminRow && !rbacRow) {
+    return { deleted: false, uid: targetUid, email: targetEmail };
+  }
+
+  const stmts: D1PreparedStatementLike[] = [];
+  if (targetUid) {
+    stmts.push(params.db.prepare('DELETE FROM admins WHERE uid = ?').bind(targetUid));
+    stmts.push(params.db.prepare('DELETE FROM admin_sessions WHERE uid = ?').bind(targetUid));
+  }
+  if (targetEmail) {
+    stmts.push(params.db.prepare('DELETE FROM admins WHERE lower(email) = ?').bind(targetEmail));
+    stmts.push(params.db.prepare('DELETE FROM rbac_roles WHERE lower(email) = ?').bind(targetEmail));
+    stmts.push(params.db.prepare('DELETE FROM admin_usernames WHERE lower(email) = ?').bind(targetEmail));
+    stmts.push(params.db.prepare('DELETE FROM admin_sessions WHERE lower(email) = ?').bind(targetEmail));
+  }
+  if (targetUsername) {
+    stmts.push(params.db.prepare('DELETE FROM admin_usernames WHERE lower(username) = ?').bind(targetUsername));
+  }
+
+  await params.db.batch(stmts);
+  return { deleted: true, uid: targetUid, email: targetEmail };
 }
 
 export async function queryAiKnowledgeD1(db: D1DatabaseLike): Promise<Record<string, unknown>[]> {
@@ -1604,13 +1835,25 @@ export async function createComplaintD1(
     showroomName: string;
     message: string;
     attachmentImage?: string;
+    status?: string;
+    priority?: string;
+    adminNote?: string;
+    createdAt?: string;
   }
 ): Promise<void> {
   if (!isValidD1RecordId(data.id)) throw new Error('Invalid complaint ID');
   const nowIso = new Date().toISOString();
+  const createdAt =
+    typeof data.createdAt === 'string' && data.createdAt.trim() ? data.createdAt.trim() : nowIso;
   await db
     .prepare(
-      'INSERT INTO complaints (id, reference_code, customer_name, phone, email, category, showroom_id, showroom_name, message, attachment_image, status, priority, admin_note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      `INSERT INTO complaints (id, reference_code, customer_name, phone, email, category, showroom_id, showroom_name, message, attachment_image, status, priority, admin_note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status=excluded.status,
+         priority=excluded.priority,
+         admin_note=excluded.admin_note,
+         updated_at=excluded.updated_at`
     )
     .bind(
       data.id,
@@ -1622,11 +1865,11 @@ export async function createComplaintD1(
       data.showroomId.slice(0, 128),
       data.showroomName.slice(0, 160),
       data.message.slice(0, 4000),
-      (data.attachmentImage || '').slice(0, 500),
-      'New',
-      'Normal',
-      '',
-      nowIso,
+      (data.attachmentImage || '').slice(0, 1000),
+      data.status || 'New',
+      data.priority || 'Normal',
+      data.adminNote || '',
+      createdAt,
       nowIso
     )
     .run();
@@ -1635,14 +1878,50 @@ export async function createComplaintD1(
 export async function updateComplaintD1(
   db: D1DatabaseLike,
   id: string,
-  patch: { status?: string; priority?: string; adminNote?: string }
+  patch: {
+    status?: string;
+    priority?: string;
+    adminNote?: string;
+    fallbackComplaint?: {
+      referenceCode?: string;
+      customerName?: string;
+      phone?: string;
+      email?: string;
+      category?: string;
+      showroomId?: string;
+      showroomName?: string;
+      message?: string;
+      attachmentImage?: string;
+      createdAt?: string;
+    };
+  }
 ): Promise<boolean> {
   if (!isValidD1RecordId(id)) return false;
   const existing = await db
     .prepare('SELECT id, status, priority, admin_note FROM complaints WHERE id = ? LIMIT 1')
     .bind(id)
     .first();
-  if (!existing) return false;
+  if (!existing) {
+    if (!patch.fallbackComplaint) return false;
+    const fb = patch.fallbackComplaint;
+    await createComplaintD1(db, {
+      id,
+      referenceCode: String(fb.referenceCode || id).trim().slice(0, 40) || 'HRF-CMP-000000',
+      customerName: String(fb.customerName || 'Guest Customer').trim() || 'Guest Customer',
+      phone: String(fb.phone || '000000').trim() || '000000',
+      email: String(fb.email || '').trim(),
+      category: String(fb.category || 'General').trim() || 'General',
+      showroomId: String(fb.showroomId || 'general').trim() || 'general',
+      showroomName: String(fb.showroomName || 'General').trim() || 'General',
+      message: String(fb.message || 'Customer complaint record').trim() || 'Customer complaint record',
+      attachmentImage: String(fb.attachmentImage || ''),
+      status: patch.status || 'New',
+      priority: patch.priority || 'Normal',
+      adminNote: patch.adminNote !== undefined ? patch.adminNote : '',
+      createdAt: fb.createdAt,
+    });
+    return true;
+  }
   const nowIso = new Date().toISOString();
   await db
     .prepare(
@@ -1657,6 +1936,12 @@ export async function updateComplaintD1(
     )
     .run();
   return true;
+}
+
+export async function deleteComplaintD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const res = await db.prepare('DELETE FROM complaints WHERE id = ?').bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
 }
 
 export async function recordActivityLogD1(

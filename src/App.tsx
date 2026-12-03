@@ -259,6 +259,7 @@ function UnauthorizedAdminCard({
 function MahmudLoginRoute() {
   const {
     user,
+    d1User,
     authReady,
     adminCheckLoading,
     adminDocMissing,
@@ -270,6 +271,8 @@ function MahmudLoginRoute() {
     signOutAdmin,
   } = useStore();
 
+  const activeSession = user || d1User;
+
   if (!authReady || adminCheckLoading) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAFAF8] px-4 py-24 text-center">
@@ -280,18 +283,18 @@ function MahmudLoginRoute() {
     );
   }
 
-  if (user && staffRole && accountStatus === 'active') {
+  if (activeSession && staffRole && accountStatus === 'active') {
     return <Navigate to="/mahmud/dashboard" replace />;
   }
 
-  if (user && (!staffRole || accountStatus !== 'active')) {
+  if (activeSession && (!staffRole || accountStatus !== 'active')) {
     return (
       <UnauthorizedAdminCard
-        email={user.email}
-        uid={user.uid}
+        email={activeSession.email}
+        uid={activeSession.uid}
         disabled={accountStatus !== 'active'}
         adminDocMissing={adminDocMissing}
-        needsVerification={emailVerificationRequired}
+        needsVerification={!d1User && emailVerificationRequired}
         onResendVerification={resendAdminVerificationEmail}
         onRefreshVerification={refreshAdminSession}
         onSignOut={signOutAdmin}
@@ -306,6 +309,7 @@ function MahmudLoginRoute() {
 function ProtectedMahmudRoute() {
   const {
     user,
+    d1User,
     authReady,
     adminCheckLoading,
     adminDocMissing,
@@ -317,6 +321,8 @@ function ProtectedMahmudRoute() {
     signOutAdmin,
   } = useStore();
 
+  const activeSession = user || d1User;
+
   if (!authReady || adminCheckLoading) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAFAF8] px-4 py-24 text-center">
@@ -327,18 +333,18 @@ function ProtectedMahmudRoute() {
     );
   }
 
-  if (!user) {
+  if (!activeSession) {
     return <Navigate to="/mahmud" replace />;
   }
 
   if (!staffRole || accountStatus !== 'active') {
     return (
       <UnauthorizedAdminCard
-        email={user.email}
-        uid={user.uid}
+        email={activeSession.email}
+        uid={activeSession.uid}
         disabled={accountStatus !== 'active'}
         adminDocMissing={adminDocMissing}
-        needsVerification={emailVerificationRequired}
+        needsVerification={!d1User && emailVerificationRequired}
         onResendVerification={resendAdminVerificationEmail}
         onRefreshVerification={refreshAdminSession}
         onSignOut={signOutAdmin}

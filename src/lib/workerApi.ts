@@ -175,16 +175,86 @@ export async function fetchOutletsFromWorker(
   });
 }
 
+export interface AdminDirectoryRecord {
+  id: string;
+  uid: string;
+  email: string;
+  username?: string;
+  name?: string;
+  displayName?: string;
+  display_name?: string;
+  phone?: string;
+  managerId?: string;
+  manager_id?: string;
+  managerTitle?: string;
+  manager_title?: string;
+  role: string;
+  permissions: string[];
+  active?: boolean;
+  isActive?: boolean;
+  status: string;
+  passwordConfigured?: boolean;
+  createdBy?: string;
+  addedByEmail?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  lastLoginAt?: string;
+}
+
 export async function fetchAdminsFromWorker(
   bearerToken?: string
-): Promise<{ ok: true; items: Record<string, unknown>[] }> {
+): Promise<{ ok: true; items: AdminDirectoryRecord[] }> {
   return workerApiFetch('/api/admins', {
     method: 'GET',
     bearerToken,
   });
 }
 
+export async function upsertAdminInWorker(
+  payload: Record<string, unknown>,
+  bearerToken?: string
+): Promise<{ ok: true; item?: AdminDirectoryRecord; uid?: string }> {
+  return workerApiFetch('/api/admins', {
+    method: 'POST',
+    body: payload,
+    bearerToken,
+  });
+}
+
+export async function updateAdminInWorker(
+  idOrEmail: string,
+  payload: Record<string, unknown>,
+  bearerToken?: string
+): Promise<{ ok: true; item?: AdminDirectoryRecord }> {
+  return workerApiFetch(`/api/admins/${encodeURIComponent(idOrEmail)}`, {
+    method: 'PATCH',
+    body: payload,
+    bearerToken,
+  });
+}
+
+export async function deleteAdminInWorker(
+  idOrEmail: string,
+  bearerToken?: string
+): Promise<{ ok: true; deleted?: boolean }> {
+  return workerApiFetch(`/api/admins/${encodeURIComponent(idOrEmail)}`, {
+    method: 'DELETE',
+    bearerToken,
+  });
+}
+
+export async function fetchComplaintsFromWorker(
+  bearerToken?: string
+): Promise<{ ok: true; items: Record<string, unknown>[] }> {
+  return workerApiFetch('/api/complaints', {
+    method: 'GET',
+    bearerToken,
+  });
+}
+
 export async function submitComplaintToWorker(payload: {
+  id?: string;
+  referenceCode?: string;
   customerName: string;
   phone: string;
   email?: string;
@@ -200,6 +270,33 @@ export async function submitComplaintToWorker(payload: {
   });
 }
 
+export async function updateComplaintInWorker(
+  id: string,
+  payload: {
+    status?: string;
+    priority?: string;
+    adminNote?: string;
+    complaint?: Record<string, unknown>;
+  },
+  bearerToken?: string
+): Promise<{ ok: true; item: Record<string, unknown> }> {
+  return workerApiFetch(`/api/complaints/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: payload,
+    bearerToken,
+  });
+}
+
+export async function deleteComplaintInWorker(
+  id: string,
+  bearerToken?: string
+): Promise<{ ok: true; deletedId: string }> {
+  return workerApiFetch(`/api/complaints/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    bearerToken,
+  });
+}
+
 export async function submitContactToWorker(payload: {
   name: string;
   phone?: string;
@@ -211,3 +308,4 @@ export async function submitContactToWorker(payload: {
     body: payload,
   });
 }
+
