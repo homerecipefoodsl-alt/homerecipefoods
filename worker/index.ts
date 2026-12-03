@@ -29,6 +29,7 @@ import {
   deleteOutletD1,
   deleteProductD1,
   deleteSeoSettingsD1,
+  ensureD1SchemaD1,
   getActiveStaffFromD1,
   getD1StoreCollectionEnvelope,
   getProductByIdD1,
@@ -45,6 +46,7 @@ import {
   queryOutletsD1,
   queryProductsD1,
   recordActivityLogD1,
+  resolveD1Binding,
   revokeAdminSessionD1,
   setAdminPasswordD1,
   updateAdminStatusD1,
@@ -207,6 +209,19 @@ type StaffRole =
 
 function isSuperAdminRole(role?: string | null): boolean {
   return role === 'primary_super_admin' || role === 'super_admin';
+}
+
+const workerD1SchemaByDb = new WeakMap<object, Promise<void>>();
+
+async function ensureWorkerD1Schema(db: D1DatabaseLike): Promise<void> {
+  const existing = workerD1SchemaByDb.get(db);
+  if (existing) return existing;
+  const promise = ensureD1SchemaD1(db).catch((err) => {
+    workerD1SchemaByDb.delete(db);
+    throw err;
+  });
+  workerD1SchemaByDb.set(db, promise);
+  return promise;
 }
 
 const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, string[]> = {
@@ -1304,6 +1319,7 @@ async function buildSelectiveAiPayloadWorker(
   // 1. Prefer Cloudflare D1 selective query (fastest, lowest token cost, strictly non-PII)
   if (env.DB) {
     try {
+      await ensureWorkerD1Schema(env.DB);
       const d1Selection = await selectAiContextFromD1({
         db: env.DB,
         query: cleanMessage,
@@ -1565,11 +1581,14 @@ async function handleSessionInit(
     // Allow D1 cookie sessions to resolve session-init cleanly without Firebase Bearer token
     if (!token) {
       if (env.DB && env.SESSION_SECRET) {
-        const d1Session = await authenticateSessionCookieD1({
-          db: env.DB,
-          cookieHeader: request.headers.get('cookie'),
-          sessionSecret: env.SESSION_SECRET,
-        }).catch(() => null);
+        const d1Session = await (async () => {
+          await ensureWorkerD1Schema(env.DB!);
+          return authenticateSessionCookieD1({
+            db: env.DB!,
+            cookieHeader: request.headers.get('cookie'),
+            sessionSecret: env.SESSION_SECRET!,
+          });
+        })().catch(() => null);
         if (d1Session) {
           const { projectId } = getFirebaseRuntimeConfig(env);
           const saCheck = inspectSharedServiceAccountConfig(
@@ -1880,6 +1899,7 @@ async function handleSessionInit(
       )
     ) {
       try {
+        await ensureWorkerD1Schema(env.DB);
         const existingD1 = await getActiveStaffFromD1(env.DB, {
           uid: decoded.uid,
           email: decoded.email,
@@ -2119,6 +2139,7 @@ async function handleAdminCreateUser(
 
     // Check Cloudflare D1 collisions first
     if (env.DB) {
+      await ensureWorkerD1Schema(env.DB);
       const d1Collision = await adminIdentityExistsD1(env.DB, {
         email: cleanEmail,
         username: cleanUsername || undefined,
@@ -2212,11 +2233,19 @@ async function handleAdminCreateUser(
       });
 
       if (mode === 'new_auth' && typeof body.password === 'string' && body.password.length >= 8) {
-        await setAdminPasswordD1({
+        const pwRes = await setAdminPasswordD1({
           db: env.DB,
-          targetUidOrEmail: targetUid,
+          targetUidOrEmail: cleanEmail,
           newPassword: body.password,
         });
+        if (!pwRes.ok) {
+          return scopedErrorResponse(
+            'PASSWORD_SETUP_FAILED',
+            pwRes.message || 'Could not enroll password for newly created D1 administrator.',
+            500,
+            corsOrigin
+          );
+        }
       }
 
       await recordActivityLogD1(env.DB, {
@@ -2465,7 +2494,7 @@ async function handleAdminCreateUser(
         if (mode === 'new_auth' && typeof body.password === 'string' && body.password.length >= 8) {
           await setAdminPasswordD1({
             db: env.DB,
-            targetUidOrEmail: targetUid,
+            targetUidOrEmail: targetEmail,
             newPassword: body.password,
           });
         }
@@ -2623,9 +2652,10 @@ async function handleAdminUpdateUserStatus(
 
     let d1Synced = false;
     if (env.DB && (cleanUid || cleanEmail)) {
+      await ensureWorkerD1Schema(env.DB).catch(() => undefined);
       d1Synced = await updateAdminStatusD1({
         db: env.DB,
-        uidOrEmail: cleanUid || cleanEmail,
+        uidOrEmail: cleanEmail || cleanUid,
         status: nextStatus,
       }).catch(() => false);
     }
@@ -2753,9 +2783,10 @@ async function handleAdminResetPassword(
 
       let d1Synced = false;
       if (env.DB) {
+        await ensureWorkerD1Schema(env.DB);
         const res = await setAdminPasswordD1({
           db: env.DB,
-          targetUidOrEmail: cleanUid || cleanEmail,
+          targetUidOrEmail: cleanEmail || cleanUid,
           newPassword,
         });
         d1Synced = res.ok;
@@ -2908,9 +2939,10 @@ async function handleAdminDeleteUser(
 
     let d1Deleted = false;
     if (env.DB && (cleanUid || cleanEmail)) {
+      await ensureWorkerD1Schema(env.DB).catch(() => undefined);
       const delD1 = await deleteAdminD1({
         db: env.DB,
-        uidOrEmail: cleanUid || cleanEmail,
+        uidOrEmail: cleanEmail || cleanUid,
       });
       d1Deleted = delD1.deleted;
     }
@@ -3705,6 +3737,7 @@ async function authenticateR2StoreAdminWorker(
   // 1. Cloudflare D1 HttpOnly session cookie (with Origin/Sec-Fetch-Site CSRF guard on mutations)
   if (env.DB && env.SESSION_SECRET) {
     try {
+      await ensureWorkerD1Schema(env.DB);
       const d1Session = await authenticateSessionCookieD1({
         db: env.DB,
         cookieHeader: request.headers.get('cookie'),
@@ -3802,6 +3835,7 @@ async function authenticateR2StoreAdminWorker(
 
   if (env.DB) {
     try {
+      await ensureWorkerD1Schema(env.DB);
       const d1Staff = await getActiveStaffFromD1(env.DB, {
         uid: decoded.uid,
         email: decoded.email,
@@ -3867,6 +3901,7 @@ async function readStoreEnvelopePreferD1(
 > {
   if (env.DB) {
     try {
+      await ensureWorkerD1Schema(env.DB);
       const d1Env = await getD1StoreCollectionEnvelope(env.DB, collection);
       if (Object.keys(d1Env.items).length > 0) {
         return { ok: true, envelope: d1Env, provider: 'cloudflare-d1' };
@@ -3890,6 +3925,11 @@ async function mirrorItemsToD1BestEffort(
   actorEmail: string
 ): Promise<void> {
   if (!env.DB) return;
+  try {
+    await ensureWorkerD1Schema(env.DB);
+  } catch {
+    return;
+  }
   for (const entry of items) {
     try {
       switch (collection) {
@@ -4398,18 +4438,43 @@ async function handleD1RestRoutesWorker(
   url: URL,
   corsOrigin: string | null
 ): Promise<Response | null> {
+  try {
+    return await handleD1RestRoutesWorkerInner(request, env, url, corsOrigin);
+  } catch (err) {
+    if (env.DB) {
+      workerD1SchemaByDb.delete(env.DB);
+    }
+    const rawMsg = err instanceof Error ? err.message.slice(0, 220) : 'Database operation failed.';
+    return scopedErrorResponse(
+      'D1_QUERY_ERROR',
+      rawMsg || 'Database operation failed.',
+      500,
+      corsOrigin
+    );
+  }
+}
+
+async function handleD1RestRoutesWorkerInner(
+  request: Request,
+  env: Env,
+  url: URL,
+  corsOrigin: string | null
+): Promise<Response | null> {
   const path = url.pathname;
   const method = request.method;
 
-  const requireD1 = () =>
-    env.DB
-      ? null
-      : scopedErrorResponse(
-          'D1_NOT_CONFIGURED',
-          'Cloudflare D1 database binding (DB) is not configured yet.',
-          503,
-          corsOrigin
-        );
+  const requireD1 = async () => {
+    if (!env.DB) {
+      return scopedErrorResponse(
+        'D1_NOT_CONFIGURED',
+        'Cloudflare D1 database binding (DB) is not configured yet.',
+        503,
+        corsOrigin
+      );
+    }
+    await ensureWorkerD1Schema(env.DB);
+    return null;
+  };
 
   const requirePerm = async (perm?: PermissionKey, superOnly = false) => {
     const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
@@ -4455,7 +4520,7 @@ async function handleD1RestRoutesWorker(
 
   // Auth routes
   if (path === '/api/auth/login' && method === 'POST') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     if (!env.SESSION_SECRET || env.SESSION_SECRET.trim().length < 16) {
       return scopedErrorResponse(
@@ -4514,6 +4579,7 @@ async function handleD1RestRoutesWorker(
 
   if (path === '/api/auth/logout' && method === 'POST') {
     if (env.DB && env.SESSION_SECRET) {
+      await ensureWorkerD1Schema(env.DB).catch(() => undefined);
       await revokeAdminSessionD1({
         db: env.DB,
         cookieHeader: request.headers.get('cookie'),
@@ -4531,10 +4597,13 @@ async function handleD1RestRoutesWorker(
     if (auth.ok === false) return auth.response;
     const extraInfo =
       env.DB
-        ? await getActiveStaffFromD1(env.DB, {
-            uid: auth.staff.uid,
-            email: auth.staff.email,
-          }).catch(() => null)
+        ? await (async () => {
+            await ensureWorkerD1Schema(env.DB!);
+            return getActiveStaffFromD1(env.DB!, {
+              uid: auth.staff.uid,
+              email: auth.staff.email,
+            });
+          })().catch(() => null)
         : null;
     return scopedJsonResponse(
       {
@@ -4556,7 +4625,7 @@ async function handleD1RestRoutesWorker(
   }
 
   if (path === '/api/auth/set-password' && method === 'POST') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
     if (auth.ok === false) return auth.response;
@@ -4588,6 +4657,7 @@ async function handleD1RestRoutesWorker(
         if (auth.ok === false) return auth.response;
       }
       if (env.DB) {
+        await ensureWorkerD1Schema(env.DB);
         const items = await queryProductsD1(env.DB, {
           includeHidden,
           category: url.searchParams.get('category') || undefined,
@@ -4604,7 +4674,7 @@ async function handleD1RestRoutesWorker(
       return scopedJsonResponse({ ok: true, items: filtered, total: filtered.length }, 200, corsOrigin);
     }
     if (method === 'POST') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await requirePerm('products_add');
       if (auth.ok === false) return auth.response;
@@ -4630,6 +4700,7 @@ async function handleD1RestRoutesWorker(
     const id = productMatch[1];
     if (method === 'GET') {
       if (env.DB) {
+        await ensureWorkerD1Schema(env.DB);
         const item = await getProductByIdD1(env.DB, id);
         if (!item) return scopedErrorResponse('NOT_FOUND', 'Product not found.', 404, corsOrigin);
         return scopedJsonResponse({ ok: true, item }, 200, corsOrigin);
@@ -4641,7 +4712,7 @@ async function handleD1RestRoutesWorker(
       return scopedJsonResponse({ ok: true, item: found }, 200, corsOrigin);
     }
     if (method === 'PATCH') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await requirePerm('products_edit');
       if (auth.ok === false) return auth.response;
@@ -4657,7 +4728,7 @@ async function handleD1RestRoutesWorker(
       return scopedJsonResponse({ ok: true, item: saved }, 200, corsOrigin);
     }
     if (method === 'DELETE') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await requirePerm('products_delete');
       if (auth.ok === false) return auth.response;
@@ -4677,7 +4748,7 @@ async function handleD1RestRoutesWorker(
   // Categories CRUD
   if (path === '/api/categories') {
     if (method === 'GET') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const includeHidden = url.searchParams.get('includeHidden') === '1';
       if (includeHidden) {
@@ -4688,7 +4759,7 @@ async function handleD1RestRoutesWorker(
       return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
     }
     if (method === 'POST') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await requirePerm('categories_manage');
       if (auth.ok === false) return auth.response;
@@ -4700,7 +4771,7 @@ async function handleD1RestRoutesWorker(
   }
   const catMatch = path.match(/^\/api\/categories\/([a-zA-Z0-9_-]{1,128})$/);
   if (catMatch) {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     const id = catMatch[1];
     if (method === 'PATCH') {
@@ -4721,7 +4792,7 @@ async function handleD1RestRoutesWorker(
   // Outlets CRUD
   if (path === '/api/outlets') {
     if (method === 'GET') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const includeHidden = url.searchParams.get('includeHidden') === '1';
       if (includeHidden) {
@@ -4732,7 +4803,7 @@ async function handleD1RestRoutesWorker(
       return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
     }
     if (method === 'POST') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await requirePerm('showrooms_manage');
       if (auth.ok === false) return auth.response;
@@ -4744,7 +4815,7 @@ async function handleD1RestRoutesWorker(
   }
   const outletMatch = path.match(/^\/api\/outlets\/([a-zA-Z0-9_-]{1,128})$/);
   if (outletMatch) {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     const id = outletMatch[1];
     if (method === 'PATCH') {
@@ -4764,7 +4835,7 @@ async function handleD1RestRoutesWorker(
 
   // Settings & Banners
   if (path === '/api/settings') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     if (method === 'GET') {
       const settings = await getSiteSettingsD1(env.DB!);
@@ -4780,7 +4851,7 @@ async function handleD1RestRoutesWorker(
   }
 
   if (path === '/api/banners') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     if (method === 'GET') {
       const includeHidden = url.searchParams.get('includeHidden') === '1';
@@ -4795,7 +4866,7 @@ async function handleD1RestRoutesWorker(
 
   // Jobs & Applications
   if (path === '/api/jobs') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     if (method === 'GET') {
       const includeHidden = url.searchParams.get('includeHidden') === '1';
@@ -4817,7 +4888,7 @@ async function handleD1RestRoutesWorker(
   }
   const jobMatch = path.match(/^\/api\/jobs\/([a-zA-Z0-9_-]{1,128})$/);
   if (jobMatch) {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     const id = jobMatch[1];
     if (method === 'PATCH') {
@@ -4839,7 +4910,7 @@ async function handleD1RestRoutesWorker(
   }
 
   if (path === '/api/applications' && method === 'GET') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     const auth = await requirePerm('recruitment_manage');
     if (auth.ok === false) return auth.response;
@@ -4849,7 +4920,7 @@ async function handleD1RestRoutesWorker(
 
   // Complaints & Contact
   if (path === '/api/complaints') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     if (method === 'GET') {
       const auth = await requirePerm('complaints_manage');
@@ -4902,7 +4973,7 @@ async function handleD1RestRoutesWorker(
   if (cmpMatch) {
     const complaintId = cmpMatch[1];
     if (method === 'PATCH') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await requirePerm('complaints_manage');
       if (auth.ok === false) return auth.response;
@@ -4948,7 +5019,7 @@ async function handleD1RestRoutesWorker(
       return scopedJsonResponse({ ok: true, id: complaintId }, 200, corsOrigin);
     }
     if (method === 'DELETE') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await requirePerm(undefined, true);
       if (auth.ok === false) return auth.response;
@@ -4965,7 +5036,7 @@ async function handleD1RestRoutesWorker(
   }
 
   if (path === '/api/contact' && method === 'POST') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     const clientIp =
       request.headers.get('cf-connecting-ip')?.trim() ||
@@ -5000,7 +5071,7 @@ async function handleD1RestRoutesWorker(
 
   // Admins RBAC management in D1
   if (path === '/api/admins') {
-    const missing = requireD1();
+    const missing = await requireD1();
     if (missing) return missing;
     if (method === 'GET') {
       const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
@@ -5085,7 +5156,7 @@ async function handleD1RestRoutesWorker(
         creatorEmail: auth.staff.email,
       });
       if (typeof body.password === 'string' && body.password.length >= 8) {
-        await setAdminPasswordD1({ db: env.DB!, targetUidOrEmail: uid, newPassword: body.password });
+        await setAdminPasswordD1({ db: env.DB!, targetUidOrEmail: cleanEmail, newPassword: body.password });
       }
       return scopedJsonResponse({ ok: true, uid, email: cleanEmail }, 201, corsOrigin);
     }
@@ -5095,7 +5166,7 @@ async function handleD1RestRoutesWorker(
   if (adminMatch) {
     const targetId = decodeURIComponent(adminMatch[1]);
     if (method === 'PATCH') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await authenticateR2StoreAdminWorker(request, env, corsOrigin);
       if (auth.ok === false) return auth.response;
@@ -5274,7 +5345,7 @@ async function handleD1RestRoutesWorker(
       if (typeof body.newPassword === 'string' && body.newPassword.length >= 8) {
         await setAdminPasswordD1({
           db: env.DB!,
-          targetUidOrEmail: targetId,
+          targetUidOrEmail: targetEmailLower || targetId,
           newPassword: body.newPassword,
         });
       }
@@ -5292,7 +5363,7 @@ async function handleD1RestRoutesWorker(
     }
 
     if (method === 'DELETE') {
-      const missing = requireD1();
+      const missing = await requireD1();
       if (missing) return missing;
       const auth = await requirePerm(undefined, true);
       if (auth.ok === false) return auth.response;
@@ -5325,38 +5396,13 @@ async function handleD1RestRoutesWorker(
   return null;
 }
 
-function isD1BindingCandidate(val: unknown): val is D1DatabaseLike {
-  return (
-    Boolean(val) &&
-    typeof val === 'object' &&
-    typeof (val as { prepare?: unknown }).prepare === 'function' &&
-    typeof (val as { batch?: unknown }).batch === 'function'
-  );
-}
-
-function resolveD1Binding(env: Env): { db: D1DatabaseLike | null; bindingName: string | null } {
-  const envRecord = env as unknown as Record<string, unknown>;
-  const preferred = ['DB', 'db', 'D1', 'd1', 'DATABASE', 'HRF_DB', 'HOMERECIPE_DB'];
-  for (const key of preferred) {
-    if (isD1BindingCandidate(envRecord[key])) {
-      return { db: envRecord[key], bindingName: key };
-    }
-  }
-  for (const [key, val] of Object.entries(envRecord)) {
-    if (isD1BindingCandidate(val)) {
-      return { db: val, bindingName: key };
-    }
-  }
-  return { db: null, bindingName: null };
-}
-
 export default {
   async fetch(request: Request, rawEnv: Env): Promise<Response> {
-    const resolvedD1 = resolveD1Binding(rawEnv);
-    const env: Env =
-      resolvedD1.db && !rawEnv.DB
-        ? { ...rawEnv, DB: resolvedD1.db }
-        : rawEnv;
+    const resolvedD1 = resolveD1Binding(rawEnv as unknown as Record<string, unknown>);
+    const env: Env = {
+      ...rawEnv,
+      DB: resolvedD1.db ?? undefined,
+    };
     const url = new URL(request.url);
 
     if (url.pathname.startsWith('/api/')) {

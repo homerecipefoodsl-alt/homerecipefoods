@@ -857,6 +857,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               const idToken = await currentUser.getIdToken();
               const resp = await fetch('/api/auth/session-init', {
                 method: 'POST',
+                credentials: 'include',
                 headers: { Authorization: `Bearer ${idToken}` },
               });
               if (resp.ok) {
@@ -2190,29 +2191,34 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const attemptD1CookieLogin = async (
       fallbackError?: unknown
     ): Promise<boolean> => {
-      try {
-        const loginRes = await loginAdminSession(cleanId, password);
-        if (loginRes?.ok && loginRes.user && applyWorkerSessionState(loginRes.user)) {
-          writeLoginGuard({ attempts: 0, lockedUntil: 0 });
-          setLoginLockoutUntil(0);
-          setAuthReady(true);
-          setAdminCheckLoading(false);
-          return true;
-        }
-      } catch (d1Err) {
-        if (
-          !fallbackError &&
-          d1Err instanceof WorkerApiError &&
-          (d1Err.status === 403 || d1Err.status === 429)
-        ) {
-          throw new Error(d1Err.message);
-        }
-        if (
-          fallbackError &&
-          d1Err instanceof WorkerApiError &&
-          (d1Err.status === 403 || d1Err.status === 429)
-        ) {
-          throw new Error(d1Err.message);
+      const identifiers = Array.from(
+        new Set([cleanId, resolvedEmail].filter((v) => Boolean(v && v.trim())))
+      );
+      for (const candidateId of identifiers) {
+        try {
+          const loginRes = await loginAdminSession(candidateId, password);
+          if (loginRes?.ok && loginRes.user && applyWorkerSessionState(loginRes.user)) {
+            writeLoginGuard({ attempts: 0, lockedUntil: 0 });
+            setLoginLockoutUntil(0);
+            setAuthReady(true);
+            setAdminCheckLoading(false);
+            return true;
+          }
+        } catch (d1Err) {
+          if (d1Err instanceof WorkerApiError) {
+            if (
+              d1Err.status === 403 ||
+              d1Err.status === 409 ||
+              d1Err.status === 429 ||
+              d1Err.status === 503 ||
+              d1Err.status >= 500
+            ) {
+              throw new Error(d1Err.message);
+            }
+          }
+          if (!fallbackError && d1Err instanceof Error && d1Err.message && d1Err.message !== 'Invalid email/username or password.') {
+            // Continue to next identifier if 401
+          }
         }
       }
       return false;

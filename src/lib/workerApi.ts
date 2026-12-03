@@ -25,6 +25,12 @@ function mapFriendlyApiErrorMessage(status: number, code: string, fallbackMessag
   if (status === 401 || code === 'UNAUTHORIZED') {
     return 'আপনার লগইন সেশন শেষ হয়ে গেছে। অনুগ্রহ করে পুনরায় লগইন করুন।';
   }
+  if (code === 'ACCOUNT_DISABLED') {
+    return 'এই অ্যাডমিন বা স্টাফ অ্যাকাউন্টটি নিষ্ক্রিয় বা সাসপেন্ড করা হয়েছে।';
+  }
+  if (code === 'PASSWORD_ENROLLMENT_REQUIRED') {
+    return 'এই অ্যাকাউন্টটির পাসওয়ার্ড এখনো D1-এ সেট করা হয়নি। সুপার অ্যাডমিনের মাধ্যমে পাসওয়ার্ড রিসেট করুন অথবা Firebase পাসওয়ার্ড দিয়ে লগইন করুন।';
+  }
   if (status === 403 || code === 'PERMISSION_DENIED') {
     return 'এই কাজটি করার জন্য আপনার পর্যাপ্ত প্রশাসনিক অনুমতি নেই।';
   }
@@ -33,6 +39,12 @@ function mapFriendlyApiErrorMessage(status: number, code: string, fallbackMessag
   }
   if (code === 'D1_NOT_CONFIGURED') {
     return 'Cloudflare Worker-এ D1 ডাটাবেজ বাইন্ডিং (DB) যুক্ত নেই (d1_not_configured)। Dashboard → Worker → Settings → Bindings-এ D1 বাইন্ডিং যুক্ত করুন অথবা wrangler.jsonc-এ d1_databases যোগ করে ডিপ্লয় করুন।';
+  }
+  if (code === 'SESSION_SECRET_MISSING') {
+    return 'Cloudflare Worker-এ SESSION_SECRET ভ্যারিয়েবলটি কনফিগার করা নেই। কমপক্ষে ১৬ অক্ষরের SESSION_SECRET সেট করুন।';
+  }
+  if (status >= 500 || code === 'D1_QUERY_ERROR') {
+    return `সার্ভার বা D1 ডাটাবেজে ত্রুটি হয়েছে (${code}): ${fallbackMessage}`;
   }
   return fallbackMessage;
 }

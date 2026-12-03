@@ -8,10 +8,12 @@ import {
   createComplaintD1,
   deleteAdminD1,
   deleteComplaintD1,
+  ensureD1SchemaD1,
   getActiveStaffFromD1,
   loginAdminWithPasswordD1,
   queryAdminsD1,
   queryComplaintsD1,
+  resolveD1Binding,
   revokeAdminSessionD1,
   SESSION_COOKIE_NAME,
   setAdminPasswordD1,
@@ -349,4 +351,178 @@ describe('D1 Admin Auth Lifecycle & Private Complaints Persistence (Real SQLite)
       close();
     }
   });
+
+  it('auto-initializes empty D1 schema and supports Manager & Editor creation + email login + complaint updates', async () => {
+    const sqlite = new Database(':memory:');
+    const mkStmt = (query: string, bound: SQLQueryBindings[] = []): D1PreparedStatementLike => ({
+      bind: (...values: unknown[]) => mkStmt(query, values as SQLQueryBindings[]),
+      first: async <T = Record<string, unknown>>(colName?: string): Promise<T | null> => {
+        const row = sqlite.query(query).get(...bound) as Record<string, unknown> | null;
+        if (!row) return null;
+        return colName ? ((row[colName] as T) ?? null) : (row as T);
+      },
+      all: async <T = Record<string, unknown>>(): Promise<D1ResultLike<T>> => ({
+        success: true,
+        results: sqlite.query(query).all(...bound) as T[],
+      }),
+      run: async (): Promise<D1ResultLike> => {
+        const res = sqlite.query(query).run(...bound);
+        return {
+          success: true,
+          meta: {
+            changes: Number(res.changes ?? 0),
+            last_row_id: Number(res.lastInsertRowid ?? 0),
+          },
+        };
+      },
+    });
+    const db: D1DatabaseLike = {
+      prepare: (query: string) => mkStmt(query),
+      batch: async <T = Record<string, unknown>>(statements: D1PreparedStatementLike[]) => {
+        const results: D1ResultLike<T>[] = [];
+        for (const stmt of statements) {
+          results.push((await stmt.run()) as D1ResultLike<T>);
+        }
+        return results;
+      },
+    };
+
+    try {
+      // Brand new empty SQLite DB (no migrations executed beforehand)
+      await ensureD1SchemaD1(db);
+
+      // Create Manager & Editor with passwords enrolled
+      await upsertAdminWithRbacD1({
+        db,
+        uid: 'adm_mgr_1',
+        email: 'manager.dhaka@homerecipefoods.com.bd',
+        username: 'mgr_dhaka',
+        name: 'Dhaka Manager',
+        displayName: 'Dhaka Manager',
+        managerId: 'MGR-DHK-01',
+        managerTitle: 'Branch Manager',
+        role: 'manager',
+        permissions: ['dashboard_view', 'complaints_manage', 'products_view'],
+        status: 'active',
+        creatorEmail: 'homerecipefoods.l@gmail.com',
+      });
+      expect(
+        (
+          await setAdminPasswordD1({
+            db,
+            targetUidOrEmail: 'manager.dhaka@homerecipefoods.com.bd',
+            newPassword: 'ManagerPass#2026',
+          })
+        ).ok
+      ).toBe(true);
+
+      await upsertAdminWithRbacD1({
+        db,
+        uid: 'adm_edt_1',
+        email: 'editor.catalog@homerecipefoods.com.bd',
+        username: 'edt_catalog',
+        name: 'Catalog Editor',
+        displayName: 'Catalog Editor',
+        role: 'editor',
+        permissions: ['dashboard_view', 'products_view', 'products_add', 'products_edit'],
+        status: 'active',
+        creatorEmail: 'homerecipefoods.l@gmail.com',
+      });
+      expect(
+        (
+          await setAdminPasswordD1({
+            db,
+            targetUidOrEmail: 'editor.catalog@homerecipefoods.com.bd',
+            newPassword: 'EditorPass#2026',
+          })
+        ).ok
+      ).toBe(true);
+
+      const mgrLogin = await loginAdminWithPasswordD1({
+        db,
+        identifier: 'manager.dhaka@homerecipefoods.com.bd',
+        password: 'ManagerPass#2026',
+        sessionSecret: SESSION_SECRET,
+      });
+      expect(mgrLogin.ok).toBe(true);
+      if (mgrLogin.ok) {
+        expect(mgrLogin.identity.role).toBe('manager');
+        expect(mgrLogin.identity.email).toBe('manager.dhaka@homerecipefoods.com.bd');
+      }
+
+      const edtLogin = await loginAdminWithPasswordD1({
+        db,
+        identifier: 'editor.catalog@homerecipefoods.com.bd',
+        password: 'EditorPass#2026',
+        sessionSecret: SESSION_SECRET,
+      });
+      expect(edtLogin.ok).toBe(true);
+      if (edtLogin.ok) {
+        expect(edtLogin.identity.role).toBe('editor');
+        expect(edtLogin.identity.email).toBe('editor.catalog@homerecipefoods.com.bd');
+      }
+
+      // Create and update a complaint immediately on auto-initialized schema
+      await createComplaintD1(db, {
+        id: 'cmp_auto_init_1',
+        referenceCode: 'HRF-AUTO1',
+        customerName: 'Nusrat Jahan',
+        phone: '01700001122',
+        category: 'Service',
+        showroomId: 'gec-more',
+        showroomName: 'GEC More',
+        message: 'Packaging inquiry',
+      });
+      const updated = await updateComplaintD1(db, 'cmp_auto_init_1', {
+        status: 'Resolved',
+        priority: 'High',
+        adminNote: 'Resolved cleanly',
+      });
+      expect(updated).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('resolveD1Binding never mistakes Cloudflare ASSETS RPC Fetcher or R2Bucket for D1 when DB is missing', () => {
+    const rpcAssetsProxy = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          if (prop === 'constructor') return { name: 'Fetcher' };
+          return () => Promise.resolve(new Response('ok'));
+        },
+      }
+    );
+    const rpcR2Proxy = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          if (prop === 'constructor') return { name: 'R2Bucket' };
+          return () => Promise.resolve(null);
+        },
+      }
+    );
+
+    const missingDbResult = resolveD1Binding({
+      ASSETS: rpcAssetsProxy,
+      PRODUCT_IMAGES: rpcR2Proxy,
+      SESSION_SECRET: 'some-secret-1234567890',
+    });
+    expect(missingDbResult.db).toBe(null);
+    expect(missingDbResult.bindingName).toBe(null);
+
+    const realD1Stub = {
+      prepare: () => ({ bind: () => ({}), first: async () => null, all: async () => ({ success: true, results: [] }), run: async () => ({ success: true }) }),
+      batch: async () => [],
+    };
+    const validResult = resolveD1Binding({
+      ASSETS: rpcAssetsProxy,
+      PRODUCT_IMAGES: rpcR2Proxy,
+      DB: realD1Stub,
+    });
+    expect(validResult.db).toBe(realD1Stub as unknown as D1DatabaseLike);
+    expect(validResult.bindingName).toBe('DB');
+  });
 });
+

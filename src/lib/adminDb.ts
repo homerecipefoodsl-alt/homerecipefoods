@@ -752,6 +752,12 @@ export function formatAdminFirestoreError(
   if (rawCode === 'd1_not_configured' || lowerMessage.includes('d1 database binding')) {
     return `${categoryPrefix}Cloudflare Worker-এ D1 ডাটাবেজ বাইন্ডিং (DB) যুক্ত অবস্থায় পাওয়া যাচ্ছে না (d1_not_configured)। Cloudflare Dashboard → Worker → Settings → Bindings-এ D1 বাইন্ডিং (Variable name: DB) যুক্ত আছে কি না অথবা ডিপ্লয়ের কারণে wrangler.jsonc থেকে মুছে গেছে কি না যাচাই করুন।`;
   }
+  if (rawCode === 'session_secret_missing') {
+    return `${categoryPrefix}Cloudflare Worker-এ SESSION_SECRET সেট করা নেই (session_secret_missing)। কমপক্ষে ১৬ অক্ষরের একটি SESSION_SECRET যুক্ত করুন।`;
+  }
+  if (rawCode === 'd1_query_error' || rawCode === 'http_500' || rawCode === 'internal_server_error') {
+    return `${categoryPrefix}সার্ভার বা Cloudflare D1 ডাটাবেজে ত্রুটি হয়েছে (${rawCode})। Worker-এর DB বাইন্ডিং-টি আসল D1 ডাটাবেজে যুক্ত আছে কি না এবং স্কিমা প্রস্তুত কি না যাচাই করুন।`;
+  }
   if (err instanceof Error && rawCode === '' && rawMessage) {
     return `${categoryPrefix}${rawMessage}`;
   }

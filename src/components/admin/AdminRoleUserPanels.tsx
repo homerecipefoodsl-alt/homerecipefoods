@@ -58,6 +58,7 @@ import {
   deleteAdminInWorker,
   fetchAdminsFromWorker,
   updateAdminInWorker,
+  upsertAdminInWorker,
   type AdminDirectoryRecord,
 } from '../../lib/workerApi';
 import { timestampToMillis } from '../../../shared/r2CatalogStore';
@@ -1032,6 +1033,23 @@ export function AdminRoleManagementPanel() {
         }
 
         await batch.commit();
+        const fallbackToken = await auth?.currentUser?.getIdToken().catch(() => undefined);
+        void upsertAdminInWorker(
+          {
+            email: cleanEmail,
+            username: cleanUsername || undefined,
+            name: cleanName,
+            displayName: cleanName,
+            phone: cleanPhone || undefined,
+            managerId: effectiveRole === 'manager' ? cleanManagerId : undefined,
+            managerTitle: effectiveRole === 'manager' ? cleanManagerTitle || 'Store Manager' : undefined,
+            role: effectiveRole,
+            permissions: sanitizedPermissions,
+            status: statusInput,
+          },
+          fallbackToken
+        ).catch(() => undefined);
+        void refreshRolesDirectory();
         successHeadline = `Assigned ${ROLE_LABEL[effectiveRole]} permissions to existing Auth user ${cleanEmail} (admins/{uid} will sync automatically on first login).`;
       }
 
