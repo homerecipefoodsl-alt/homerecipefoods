@@ -5411,6 +5411,7 @@ export default {
         url.origin,
         env.APP_URL
       );
+      try {
 
       if (url.pathname.startsWith('/api/media/file/')) {
         const rawKey = url.pathname.slice('/api/media/file/'.length);
@@ -5645,6 +5646,10 @@ export default {
         404,
         corsOrigin
       );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 220) : 'Unexpected API error.';
+        return scopedErrorResponse('INTERNAL_SERVER_ERROR', msg || 'Unexpected API error.', 500, corsOrigin);
+      }
     }
 
     if (url.pathname === '/robots.txt') {

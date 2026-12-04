@@ -2530,33 +2530,37 @@ const NON_D1_BINDING_KEYS = new Set([
 
 export function isD1BindingCandidate(val: unknown): val is D1DatabaseLike {
   if (!val || (typeof val !== 'object' && typeof val !== 'function')) return false;
-  const obj = val as Record<string, unknown> & { constructor?: { name?: unknown } };
-  const ctorName = typeof obj.constructor?.name === 'string' ? obj.constructor.name : '';
-  if (ctorName && NON_D1_CONSTRUCTOR_NAMES.has(ctorName)) {
-    return false;
-  }
-  // Reject Cloudflare RPC Fetcher/Service proxies (including ASSETS where arbitrary props report 'function')
-  if (typeof obj.fetch === 'function') {
-    return false;
-  }
-  // Reject R2/KV bindings which expose get/put alongside arbitrary RPC traps
-  if (typeof obj.get === 'function' && typeof obj.put === 'function') {
-    return false;
-  }
-  if (typeof obj.prepare !== 'function' || typeof obj.batch !== 'function') {
-    return false;
-  }
-  if (ctorName === 'D1Database') {
-    return true;
-  }
-  // Allow plain Object D1 mocks in tests as long as they don't act like an RPC Proxy for unknown methods
-  if (!ctorName || ctorName === 'Object') {
+  try {
+    const obj = val as Record<string, unknown> & { constructor?: { name?: unknown } };
+    const ctorName = typeof obj.constructor?.name === 'string' ? obj.constructor.name : '';
+    if (ctorName && NON_D1_CONSTRUCTOR_NAMES.has(ctorName)) {
+      return false;
+    }
+    // Reject Cloudflare RPC Fetcher/Service proxies (including ASSETS where arbitrary props report 'function')
+    if (typeof obj.fetch === 'function') {
+      return false;
+    }
+    // Reject R2/KV bindings which expose get/put alongside arbitrary RPC traps
+    if (typeof obj.get === 'function' && typeof obj.put === 'function') {
+      return false;
+    }
+    if (typeof obj.prepare !== 'function' || typeof obj.batch !== 'function') {
+      return false;
+    }
+    if (ctorName === 'D1Database') {
+      return true;
+    }
+    // Reject any RPC Proxy stub where non-existent property names resolve to callable functions
     if (typeof obj.__hrf_non_existent_rpc_probe__ === 'function') {
       return false;
     }
-    return true;
+    if (!ctorName || ctorName === 'Object') {
+      return true;
+    }
+    return typeof obj.exec === 'function' && typeof obj.dump === 'function';
+  } catch {
+    return false;
   }
-  return typeof obj.exec === 'function' && typeof obj.dump === 'function';
 }
 
 export function resolveD1Binding(rawEnv: Record<string, unknown>): {
@@ -2573,11 +2577,7 @@ export function resolveD1Binding(rawEnv: Record<string, unknown>): {
   }
   for (const [key, val] of Object.entries(rawEnv)) {
     if (NON_D1_BINDING_KEYS.has(key)) continue;
-    if (!val || typeof val !== 'object') continue;
-    const ctorName = typeof (val as { constructor?: { name?: unknown } }).constructor?.name === 'string'
-      ? String((val as { constructor?: { name?: unknown } }).constructor?.name)
-      : '';
-    if (ctorName === 'D1Database' && isD1BindingCandidate(val)) {
+    if (isD1BindingCandidate(val)) {
       return { db: val, bindingName: key };
     }
   }

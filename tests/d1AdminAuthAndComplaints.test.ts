@@ -523,6 +523,14 @@ describe('D1 Admin Auth Lifecycle & Private Complaints Persistence (Real SQLite)
     });
     expect(validResult.db).toBe(realD1Stub as unknown as D1DatabaseLike);
     expect(validResult.bindingName).toBe('DB');
+
+    const customNamedResult = resolveD1Binding({
+      ASSETS: rpcAssetsProxy,
+      PRODUCT_IMAGES: rpcR2Proxy,
+      HRF_PRODUCTION_DATABASE: realD1Stub,
+    });
+    expect(customNamedResult.db).toBe(realD1Stub as unknown as D1DatabaseLike);
+    expect(customNamedResult.bindingName).toBe('HRF_PRODUCTION_DATABASE');
   });
 });
 
