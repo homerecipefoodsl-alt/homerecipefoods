@@ -308,6 +308,9 @@ export function MahmudLoginScreen() {
     signInAdminWithCredentials,
     sendAdminPasswordReset,
     loginLockoutRemainingSec,
+    adminAuthError,
+    clearAdminAuthError,
+    adminLoginInProgress,
   } = useStore();
 
   const [identifier, setIdentifier] = useState('');
@@ -323,11 +326,15 @@ export function MahmudLoginScreen() {
   const [resetMessage, setResetMessage] = useState<string | null>(null);
   const [resetError, setResetError] = useState<string | null>(null);
 
+  const visibleAuthError = authError || adminAuthError;
+  const isSubmitting = submitting || adminLoginInProgress;
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (loginLockoutRemainingSec > 0) return;
+    if (loginLockoutRemainingSec > 0 || isSubmitting) return;
 
     setAuthError(null);
+    clearAdminAuthError();
     setSubmitting(true);
     try {
       await signInAdminWithCredentials(identifier, password, rememberSession);
@@ -468,9 +475,9 @@ export function MahmudLoginScreen() {
             </form>
           ) : (
             <form onSubmit={handleLoginSubmit} className="mt-6 space-y-4">
-              {authError && (
+              {visibleAuthError && (
                 <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-[#B91C1C]">
-                  {authError}
+                  {visibleAuthError}
                 </div>
               )}
 
@@ -494,7 +501,13 @@ export function MahmudLoginScreen() {
                   required
                   autoComplete="username"
                   value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
+                  onChange={(e) => {
+                    setIdentifier(e.target.value);
+                    if (authError || adminAuthError) {
+                      setAuthError(null);
+                      clearAdminAuthError();
+                    }
+                  }}
                   placeholder="Enter username or email"
                   className="w-full rounded-lg border border-[#D6D3D1] bg-[#FAFAF8] px-3.5 py-2.5 text-sm text-[#1C1917] focus:border-[#DC1F26] focus:bg-white focus:outline-none"
                 />
@@ -514,7 +527,13 @@ export function MahmudLoginScreen() {
                     required
                     autoComplete="current-password"
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (authError || adminAuthError) {
+                        setAuthError(null);
+                        clearAdminAuthError();
+                      }
+                    }}
                     placeholder="Enter your password"
                     className="w-full rounded-lg border border-[#D6D3D1] bg-[#FAFAF8] py-2.5 pr-10 pl-3.5 text-sm text-[#1C1917] focus:border-[#DC1F26] focus:bg-white focus:outline-none"
                   />
@@ -558,10 +577,10 @@ export function MahmudLoginScreen() {
 
               <button
                 type="submit"
-                disabled={submitting || loginLockoutRemainingSec > 0}
+                disabled={isSubmitting || loginLockoutRemainingSec > 0}
                 className="mt-2 w-full cursor-pointer rounded-lg bg-[#DC1F26] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#B91C1C] disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {submitting ? 'Authenticating...' : 'Login'}
+                {isSubmitting ? 'Authenticating...' : 'Login'}
               </button>
             </form>
           )}
@@ -598,6 +617,7 @@ export function AdminPage() {
     accountStatus,
     isSuperAdmin,
     adminCheckLoading,
+    adminLoginInProgress,
     firestoreEmpty,
     signOutAdmin,
     seedDemoCatalog,
@@ -1159,7 +1179,7 @@ export function AdminPage() {
     }
   };
 
-  if (!authReady || adminCheckLoading) {
+  if ((!authReady || adminCheckLoading) && !adminLoginInProgress) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAFAF8] px-4 py-24 text-center">
         <div className="mx-auto h-10 w-10 animate-spin rounded-full border-2 border-[#E7E5E4] border-t-[#DC1F26]" />
@@ -1170,7 +1190,7 @@ export function AdminPage() {
 
   const activeUser = user || d1User;
 
-  if (!activeUser) {
+  if (!activeUser || adminLoginInProgress) {
     return <MahmudLoginScreen />;
   }
 

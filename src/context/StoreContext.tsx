@@ -68,6 +68,13 @@ import {
   type WorkerSessionUser,
 } from '../lib/workerApi';
 import {
+  evaluateFirestoreAuthorityDocs,
+  resolveEffectiveAuthorityWithWorkerFallback,
+  sanitizeStaffPermissions,
+  toValidStaffRoleValue,
+  type VerifiedWorkerAuthoritySnapshot,
+} from '../lib/staffAuthority';
+import {
   timestampToMillis,
   type R2StoreCollection,
   type R2StoreCollectionEnvelope,
@@ -295,6 +302,9 @@ interface StoreContextValue {
   isCatalogAdmin: boolean;
   isSupportStaff: boolean;
   adminCheckLoading: boolean;
+  adminLoginInProgress: boolean;
+  adminAuthError: string | null;
+  clearAdminAuthError: () => void;
   adminDocMissing: boolean;
   emailVerificationRequired: boolean;
   loginLockoutRemainingSec: number;
@@ -372,6 +382,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [adminProfile, setAdminProfile] = useState<AdminRecord | null>(null);
   const [accountStatus, setAccountStatus] = useState<AccountStatus>('active');
   const [adminCheckLoading, setAdminCheckLoading] = useState(isFirebaseConfigured);
+  const [adminLoginInProgress, setAdminLoginInProgress] = useState(false);
+  const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
+  const clearAdminAuthError = useCallback(() => setAdminAuthError(null), []);
   const [adminDocMissing, setAdminDocMissing] = useState(false);
   const [emailVerificationRequired, setEmailVerificationRequired] = useState(false);
   const [authRefreshTick, setAuthRefreshTick] = useState(0);
@@ -590,132 +603,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setAdminCheckLoading(true);
       const emailLower = currentUser.email.trim().toLowerCase();
 
-      const isValidStaffRoleValue = (r: unknown): r is StaffRole =>
-        r === 'primary_super_admin' ||
-        r === 'super_admin' ||
-        r === 'admin' ||
-        r === 'manager' ||
-        r === 'editor' ||
-        r === 'moderator' ||
-        r === 'support_agent';
-
       const evaluateAuthorityDocs = (
         adminDocData: AdminRecord | null,
         rbacDocData: RbacRoleEntry | null,
         userStatusValue: AccountStatus
-      ): {
-        role: UserRole;
-        permissions: PermissionKey[];
-        status: AccountStatus;
-        docMissing: boolean;
-      } => {
-        if (userStatusValue === 'disabled' || userStatusValue === 'suspended') {
-          return {
-            role: 'customer',
-            permissions: [],
-            status: userStatusValue,
-            docMissing: false,
-          };
-        }
-
-        const rbacDisabledOrMismatched =
-          rbacDocData !== null &&
-          ((typeof rbacDocData.email === 'string' &&
-            rbacDocData.email.trim() !== '' &&
-            rbacDocData.email.trim().toLowerCase() !== emailLower) ||
-            rbacDocData.status === 'disabled' ||
-            rbacDocData.status === 'suspended');
-
-        if (rbacDisabledOrMismatched) {
-          return {
-            role: 'customer',
-            permissions: [],
-            status: rbacDocData?.status === 'suspended' ? 'suspended' : 'disabled',
-            docMissing: false,
-          };
-        }
-
-        // Primary Authority: /admins/{uid} (with safe fallback to active /rbac_roles/{email} if incomplete)
-        if (adminDocData) {
-          const docEmail =
-            typeof adminDocData.email === 'string'
-              ? adminDocData.email.trim().toLowerCase()
-              : '';
-          if (docEmail && docEmail !== emailLower) {
-            return {
-              role: 'customer',
-              permissions: [],
-              status: 'disabled',
-              docMissing: false,
-            };
-          }
-          const isExplicitlyInactive =
-            adminDocData.active === false ||
-            adminDocData.isActive === false ||
-            adminDocData.status === 'disabled' ||
-            adminDocData.status === 'suspended';
-          if (isExplicitlyInactive) {
-            return {
-              role: 'customer',
-              permissions: [],
-              status: adminDocData.status === 'suspended' ? 'suspended' : 'disabled',
-              docMissing: false,
-            };
-          }
-          const isExplicitlyActive =
-            adminDocData.active === true ||
-            adminDocData.isActive === true ||
-            adminDocData.status === 'active';
-          if (isExplicitlyActive && isValidStaffRoleValue(adminDocData.role)) {
-            return {
-              role: adminDocData.role,
-              permissions: Array.isArray(adminDocData.permissions)
-                ? adminDocData.permissions
-                : rbacDocData && Array.isArray(rbacDocData.permissions)
-                ? rbacDocData.permissions
-                : DEFAULT_ROLE_PERMISSIONS[adminDocData.role] ?? [],
-              status: 'active',
-              docMissing: false,
-            };
-          }
-          // Fall through to rbac_roles if admins/{uid} is not explicitly disabled yet lacks role/active
-          if (!rbacDocData) {
-            return {
-              role: 'customer',
-              permissions: [],
-              status: 'disabled',
-              docMissing: false,
-            };
-          }
-        }
-
-        // Fallback Authority: /rbac_roles/{email}
-        if (rbacDocData) {
-          if (rbacDocData.status !== 'active' || !isValidStaffRoleValue(rbacDocData.role)) {
-            return {
-              role: 'customer',
-              permissions: [],
-              status: rbacDocData.status === 'suspended' ? 'suspended' : 'disabled',
-              docMissing: false,
-            };
-          }
-          return {
-            role: rbacDocData.role,
-            permissions: Array.isArray(rbacDocData.permissions)
-              ? rbacDocData.permissions
-              : DEFAULT_ROLE_PERMISSIONS[rbacDocData.role] ?? [],
-            status: 'active',
-            docMissing: false,
-          };
-        }
-
-        return {
-          role: 'customer',
-          permissions: [],
-          status: 'active',
-          docMissing: true,
-        };
-      };
+      ) =>
+        evaluateFirestoreAuthorityDocs({
+          emailLower,
+          adminDocData,
+          rbacDocData,
+          userStatusValue,
+        });
 
       try {
         const rbacRef = doc(activeDb, 'rbac_roles', emailLower);
@@ -798,17 +696,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         let effectivePerms = initialAuth.permissions;
         let effectiveStatus = initialAuth.status;
         let effectiveDocMissing = initialAuth.docMissing;
+        let verifiedWorkerAuthority: VerifiedWorkerAuthoritySnapshot | null = null;
 
-        if (initialAuth.docMissing) {
+        if (initialAuth.docMissing && initialAuth.status === 'active') {
           try {
             const idTokenForMe = await currentUser.getIdToken();
             const meRes = await fetchCurrentAdminSession(idTokenForMe);
-            const workerRole = toValidStaffRole(meRes?.user?.role);
+            const workerRole = toValidStaffRoleValue(meRes?.user?.role);
             if (meRes?.ok && workerRole) {
               effectiveRole = workerRole;
-              effectivePerms = sanitizeWorkerPermissions(meRes.user.permissions, workerRole);
+              effectivePerms = sanitizeStaffPermissions(meRes.user.permissions, workerRole);
               effectiveStatus = 'active';
               effectiveDocMissing = false;
+              verifiedWorkerAuthority = {
+                role: workerRole,
+                permissions: effectivePerms,
+                user: meRes.user,
+              };
               setAdminProfile({
                 uid: meRes.user.uid || currentUser.uid,
                 email: emailLower,
@@ -844,11 +748,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           // Non-blocking token refresh check
         }
 
-        // Server-side session-init: syncs custom claims for active staff or server-bootstraps
-        // primary super admin admins/{uid} via Admin SDK if FIREBASE_SERVICE_ACCOUNT_JSON is configured,
-        // with a verified client create-only bootstrap fallback when server Admin SDK is unconfigured.
+        // Server-side session-init: syncs custom claims & D1 HttpOnly cookie for active staff
+        // (from Firestore OR Cloudflare D1), or bootstraps primary super admin admins/{uid}.
         if (
-          (initialAuth.status === 'active' && initialAuth.role !== 'customer') ||
+          (effectiveStatus === 'active' && effectiveRole !== 'customer') ||
           (initialAuth.docMissing && emailLower === PRIMARY_SUPER_ADMIN_EMAIL)
         ) {
           void (async () => {
@@ -896,7 +799,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         let liveUserStatus: AccountStatus = userStatusCache;
 
         const syncEffectiveAuthority = () => {
-          const next = evaluateAuthorityDocs(liveAdminDoc, liveRbacDoc, liveUserStatus);
+          const fsEval = evaluateAuthorityDocs(liveAdminDoc, liveRbacDoc, liveUserStatus);
+          const next = resolveEffectiveAuthorityWithWorkerFallback(
+            fsEval,
+            verifiedWorkerAuthority
+          );
           setUserRole(next.role);
           setRbacPermissions(next.permissions);
           setAccountStatus(next.status);
@@ -908,7 +815,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           adminRef,
           (snap) => {
             liveAdminDoc = snap.exists() ? (snap.data() as AdminRecord) : null;
-            setAdminProfile(liveAdminDoc);
+            if (liveAdminDoc) {
+              setAdminProfile(liveAdminDoc);
+            } else if (verifiedWorkerAuthority) {
+              setAdminProfile({
+                uid: verifiedWorkerAuthority.user.uid || currentUser.uid,
+                email: emailLower,
+                username: verifiedWorkerAuthority.user.username || '',
+                display_name:
+                  verifiedWorkerAuthority.user.displayName ||
+                  currentUser.displayName ||
+                  emailLower,
+                role: verifiedWorkerAuthority.role,
+                active: true,
+                isActive: true,
+                status: 'active',
+                permissions: verifiedWorkerAuthority.permissions,
+                created_by: 'cloudflare_d1',
+              });
+            } else {
+              setAdminProfile(null);
+            }
             syncEffectiveAuthority();
           },
           (err) => {
@@ -2151,274 +2078,305 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     password: string,
     rememberSession: boolean
   ): Promise<void> => {
-    const genericError = new Error('Username/email or password is incorrect.');
+    setAdminLoginInProgress(true);
+    setAdminAuthError(null);
+    try {
+      const genericError = new Error('Username/email or password is incorrect.');
 
-    const guard = readLoginGuard();
-    if (guard.lockedUntil > Date.now()) {
-      setLoginLockoutUntil(guard.lockedUntil);
-      throw new Error(
-        'Too many failed login attempts. Please wait before trying again.'
-      );
-    }
-
-    const cleanId = identifier.trim().toLowerCase();
-    if (!cleanId || !password) {
-      throw genericError;
-    }
-
-    let resolvedEmail = cleanId;
-    if (!cleanId.includes('@') && isFirebaseConfigured && db) {
-      try {
-        const usernameSnap = await fetchDocFromServer(doc(db, 'admin_usernames', cleanId));
-        if (usernameSnap.exists()) {
-          const mapping = usernameSnap.data() as AdminUsernameMapping;
-          if (!mapping.active || !mapping.email) {
-            recordFailedAttempt(guard.attempts);
-            throw genericError;
-          }
-          resolvedEmail = mapping.email.trim().toLowerCase();
-        } else if (cleanId === PRIMARY_SUPER_ADMIN_USERNAME) {
-          resolvedEmail = LEGACY_PROTECTED_SUPER_ADMIN_EMAIL;
-        }
-      } catch (err) {
-        if (err === genericError) throw genericError;
-        if (cleanId === PRIMARY_SUPER_ADMIN_USERNAME) {
-          resolvedEmail = LEGACY_PROTECTED_SUPER_ADMIN_EMAIL;
-        }
+      const guard = readLoginGuard();
+      if (guard.lockedUntil > Date.now()) {
+        setLoginLockoutUntil(guard.lockedUntil);
+        throw new Error(
+          'Too many failed login attempts. Please wait before trying again.'
+        );
       }
-    }
 
-    const attemptD1CookieLogin = async (
-      fallbackError?: unknown
-    ): Promise<boolean> => {
-      const identifiers = Array.from(
-        new Set([cleanId, resolvedEmail].filter((v) => Boolean(v && v.trim())))
-      );
-      for (const candidateId of identifiers) {
+      const cleanId = identifier.trim().toLowerCase();
+      if (!cleanId || !password) {
+        throw genericError;
+      }
+
+      let resolvedEmail = cleanId;
+      if (!cleanId.includes('@') && isFirebaseConfigured && db) {
         try {
-          const loginRes = await loginAdminSession(candidateId, password);
-          if (loginRes?.ok && loginRes.user && applyWorkerSessionState(loginRes.user)) {
-            writeLoginGuard({ attempts: 0, lockedUntil: 0 });
-            setLoginLockoutUntil(0);
-            setAuthReady(true);
-            setAdminCheckLoading(false);
-            return true;
+          const usernameSnap = await fetchDocFromServer(doc(db, 'admin_usernames', cleanId));
+          if (usernameSnap.exists()) {
+            const mapping = usernameSnap.data() as AdminUsernameMapping;
+            if (!mapping.active || !mapping.email) {
+              recordFailedAttempt(guard.attempts);
+              throw genericError;
+            }
+            resolvedEmail = mapping.email.trim().toLowerCase();
+          } else if (cleanId === PRIMARY_SUPER_ADMIN_USERNAME) {
+            resolvedEmail = LEGACY_PROTECTED_SUPER_ADMIN_EMAIL;
           }
-        } catch (d1Err) {
-          if (d1Err instanceof WorkerApiError) {
-            if (
-              d1Err.status === 403 ||
-              d1Err.status === 409 ||
-              d1Err.status === 429 ||
-              d1Err.status === 503 ||
-              d1Err.status >= 500
-            ) {
-              throw new Error(d1Err.message);
+        } catch (err) {
+          if (err === genericError) throw genericError;
+          if (cleanId === PRIMARY_SUPER_ADMIN_USERNAME) {
+            resolvedEmail = LEGACY_PROTECTED_SUPER_ADMIN_EMAIL;
+          }
+        }
+      }
+
+      const attemptD1CookieLogin = async (
+        fallbackError?: unknown
+      ): Promise<boolean> => {
+        const identifiers = Array.from(
+          new Set([cleanId, resolvedEmail].filter((v) => Boolean(v && v.trim())))
+        );
+        for (const candidateId of identifiers) {
+          try {
+            const loginRes = await loginAdminSession(candidateId, password);
+            if (loginRes?.ok && loginRes.user && applyWorkerSessionState(loginRes.user)) {
+              writeLoginGuard({ attempts: 0, lockedUntil: 0 });
+              setLoginLockoutUntil(0);
+              setAuthReady(true);
+              setAdminCheckLoading(false);
+              return true;
+            }
+          } catch (d1Err) {
+            if (d1Err instanceof WorkerApiError) {
+              if (
+                d1Err.status === 403 ||
+                d1Err.status === 409 ||
+                d1Err.status === 429 ||
+                d1Err.status === 503 ||
+                d1Err.status >= 500
+              ) {
+                throw new Error(d1Err.message);
+              }
+            }
+            if (!fallbackError && d1Err instanceof Error && d1Err.message && d1Err.message !== 'Invalid email/username or password.') {
+              // Continue to next identifier if 401
             }
           }
-          if (!fallbackError && d1Err instanceof Error && d1Err.message && d1Err.message !== 'Invalid email/username or password.') {
-            // Continue to next identifier if 401
-          }
         }
-      }
-      return false;
-    };
+        return false;
+      };
 
-    if (!isFirebaseConfigured || !auth || !db || !resolvedEmail.includes('@')) {
-      const ok = await attemptD1CookieLogin();
-      if (ok) return;
-      recordFailedAttempt(guard.attempts);
-      throw genericError;
-    }
-
-    await applyAuthPersistence(rememberSession);
-
-    let cred;
-    try {
-      cred = await signInWithEmailAndPassword(auth, resolvedEmail, password);
-    } catch (authErr) {
-      const errCode =
-        authErr && typeof authErr === 'object' && 'code' in authErr
-          ? String((authErr as { code?: unknown }).code || '')
-          : '';
-      const shouldTryD1Fallback =
-        !errCode ||
-        errCode === 'auth/user-not-found' ||
-        errCode === 'auth/invalid-credential' ||
-        errCode === 'auth/invalid-login-credentials' ||
-        errCode === 'auth/wrong-password' ||
-        errCode === 'auth/invalid-email' ||
-        errCode === 'auth/network-request-failed' ||
-        errCode === 'auth/operation-not-allowed' ||
-        errCode === 'auth/unauthorized-domain';
-
-      if (shouldTryD1Fallback) {
-        const d1Succeeded = await attemptD1CookieLogin(authErr);
-        if (d1Succeeded) {
-          return;
-        }
-      }
-
-      const mapped = mapFirebaseAuthError(authErr);
-      if (mapped.countAsFailedAttempt) {
+      if (!isFirebaseConfigured || !auth || !db || !resolvedEmail.includes('@')) {
+        const ok = await attemptD1CookieLogin();
+        if (ok) return;
         recordFailedAttempt(guard.attempts);
+        throw genericError;
       }
-      throw new Error(mapped.message);
-    }
 
-    // Password authentication succeeded; verify provider, token, and RBAC authorization
-    const isPasswordAuth = cred.user.providerData.some(
-      (p) => p.providerId === 'password'
-    );
-    if (!isPasswordAuth) {
-      await signOut(auth);
-      throw new Error('Email/password authentication is required for Admin access.');
-    }
+      await applyAuthPersistence(rememberSession);
 
-    let idToken = '';
-    try {
-      idToken = await cred.user.getIdToken(true);
-    } catch {
-      idToken = await cred.user.getIdToken().catch(() => '');
-    }
-
-    // Reset failed-attempt lockout since Firebase Auth password succeeded
-    writeLoginGuard({ attempts: 0, lockedUntil: 0 });
-    setLoginLockoutUntil(0);
-
-    const emailLower = (cred.user.email || resolvedEmail).trim().toLowerCase();
-
-    // If email is not yet verified, allow MahmudLoginRoute to present the verification screen
-    if (!cred.user.emailVerified) {
-      return;
-    }
-
-    let adminEntry: AdminRecord | null = null;
-    let rbacEntry: RbacRoleEntry | null = null;
-
-    try {
-      const adminSnap = await fetchDocFromServer(doc(db, 'admins', cred.user.uid));
-      if (adminSnap.exists()) {
-        adminEntry = adminSnap.data() as AdminRecord;
-      }
-    } catch {
-      // Non-fatal
-    }
-
-    // Mirror session & issue D1 HttpOnly cookie + bootstrap primary super admin if needed
-    if (idToken) {
+      let cred;
       try {
-        const initResp = await fetch('/api/auth/session-init', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { Authorization: `Bearer ${idToken}` },
-        });
-        if (initResp.ok) {
-          const initJson = (await initResp.json()) as {
-            adminDocCreated?: boolean;
-            role?: string;
-            permissions?: string[];
-          };
-          if (initJson.adminDocCreated) {
-            await cred.user.getIdToken(true).catch(() => undefined);
-            const recheckSnap = await fetchDocFromServer(doc(db, 'admins', cred.user.uid)).catch(() => null);
-            if (recheckSnap && recheckSnap.exists()) {
-              adminEntry = recheckSnap.data() as AdminRecord;
-            }
-          }
-          // Non-blocking sync of verified user's PBKDF2 password hash in D1 so username/D1 login also works seamlessly
-          if (toValidStaffRole(initJson.role)) {
-            void setAdminPassword({ newPassword: password, bearerToken: idToken }).catch(() => undefined);
+        cred = await signInWithEmailAndPassword(auth, resolvedEmail, password);
+      } catch (authErr) {
+        const errCode =
+          authErr && typeof authErr === 'object' && 'code' in authErr
+            ? String((authErr as { code?: unknown }).code || '')
+            : '';
+        const shouldTryD1Fallback =
+          !errCode ||
+          errCode === 'auth/user-not-found' ||
+          errCode === 'auth/invalid-credential' ||
+          errCode === 'auth/invalid-login-credentials' ||
+          errCode === 'auth/wrong-password' ||
+          errCode === 'auth/invalid-email' ||
+          errCode === 'auth/too-many-requests' ||
+          errCode === 'auth/network-request-failed' ||
+          errCode === 'auth/operation-not-allowed' ||
+          errCode === 'auth/unauthorized-domain';
+
+        if (shouldTryD1Fallback) {
+          const d1Succeeded = await attemptD1CookieLogin(authErr);
+          if (d1Succeeded) {
+            return;
           }
         }
-      } catch {
-        // Fall through
+
+        const mapped = mapFirebaseAuthError(authErr);
+        if (mapped.countAsFailedAttempt) {
+          recordFailedAttempt(guard.attempts);
+        }
+        throw new Error(mapped.message);
       }
-    }
 
-    if (!adminEntry && emailLower === PRIMARY_SUPER_ADMIN_EMAIL && cred.user.emailVerified) {
-      adminEntry = await bootstrapPrimarySuperAdminDocs(db, cred.user);
-    }
+      // Password authentication succeeded; verify provider, token, and RBAC/D1 authorization
+      const isPasswordAuth = cred.user.providerData.some(
+        (p) => p.providerId === 'password'
+      );
+      if (!isPasswordAuth) {
+        await signOut(auth);
+        throw new Error('Email/password authentication is required for Admin access.');
+      }
 
-    if (!adminEntry) {
+      let idToken = '';
       try {
-        const rbacSnap = await fetchDocFromServer(doc(db, 'rbac_roles', emailLower));
-        if (rbacSnap.exists()) {
-          rbacEntry = rbacSnap.data() as RbacRoleEntry;
+        idToken = await cred.user.getIdToken(true);
+      } catch {
+        idToken = await cred.user.getIdToken().catch(() => '');
+      }
+
+      // Reset failed-attempt lockout since Firebase Auth password succeeded
+      writeLoginGuard({ attempts: 0, lockedUntil: 0 });
+      setLoginLockoutUntil(0);
+
+      const emailLower = (cred.user.email || resolvedEmail).trim().toLowerCase();
+
+      // If email is not yet verified, allow MahmudLoginRoute to present the verification screen
+      if (!cred.user.emailVerified) {
+        return;
+      }
+
+      let adminEntry: AdminRecord | null = null;
+      let rbacEntry: RbacRoleEntry | null = null;
+
+      try {
+        const adminSnap = await fetchDocFromServer(doc(db, 'admins', cred.user.uid));
+        if (adminSnap.exists()) {
+          adminEntry = adminSnap.data() as AdminRecord;
         }
       } catch {
         // Non-fatal
       }
-    }
 
-    const adminEmailMatches =
-      !adminEntry?.email || adminEntry.email.trim().toLowerCase() === emailLower;
-    const isAdminInactive =
-      adminEntry !== null &&
-      (!adminEmailMatches ||
-        adminEntry.active === false ||
-        adminEntry.isActive === false ||
-        adminEntry.status === 'disabled' ||
-        adminEntry.status === 'suspended');
-    const isAdminActive =
-      adminEntry !== null &&
-      adminEmailMatches &&
-      (adminEntry.active === true ||
-        adminEntry.isActive === true ||
-        adminEntry.status === 'active') &&
-      !isAdminInactive;
-
-    const isRbacInactive =
-      !adminEntry &&
-      rbacEntry !== null &&
-      (rbacEntry.status === 'disabled' || rbacEntry.status === 'suspended');
-    let isRbacActive =
-      !adminEntry &&
-      rbacEntry !== null &&
-      rbacEntry.status === 'active' &&
-      (!rbacEntry.email || rbacEntry.email.trim().toLowerCase() === emailLower);
-
-    // Fallback: verify active D1 staff entry if Firestore lacks the record
-    if (!isAdminActive && !isRbacActive && !isAdminInactive && !isRbacInactive && idToken) {
-      try {
-        const meRes = await fetchCurrentAdminSession(idToken);
-        if (meRes?.ok && toValidStaffRole(meRes.user?.role)) {
-          isRbacActive = true;
-          void setAdminPassword({ newPassword: password, bearerToken: idToken }).catch(() => undefined);
+      // Mirror session & issue D1 HttpOnly cookie + bootstrap primary super admin if needed
+      if (idToken) {
+        try {
+          const initResp = await fetch('/api/auth/session-init', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+          if (initResp.ok) {
+            const initJson = (await initResp.json()) as {
+              adminDocCreated?: boolean;
+              role?: string;
+              permissions?: string[];
+            };
+            if (initJson.adminDocCreated) {
+              await cred.user.getIdToken(true).catch(() => undefined);
+              const recheckSnap = await fetchDocFromServer(doc(db, 'admins', cred.user.uid)).catch(() => null);
+              if (recheckSnap && recheckSnap.exists()) {
+                adminEntry = recheckSnap.data() as AdminRecord;
+              }
+            }
+            // Non-blocking sync of verified user's PBKDF2 password hash in D1 so username/D1 login also works seamlessly
+            if (toValidStaffRole(initJson.role)) {
+              void setAdminPassword({ newPassword: password, bearerToken: idToken }).catch(() => undefined);
+            }
+          }
+        } catch {
+          // Fall through
         }
-      } catch {
-        // Not active in D1 either
       }
-    }
 
-    const isSuspended =
-      adminEntry?.status === 'suspended' || (!adminEntry && rbacEntry?.status === 'suspended');
+      if (!adminEntry && emailLower === PRIMARY_SUPER_ADMIN_EMAIL && cred.user.emailVerified) {
+        adminEntry = await bootstrapPrimarySuperAdminDocs(db, cred.user);
+      }
 
-    if (isAdminInactive || isRbacInactive) {
-      await signOut(auth);
-      throw new Error(
-        isSuspended
-          ? 'This staff account has been suspended. Contact the Super Admin.'
-          : 'This administrator account has been disabled. Contact the Super Admin.'
+      if (!adminEntry) {
+        try {
+          const rbacSnap = await fetchDocFromServer(doc(db, 'rbac_roles', emailLower));
+          if (rbacSnap.exists()) {
+            rbacEntry = rbacSnap.data() as RbacRoleEntry;
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      const adminEmailMatches =
+        !adminEntry?.email || adminEntry.email.trim().toLowerCase() === emailLower;
+      const isAdminInactive =
+        adminEntry !== null &&
+        (!adminEmailMatches ||
+          adminEntry.active === false ||
+          adminEntry.isActive === false ||
+          adminEntry.status === 'disabled' ||
+          adminEntry.status === 'suspended');
+      const isAdminActive =
+        adminEntry !== null &&
+        adminEmailMatches &&
+        (adminEntry.active === true ||
+          adminEntry.isActive === true ||
+          adminEntry.status === 'active' ||
+          (adminEntry.active === undefined &&
+            adminEntry.isActive === undefined &&
+            !adminEntry.status &&
+            adminEntry.isOnline === true)) &&
+        !isAdminInactive;
+
+      const isRbacInactive =
+        !adminEntry &&
+        rbacEntry !== null &&
+        (rbacEntry.status === 'disabled' || rbacEntry.status === 'suspended');
+      let isRbacActive =
+        !adminEntry &&
+        rbacEntry !== null &&
+        rbacEntry.status === 'active' &&
+        (!rbacEntry.email || rbacEntry.email.trim().toLowerCase() === emailLower);
+
+      // Fallback 1: verify active D1 staff entry via Worker /api/auth/me if Firestore lacks the record
+      if (!isAdminActive && !isRbacActive && !isAdminInactive && !isRbacInactive && idToken) {
+        try {
+          const meRes = await fetchCurrentAdminSession(idToken);
+          if (meRes?.ok && toValidStaffRole(meRes.user?.role)) {
+            isRbacActive = true;
+            applyWorkerSessionState(meRes.user);
+            void setAdminPassword({ newPassword: password, bearerToken: idToken }).catch(() => undefined);
+          }
+        } catch {
+          // Try D1 password login fallback below
+        }
+      }
+
+      // Fallback 2: verify D1 credentials directly in case token claims lagged or D1 password matches
+      if (!isAdminActive && !isRbacActive && !isAdminInactive && !isRbacInactive) {
+        const d1DirectOk = await attemptD1CookieLogin().catch((err) => {
+          if (err instanceof Error && err.message) {
+            throw err;
+          }
+          return false;
+        });
+        if (d1DirectOk) {
+          isRbacActive = true;
+        }
+      }
+
+      const isSuspended =
+        adminEntry?.status === 'suspended' || (!adminEntry && rbacEntry?.status === 'suspended');
+
+      if (isAdminInactive || isRbacInactive) {
+        await signOut(auth);
+        throw new Error(
+          isSuspended
+            ? 'এই স্টাফ অ্যাকাউন্টটি সাসপেন্ড করা হয়েছে। অনুগ্রহ করে Super Admin-এর সাথে যোগাযোগ করুন।'
+            : 'এই অ্যাডমিন অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে Super Admin-এর সাথে যোগাযোগ করুন।'
+        );
+      }
+
+      if (!isAdminActive && !isRbacActive) {
+        await signOut(auth);
+        throw new Error(
+          `আপনার ইমেইল (${emailLower})-এর পাসওয়ার্ড সঠিক হলেও Firestore বা Cloudflare D1-এ কোনো সক্রিয় Admin/Manager রেকর্ড পাওয়া যায়নি। Super Admin প্যানেল থেকে এই ইউজারটিকে আবার যুক্ত বা সক্রিয় করুন।`
+        );
+      }
+
+      setAdminAuthError(null);
+      await writeActivityLogInternal(
+        cred.user.uid,
+        emailLower,
+        'login',
+        'auth',
+        cred.user.uid,
+        emailLower,
+        'Admin portal email/password login'
       );
+    } catch (err) {
+      const normalizedErr =
+        err instanceof Error ? err : new Error('Username/email or password is incorrect.');
+      setAdminAuthError(normalizedErr.message);
+      throw normalizedErr;
+    } finally {
+      setAdminLoginInProgress(false);
     }
-
-    if (!isAdminActive && !isRbacActive) {
-      await signOut(auth);
-      throw new Error(
-        `Signed in as ${emailLower}, but no active admins/${cred.user.uid} (or fallback rbac_roles) record was found in Firestore.`
-      );
-    }
-
-    await writeActivityLogInternal(
-      cred.user.uid,
-      emailLower,
-      'login',
-      'auth',
-      cred.user.uid,
-      emailLower,
-      'Admin portal email/password login'
-    );
   };
 
   const resendAdminVerificationEmail = async (): Promise<void> => {
@@ -3293,6 +3251,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         isCatalogAdmin,
         isSupportStaff,
         adminCheckLoading,
+        adminLoginInProgress,
+        adminAuthError,
+        clearAdminAuthError,
         adminDocMissing,
         emailVerificationRequired,
         loginLockoutRemainingSec,

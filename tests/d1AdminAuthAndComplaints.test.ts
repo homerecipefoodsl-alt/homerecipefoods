@@ -24,6 +24,10 @@ import {
   type D1PreparedStatementLike,
   type D1ResultLike,
 } from '../shared/d1Store';
+import {
+  evaluateFirestoreAuthorityDocs,
+  resolveEffectiveAuthorityWithWorkerFallback,
+} from '../src/lib/staffAuthority';
 
 function createRealSqliteD1Database(): { db: D1DatabaseLike; close: () => void } {
   const sqlite = new Database(':memory:');
@@ -532,5 +536,112 @@ describe('D1 Admin Auth Lifecycle & Private Complaints Persistence (Real SQLite)
     expect(customNamedResult.db).toBe(realD1Stub as unknown as D1DatabaseLike);
     expect(customNamedResult.bindingName).toBe('HRF_PRODUCTION_DATABASE');
   });
+
+  it('resolves D1 staff by email when Firebase UID differs from synthetic D1 UID and preserves role across empty Firestore snapshots', async () => {
+    const { db, close } = createRealSqliteD1Database();
+    try {
+      await upsertAdminWithRbacD1({
+        db,
+        uid: 'adm_synthetic_abdullah',
+        email: 'abdullah@hrf.com',
+        name: 'Abdullah',
+        displayName: 'Abdullah',
+        role: 'manager',
+        permissions: ['dashboard_view', 'complaints_manage', 'products_view'],
+        status: 'active',
+        creatorEmail: 'homerecipefoods.l@gmail.com',
+      });
+      await setAdminPasswordD1({
+        db,
+        targetUidOrEmail: 'abdullah@hrf.com',
+        newPassword: 'ManagerPass#2026',
+      });
+
+      // Simulate Firebase token UID that differs from synthetic adm_ UID in D1
+      const staffFromBearerEmail = await getActiveStaffFromD1(db, {
+        uid: 'firebase_auth_uid_abdullah_xyz',
+        email: 'ABDULLAH@hrf.com',
+      });
+      expect(staffFromBearerEmail !== null).toBe(true);
+      expect(staffFromBearerEmail?.allowed).toBe(true);
+      expect(staffFromBearerEmail?.role).toBe('manager');
+      expect(staffFromBearerEmail?.email).toBe('abdullah@hrf.com');
+
+      // Simulate onSnapshot emitting missing Firestore docs (null, null): must keep D1 manager role
+      const emptyFsEval = evaluateFirestoreAuthorityDocs({
+        emailLower: 'abdullah@hrf.com',
+        adminDocData: null,
+        rbacDocData: null,
+        userStatusValue: 'active',
+      });
+      expect(emptyFsEval.docMissing).toBe(true);
+      expect(emptyFsEval.role).toBe('customer');
+
+      const mergedActive = resolveEffectiveAuthorityWithWorkerFallback(emptyFsEval, {
+        role: 'manager',
+        permissions: ['dashboard_view', 'complaints_manage', 'products_view'],
+        user: {
+          uid: staffFromBearerEmail!.uid,
+          email: 'abdullah@hrf.com',
+          role: 'manager',
+          permissions: ['dashboard_view', 'complaints_manage', 'products_view'],
+        },
+      });
+      expect(mergedActive.usedWorkerFallback).toBe(true);
+      expect(mergedActive.role).toBe('manager');
+      expect(mergedActive.status).toBe('active');
+      expect(mergedActive.docMissing).toBe(false);
+
+      // Simulate Firestore explicitly suspending the account: must override D1 fallback
+      const suspendedFsEval = evaluateFirestoreAuthorityDocs({
+        emailLower: 'abdullah@hrf.com',
+        adminDocData: null,
+        rbacDocData: {
+          email: 'abdullah@hrf.com',
+          uid: 'firebase_auth_uid_abdullah_xyz',
+          displayName: 'Abdullah',
+          role: 'manager',
+          status: 'suspended',
+          permissions: [],
+          addedByEmail: 'homerecipefoods.l@gmail.com',
+          createdAt: '',
+          updatedAt: '',
+        },
+        userStatusValue: 'active',
+      });
+      const mergedSuspended = resolveEffectiveAuthorityWithWorkerFallback(suspendedFsEval, {
+        role: 'manager',
+        permissions: ['dashboard_view', 'complaints_manage'],
+        user: {
+          uid: 'adm_synthetic_abdullah',
+          email: 'abdullah@hrf.com',
+          role: 'manager',
+          permissions: ['dashboard_view', 'complaints_manage'],
+        },
+      });
+      expect(mergedSuspended.usedWorkerFallback).toBe(false);
+      expect(mergedSuspended.role).toBe('customer');
+      expect(mergedSuspended.status).toBe('suspended');
+
+      // Supports legacy isOnline: true admins docs cleanly
+      const legacyOnlineEval = evaluateFirestoreAuthorityDocs({
+        emailLower: 'editor@hrf.com',
+        adminDocData: {
+          uid: 'legacy_uid',
+          email: 'editor@hrf.com',
+          display_name: 'Legacy Editor',
+          role: 'editor',
+          isOnline: true,
+        },
+        rbacDocData: null,
+        userStatusValue: 'active',
+      });
+      expect(legacyOnlineEval.role).toBe('editor');
+      expect(legacyOnlineEval.status).toBe('active');
+    } finally {
+      close();
+    }
+  });
 });
+
 

@@ -262,6 +262,7 @@ function MahmudLoginRoute() {
     d1User,
     authReady,
     adminCheckLoading,
+    adminLoginInProgress,
     adminDocMissing,
     staffRole,
     accountStatus,
@@ -273,7 +274,7 @@ function MahmudLoginRoute() {
 
   const activeSession = user || d1User;
 
-  if (!authReady || adminCheckLoading) {
+  if ((!authReady || adminCheckLoading) && !adminLoginInProgress) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#FAFAF8] px-4 py-24 text-center">
         <div className="mx-auto h-9 w-9 animate-spin rounded-full border-2 border-[#E7E5E4] border-t-[#DC1F26]" />
@@ -283,11 +284,11 @@ function MahmudLoginRoute() {
     );
   }
 
-  if (activeSession && staffRole && accountStatus === 'active') {
+  if (!adminLoginInProgress && activeSession && staffRole && accountStatus === 'active') {
     return <Navigate to="/mahmud/dashboard" replace />;
   }
 
-  if (activeSession && (!staffRole || accountStatus !== 'active')) {
+  if (!adminLoginInProgress && activeSession && (!staffRole || accountStatus !== 'active')) {
     return (
       <UnauthorizedAdminCard
         email={activeSession.email}

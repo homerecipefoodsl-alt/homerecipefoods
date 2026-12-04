@@ -633,6 +633,7 @@ interface R2StoreStaffVerificationResult extends R2StaffAuthorityContext {
   canManageManagers: boolean;
   adminDocExists: boolean;
   quotaExceeded?: boolean;
+  explicitlyDisabled?: boolean;
 }
 
 const VALID_STAFF_ROLES_SET = new Set<string>([
@@ -741,7 +742,7 @@ async function resolveUnifiedStaffAuthorityWorker(params: {
         rawStatus === 'inactive' ||
         rawStatus === 'revoked';
       if (explicitlyDisabled) {
-        return { ...baseDeny(false), adminDocExists: true };
+        return { ...baseDeny(false), adminDocExists: true, explicitlyDisabled: true };
       }
     }
 
@@ -755,7 +756,7 @@ async function resolveUnifiedStaffAuthorityWorker(params: {
         rawStatus === 'inactive' ||
         rawStatus === 'revoked';
       if (explicitlyDisabled) {
-        return { ...baseDeny(false), adminDocExists };
+        return { ...baseDeny(false), adminDocExists, explicitlyDisabled: true };
       }
     }
 
@@ -885,7 +886,9 @@ async function verifyCallerStaffAuthorityWorker(
   canManageManagers: boolean;
   role: string;
   status: string;
+  permissions: string[];
   adminDocExists: boolean;
+  explicitlyDisabled?: boolean;
 }> {
   const resolved = await resolveUnifiedStaffAuthorityWorker({
     idToken,
@@ -901,7 +904,9 @@ async function verifyCallerStaffAuthorityWorker(
     canManageManagers: resolved.canManageManagers,
     role: resolved.role,
     status: resolved.status,
+    permissions: resolved.permissions,
     adminDocExists: resolved.adminDocExists,
+    explicitlyDisabled: resolved.explicitlyDisabled,
   };
 }
 
@@ -1652,6 +1657,38 @@ async function handleSessionInit(
       firestoreDatabaseId,
       decoded.uid
     );
+
+    // If Firestore lacks active staff records (and did not explicitly disable the account),
+    // fall back to Cloudflare D1 staff registry so D1-created managers/editors also receive session & cookies.
+    if (
+      env.DB &&
+      authority.status !== 'active' &&
+      !authority.explicitlyDisabled
+    ) {
+      try {
+        await ensureWorkerD1Schema(env.DB);
+        const d1Staff = await getActiveStaffFromD1(env.DB, {
+          uid: decoded.uid,
+          email: decoded.email,
+        });
+        if (d1Staff) {
+          authority = {
+            allowed: d1Staff.isSuperAdmin || d1Staff.canManageManagers,
+            isPrimarySuperAdmin: d1Staff.isPrimarySuperAdmin,
+            isSuperAdmin: d1Staff.isSuperAdmin,
+            canManageManagers: d1Staff.canManageManagers,
+            role: d1Staff.role,
+            status: 'active',
+            permissions: d1Staff.permissions,
+            adminDocExists: authority.adminDocExists,
+            explicitlyDisabled: false,
+          };
+        }
+      } catch {
+        // Non-blocking D1 lookup
+      }
+    }
+
     const saCheck = inspectSharedServiceAccountConfig(
       env.FIREBASE_SERVICE_ACCOUNT_JSON,
       SHARED_EXPECTED_FIREBASE_PROJECT_ID || projectId
@@ -1952,6 +1989,7 @@ async function handleSessionInit(
         adminDocCreated,
         adminDocPath,
         adminRole: authority.role,
+        permissions: authority.permissions,
         hasAdminCredentials: Boolean((saCheck.ok && cryptoInitialized) || env.DB),
         firebaseAdminReady: saCheck.ok && cryptoInitialized,
         d1Ready: Boolean(env.DB),
@@ -5343,11 +5381,57 @@ async function handleD1RestRoutesWorkerInner(
       }
 
       if (typeof body.newPassword === 'string' && body.newPassword.length >= 8) {
+        const pwEmail = targetEmailLower || String(existing?.email || targetId).trim().toLowerCase();
         await setAdminPasswordD1({
           db: env.DB!,
-          targetUidOrEmail: targetEmailLower || targetId,
+          targetUidOrEmail: pwEmail,
           newPassword: body.newPassword,
         });
+        // Also sync Firebase Auth password when Admin SDK is configured so Firebase & D1 passwords match
+        try {
+          const { projectId } = getFirebaseRuntimeConfig(env);
+          const saCheck = inspectSharedServiceAccountConfig(
+            env.FIREBASE_SERVICE_ACCOUNT_JSON,
+            SHARED_EXPECTED_FIREBASE_PROJECT_ID || projectId
+          );
+          if (saCheck.ok) {
+            const adminToken = await getGoogleAdminAccessTokenWorker(saCheck.config);
+            let fbUid =
+              typeof existing?.uid === 'string' && existing.uid && !existing.uid.startsWith('adm_')
+                ? existing.uid
+                : !targetId.includes('@') && !targetId.startsWith('adm_')
+                ? targetId
+                : '';
+            if (!fbUid && pwEmail.includes('@')) {
+              const lookup = await lookupFirebaseAuthUserByEmailWorker({
+                adminToken,
+                projectId: saCheck.config.project_id,
+                email: pwEmail,
+              });
+              if (lookup.ok) fbUid = lookup.uid;
+            }
+            if (fbUid) {
+              await fetch(
+                `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+                  saCheck.config.project_id
+                )}/accounts:update`,
+                {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${adminToken}`,
+                  },
+                  body: JSON.stringify({
+                    localId: fbUid,
+                    password: body.newPassword,
+                  }),
+                }
+              );
+            }
+          }
+        } catch {
+          // Non-blocking Firebase Auth password sync
+        }
       }
 
       await recordActivityLogD1(env.DB!, {

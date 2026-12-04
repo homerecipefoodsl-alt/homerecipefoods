@@ -127,7 +127,7 @@ export interface RbacRoleEntry {
 export interface AdminRecord {
   uid: string;
   email: string;
-  username: string;
+  username?: string;
   name?: string;
   display_name: string;
   phone?: string;
@@ -135,8 +135,9 @@ export interface AdminRecord {
   manager_title?: string;
   permissions?: PermissionKey[];
   role: StaffRole;
-  active: boolean;
+  active?: boolean;
   isActive?: boolean;
+  isOnline?: boolean;
   status?: AccountStatus;
   created_by?: string;
   created_at?: unknown;
