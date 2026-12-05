@@ -19,11 +19,14 @@ import {
   createComplaintD1,
   deleteAdminD1,
   deleteAiKnowledgeD1,
+  deleteApplicationD1,
   deleteCategoryD1,
   deleteComplaintD1,
   deleteGreetingD1,
   deleteHeroBannerD1,
   deleteHomepageSectionD1,
+  deleteJobD1,
+  deleteJobExamD1,
   deleteMediaItemD1,
   deleteOccasionD1,
   deleteOutletD1,
@@ -32,24 +35,32 @@ import {
   ensureD1SchemaD1,
   getActiveStaffFromD1,
   getD1StoreCollectionEnvelope,
+  getJobBySlugOrIdD1,
   getProductByIdD1,
   getSiteSettingsD1,
   hasD1Permission,
+  isJobInactiveInD1,
   isValidD1RecordId,
   loginAdminWithPasswordD1,
+  lookupApplicationStatusD1,
   queryAdminsD1,
   queryApplicationsD1,
   queryCategoriesD1,
   queryComplaintsD1,
   queryHeroBannersD1,
+  queryInactiveJobIdsD1,
+  queryJobExamsD1,
   queryJobsD1,
   queryOutletsD1,
   queryProductsD1,
   recordActivityLogD1,
+  RecruitmentD1Error,
   resolveD1Binding,
   revokeAdminSessionD1,
   setAdminPasswordD1,
+  submitApplicationD1,
   updateAdminStatusD1,
+  updateApplicationD1,
   updateComplaintD1,
   upsertAdminWithRbacD1,
   upsertAiKnowledgeD1,
@@ -58,6 +69,7 @@ import {
   upsertHeroBannerD1,
   upsertHomepageSectionD1,
   upsertJobD1,
+  upsertJobExamD1,
   upsertMediaItemD1,
   upsertOccasionD1,
   upsertOutletD1,
@@ -4902,7 +4914,7 @@ async function handleD1RestRoutesWorkerInner(
     }
   }
 
-  // Jobs & Applications
+  // Jobs, Applications, Status Tracker & Exam Templates
   if (path === '/api/jobs') {
     const missing = await requireD1();
     if (missing) return missing;
@@ -4913,47 +4925,305 @@ async function handleD1RestRoutesWorkerInner(
         if (auth.ok === false) return auth.response;
       }
       const items = await queryJobsD1(env.DB!, includeHidden);
-      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+      const inactiveIds = includeHidden ? [] : await queryInactiveJobIdsD1(env.DB!);
+      return scopedJsonResponse({ ok: true, items, inactiveIds }, 200, corsOrigin);
     }
     if (method === 'POST') {
       const auth = await requirePerm('recruitment_manage');
       if (auth.ok === false) return auth.response;
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      const id = String(body.id || `job-${Date.now()}`).trim();
-      await upsertJobD1(env.DB!, id, body, auth.staff.email);
-      return scopedJsonResponse({ ok: true, id }, 201, corsOrigin);
+      const id = String(body.id || `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`).trim();
+      if (!isValidD1RecordId(id)) {
+        return scopedErrorResponse('INVALID_RECORD_ID', 'Invalid job circular ID.', 400, corsOrigin);
+      }
+      const fallbackJob =
+        body.fallbackJob && typeof body.fallbackJob === 'object'
+          ? (body.fallbackJob as Record<string, unknown>)
+          : undefined;
+      const jobData = { ...body };
+      delete jobData.fallbackJob;
+      const item = await upsertJobD1(env.DB!, id, jobData, auth.staff.email, fallbackJob);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'create',
+        module: 'jobPostings',
+        recordId: id,
+        details: { title: item.title, status: item.status },
+      });
+      return scopedJsonResponse({ ok: true, id, item }, 201, corsOrigin);
     }
   }
   const jobMatch = path.match(/^\/api\/jobs\/([a-zA-Z0-9_-]{1,128})$/);
   if (jobMatch) {
     const missing = await requireD1();
     if (missing) return missing;
-    const id = jobMatch[1];
+    const idOrSlug = jobMatch[1];
+    if (method === 'GET') {
+      const includeHidden = url.searchParams.get('includeHidden') === '1';
+      if (includeHidden) {
+        const auth = await requirePerm('recruitment_manage');
+        if (auth.ok === false) return auth.response;
+      }
+      const item = await getJobBySlugOrIdD1(env.DB!, idOrSlug, includeHidden);
+      if (!item) {
+        const inactive = !includeHidden && (await isJobInactiveInD1(env.DB!, idOrSlug));
+        return scopedErrorResponse(
+          inactive ? 'JOB_INACTIVE' : 'NOT_FOUND',
+          inactive ? 'This job circular is no longer active.' : 'Job circular not found.',
+          404,
+          corsOrigin
+        );
+      }
+      return scopedJsonResponse({ ok: true, item }, 200, corsOrigin);
+    }
     if (method === 'PATCH') {
       const auth = await requirePerm('recruitment_manage');
       if (auth.ok === false) return auth.response;
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      await upsertJobD1(env.DB!, id, body, auth.staff.email);
-      return scopedJsonResponse({ ok: true, id }, 200, corsOrigin);
+      const fallbackJob =
+        body.fallbackJob && typeof body.fallbackJob === 'object'
+          ? (body.fallbackJob as Record<string, unknown>)
+          : undefined;
+      const patchData = { ...body };
+      delete patchData.fallbackJob;
+      const item = await upsertJobD1(env.DB!, idOrSlug, patchData, auth.staff.email, fallbackJob);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'update',
+        module: 'jobPostings',
+        recordId: idOrSlug,
+        details: { status: item.status, deleted: item.deleted },
+      });
+      return scopedJsonResponse({ ok: true, id: idOrSlug, item }, 200, corsOrigin);
     }
     if (method === 'DELETE') {
-      const auth = await requirePerm('recruitment_manage');
+      const hardDelete = url.searchParams.get('hard') === '1';
+      const auth = await requirePerm('recruitment_manage', hardDelete);
       if (auth.ok === false) return auth.response;
-      await env.DB!
-        .prepare('UPDATE job_postings SET deleted = 1, updated_at = ? WHERE id = ?')
-        .bind(new Date().toISOString(), id)
-        .run();
-      return scopedJsonResponse({ ok: true, deletedId: id }, 200, corsOrigin);
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const fallbackJob =
+        body.fallbackJob && typeof body.fallbackJob === 'object'
+          ? (body.fallbackJob as Record<string, unknown>)
+          : undefined;
+      const res = await deleteJobD1(env.DB!, idOrSlug, hardDelete, fallbackJob);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: res.mode === 'deleted' ? 'delete' : 'archive',
+        module: 'jobPostings',
+        recordId: idOrSlug,
+      });
+      return scopedJsonResponse({ ok: true, deletedId: idOrSlug, mode: res.mode }, 200, corsOrigin);
     }
   }
 
-  if (path === '/api/applications' && method === 'GET') {
+  if (path === '/api/applications/status' && (method === 'GET' || method === 'POST')) {
     const missing = await requireD1();
     if (missing) return missing;
-    const auth = await requirePerm('recruitment_manage');
+    const clientIp =
+      request.headers.get('cf-connecting-ip')?.trim() ||
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'worker-ip';
+    const rate = checkAdminRateLimit(`app_status:${clientIp}`);
+    if (rate.allowed === false) {
+      return scopedErrorResponse(rate.code, rate.message, rate.status, corsOrigin);
+    }
+    const body =
+      method === 'POST'
+        ? ((await request.json().catch(() => ({}))) as Record<string, unknown>)
+        : {};
+    const code = String(url.searchParams.get('code') || body.code || '').trim().toUpperCase();
+    const mobile = String(url.searchParams.get('mobile') || body.mobile || '').trim();
+    if (!code || !mobile) {
+      return scopedErrorResponse(
+        'VALIDATION_ERROR',
+        'Application ID and mobile number are required.',
+        400,
+        corsOrigin
+      );
+    }
+    const lookup = await lookupApplicationStatusD1(env.DB!, code, mobile);
+    if (lookup.ok === false) {
+      if (lookup.code === 'MOBILE_MISMATCH') {
+        return scopedErrorResponse(
+          'MOBILE_MISMATCH',
+          'Application ID and mobile number do not match.',
+          403,
+          corsOrigin
+        );
+      }
+      return scopedErrorResponse(
+        'NOT_FOUND',
+        'Application ID not found.',
+        404,
+        corsOrigin
+      );
+    }
+    return scopedJsonResponse({ ok: true, summary: lookup.summary }, 200, corsOrigin);
+  }
+
+  if (path === '/api/applications') {
+    const missing = await requireD1();
+    if (missing) return missing;
+    if (method === 'GET') {
+      const auth = await requirePerm('recruitment_manage');
+      if (auth.ok === false) return auth.response;
+      const items = await queryApplicationsD1(env.DB!);
+      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    }
+    if (method === 'POST') {
+      const clientIp =
+        request.headers.get('cf-connecting-ip')?.trim() ||
+        request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+        'worker-ip';
+      const rate = checkAdminRateLimit(`apply:${clientIp}`);
+      if (rate.allowed === false) {
+        return scopedErrorResponse(rate.code, rate.message, rate.status, corsOrigin);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      try {
+        const result = await submitApplicationD1(env.DB!, body);
+        return scopedJsonResponse(
+          {
+            ok: true,
+            id: result.id,
+            applicationCode: result.applicationCode,
+            item: result.item,
+          },
+          201,
+          corsOrigin
+        );
+      } catch (err) {
+        if (err instanceof RecruitmentD1Error) {
+          return scopedErrorResponse(err.code, err.message, err.status, corsOrigin);
+        }
+        throw err;
+      }
+    }
+  }
+
+  const appMatch = path.match(/^\/api\/applications\/([a-zA-Z0-9_-]{1,128})$/);
+  if (appMatch) {
+    const missing = await requireD1();
+    if (missing) return missing;
+    const appId = appMatch[1];
+    if (method === 'PATCH') {
+      const auth = await requirePerm('recruitment_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const fallbackApplication =
+        body.fallbackApplication && typeof body.fallbackApplication === 'object'
+          ? (body.fallbackApplication as Record<string, unknown>)
+          : undefined;
+      const updated = await updateApplicationD1(env.DB!, appId, {
+        status: typeof body.status === 'string' ? body.status : undefined,
+        shortlisted: typeof body.shortlisted === 'boolean' ? body.shortlisted : undefined,
+        adminNotes: typeof body.adminNotes === 'string' ? body.adminNotes : undefined,
+        notes: typeof body.notes === 'string' ? body.notes : undefined,
+        reviewedBy:
+          typeof body.reviewedBy === 'string' ? body.reviewedBy : auth.staff.email,
+        reviewedAt:
+          typeof body.reviewedAt === 'string' ? body.reviewedAt : new Date().toISOString(),
+        statusHistory: Array.isArray(body.statusHistory) ? body.statusHistory : undefined,
+        exam:
+          body.exam && typeof body.exam === 'object'
+            ? (body.exam as Record<string, unknown>)
+            : body.exam === null
+            ? null
+            : undefined,
+        interview:
+          body.interview && typeof body.interview === 'object'
+            ? (body.interview as Record<string, unknown>)
+            : body.interview === null
+            ? null
+            : undefined,
+        archived: typeof body.archived === 'boolean' ? body.archived : undefined,
+        deleted: typeof body.deleted === 'boolean' ? body.deleted : undefined,
+        fallbackApplication,
+      });
+      if (!updated) {
+        return scopedErrorResponse('NOT_FOUND', 'Application record not found.', 404, corsOrigin);
+      }
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'update',
+        module: 'jobApplications',
+        recordId: appId,
+        details: { status: updated.status },
+      });
+      return scopedJsonResponse({ ok: true, id: appId, item: updated }, 200, corsOrigin);
+    }
+    if (method === 'DELETE') {
+      const auth = await requirePerm('recruitment_manage', true);
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as {
+        applicationCode?: string;
+        jobId?: string;
+        mobile?: string;
+        nidNumber?: string;
+      };
+      await deleteApplicationD1(env.DB!, appId, body);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'delete',
+        module: 'jobApplications',
+        recordId: appId,
+      });
+      return scopedJsonResponse({ ok: true, deletedId: appId }, 200, corsOrigin);
+    }
+  }
+
+  if (path === '/api/job-exams') {
+    const missing = await requireD1();
+    if (missing) return missing;
+    if (method === 'GET') {
+      const auth = await requirePerm('recruitment_manage');
+      if (auth.ok === false) return auth.response;
+      const items = await queryJobExamsD1(env.DB!);
+      return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    }
+    if (method === 'POST') {
+      const auth = await requirePerm('recruitment_manage');
+      if (auth.ok === false) return auth.response;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const id = String(
+        body.id || `exam_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      ).trim();
+      if (!isValidD1RecordId(id)) {
+        return scopedErrorResponse('INVALID_RECORD_ID', 'Invalid exam ID.', 400, corsOrigin);
+      }
+      const item = await upsertJobExamD1(env.DB!, id, body, auth.staff.email);
+      await recordActivityLogD1(env.DB!, {
+        adminUid: auth.staff.uid,
+        adminEmail: auth.staff.email,
+        action: 'create',
+        module: 'jobExams',
+        recordId: id,
+        details: { title: item.title, jobId: item.jobId },
+      });
+      return scopedJsonResponse({ ok: true, id, item }, 201, corsOrigin);
+    }
+  }
+  const examMatch = path.match(/^\/api\/job-exams\/([a-zA-Z0-9_-]{1,128})$/);
+  if (examMatch && method === 'DELETE') {
+    const missing = await requireD1();
+    if (missing) return missing;
+    const auth = await requirePerm('recruitment_manage', true);
     if (auth.ok === false) return auth.response;
-    const items = await queryApplicationsD1(env.DB!);
-    return scopedJsonResponse({ ok: true, items }, 200, corsOrigin);
+    const examId = examMatch[1];
+    await deleteJobExamD1(env.DB!, examId);
+    await recordActivityLogD1(env.DB!, {
+      adminUid: auth.staff.uid,
+      adminEmail: auth.staff.email,
+      action: 'delete',
+      module: 'jobExams',
+      recordId: examId,
+    });
+    return scopedJsonResponse({ ok: true, deletedId: examId }, 200, corsOrigin);
   }
 
   // Complaints & Contact

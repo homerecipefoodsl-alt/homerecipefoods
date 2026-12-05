@@ -213,7 +213,8 @@ service cloud.firestore {
     }
 
     function isRecruitmentStaff() {
-      return hasPermission('recruitment_manage')
+      return isSuperAdmin()
+        || hasPermission('recruitment_manage')
         || (hasActiveAdminDoc() && normalizedStaffRole(adminDoc()) == 'admin')
         || (hasActiveRbacDoc() && normalizedStaffRole(rbacDoc()) == 'admin');
     }
@@ -1957,6 +1958,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/jobPostings/$(incoming().jobId))
+        && ('status' in get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data)
         && get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data.status == 'Published'
         && !('deleted' in get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data
           && get(/databases/$(database)/documents/jobPostings/$(incoming().jobId)).data.deleted == true);

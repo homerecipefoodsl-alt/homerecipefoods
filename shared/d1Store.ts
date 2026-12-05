@@ -1669,17 +1669,61 @@ export async function queryHeroBannersD1(
   }));
 }
 
-export async function queryJobsD1(
-  db: D1DatabaseLike,
-  includeHidden = false
-): Promise<Record<string, unknown>[]> {
-  const whereClause = includeHidden ? 'WHERE deleted = 0' : "WHERE deleted = 0 AND status = 'Published'";
-  const res = await db
-    .prepare(
-      `SELECT id, slug, title, title_en, department, category, vacancies, salary, salary_type, workplace, employment_type, working_hours, description, responsibilities_json, requirements_json, education_requirement, experience_requirement, benefits_json, start_date, deadline, status, contact_info, instructions, deleted, created_by, created_at, updated_at FROM job_postings ${whereClause} ORDER BY created_at DESC`
-    )
-    .all();
-  return (res.results || []).map((row) => ({
+export function normalizeBdMobileD1(raw: string): string {
+  return String(raw || '').replace(/[\s\-()]/g, '').replace(/^\+?88/, '');
+}
+
+export function normalizeNidD1(raw: string): string {
+  return String(raw || '').replace(/[\s-]/g, '').trim();
+}
+
+export async function computeSha256HexD1(input: string): Promise<string> {
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
+    const encoded = new TextEncoder().encode(input);
+    const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', encoded);
+    return toHex(new Uint8Array(hashBuffer));
+  }
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${(h >>> 0).toString(16).padStart(8, '0')}${input.length.toString(16).padStart(8, '0')}`;
+}
+
+export async function computeMobileVerificationHashD1(rawMobile: string): Promise<string> {
+  return computeSha256HexD1(`hrf-status::${normalizeBdMobileD1(rawMobile)}`);
+}
+
+export async function computeJobApplicationLockD1(
+  jobId: string,
+  rawValue: string,
+  keyType: 'mobile' | 'nid' = 'mobile'
+): Promise<{ lockId: string; keyHash: string }> {
+  const normalized =
+    keyType === 'nid' ? normalizeNidD1(rawValue) : normalizeBdMobileD1(rawValue);
+  const keyHash = await computeSha256HexD1(`${jobId}::${keyType}::${normalized}`);
+  const safeJobPrefix = jobId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const prefix = keyType === 'nid' ? 'n' : 'm';
+  return {
+    lockId: `${safeJobPrefix}__${prefix}_${keyHash.slice(0, 32)}`,
+    keyHash,
+  };
+}
+
+function getBangladeshTodayIsoD1(): string {
+  return new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function formatDateEnD1(isoDate: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate;
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${String(d).padStart(2, '0')} ${months[(m || 1) - 1] || 'Jan'} ${y}`;
+}
+
+function mapJobRowD1(row: Record<string, unknown>): Record<string, unknown> {
+  return {
     id: String(row.id),
     slug: String(row.slug || row.id),
     title: String(row.title || ''),
@@ -1707,17 +1751,115 @@ export async function queryJobsD1(
     createdBy: String(row.created_by || ''),
     createdAt: String(row.created_at || ''),
     updatedAt: String(row.updated_at || ''),
-  }));
+  };
+}
+
+function normalizeJobSlugD1(rawSlug: unknown, fallbackTitle: string, id: string): string {
+  const candidate = String(rawSlug || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  if (candidate.length >= 2) return candidate.slice(0, 96);
+  const fromTitle = fallbackTitle
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  if (fromTitle.length >= 2) {
+    return `${fromTitle.slice(0, 72)}-${id.toLowerCase().replace(/[^a-z0-9]/g, '').slice(-4) || 'job'}`;
+  }
+  return id.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 96) || `job-${Date.now().toString(36)}`;
+}
+
+export async function queryJobsD1(
+  db: D1DatabaseLike,
+  includeHidden = false
+): Promise<Record<string, unknown>[]> {
+  const whereClause = includeHidden ? 'WHERE deleted = 0' : "WHERE deleted = 0 AND status = 'Published'";
+  const res = await db
+    .prepare(
+      `SELECT id, slug, title, title_en, department, category, vacancies, salary, salary_type, workplace, employment_type, working_hours, description, responsibilities_json, requirements_json, education_requirement, experience_requirement, benefits_json, start_date, deadline, status, contact_info, instructions, deleted, created_by, created_at, updated_at FROM job_postings ${whereClause} ORDER BY updated_at DESC, created_at DESC`
+    )
+    .all();
+  return (res.results || []).map((row) => mapJobRowD1(row));
+}
+
+export async function getJobBySlugOrIdD1(
+  db: D1DatabaseLike,
+  slugOrId: string,
+  includeHidden = false
+): Promise<Record<string, unknown> | null> {
+  const clean = String(slugOrId || '').trim();
+  if (!clean) return null;
+  const visibilityClause = includeHidden ? 'deleted = 0' : "deleted = 0 AND status = 'Published'";
+  const row = await db
+    .prepare(
+      `SELECT id, slug, title, title_en, department, category, vacancies, salary, salary_type, workplace, employment_type, working_hours, description, responsibilities_json, requirements_json, education_requirement, experience_requirement, benefits_json, start_date, deadline, status, contact_info, instructions, deleted, created_by, created_at, updated_at FROM job_postings WHERE (slug = ? OR id = ?) AND ${visibilityClause} LIMIT 1`
+    )
+    .bind(clean.toLowerCase(), clean)
+    .first();
+  return row ? mapJobRowD1(row) : null;
+}
+
+export async function queryInactiveJobIdsD1(db: D1DatabaseLike): Promise<string[]> {
+  const res = await db
+    .prepare("SELECT id FROM job_postings WHERE deleted = 1 OR status != 'Published'")
+    .all();
+  return (res.results || []).map((r) => String(r.id)).filter(Boolean);
+}
+
+export async function isJobInactiveInD1(db: D1DatabaseLike, slugOrId: string): Promise<boolean> {
+  const clean = String(slugOrId || '').trim();
+  if (!clean) return false;
+  const row = await db
+    .prepare(
+      "SELECT id FROM job_postings WHERE (slug = ? OR id = ?) AND (deleted = 1 OR status != 'Published') LIMIT 1"
+    )
+    .bind(clean.toLowerCase(), clean)
+    .first();
+  return Boolean(row);
 }
 
 export async function upsertJobD1(
   db: D1DatabaseLike,
   id: string,
   data: Record<string, unknown>,
-  actorEmail = ''
-): Promise<void> {
+  actorEmail = '',
+  fallbackJob?: Record<string, unknown>
+): Promise<Record<string, unknown>> {
   if (!isValidD1RecordId(id)) throw new Error('Invalid job ID');
+  const existingRow = await db
+    .prepare(
+      'SELECT id, slug, title, title_en, department, category, vacancies, salary, salary_type, workplace, employment_type, working_hours, description, responsibilities_json, requirements_json, education_requirement, experience_requirement, benefits_json, start_date, deadline, status, contact_info, instructions, deleted, created_by, created_at, updated_at FROM job_postings WHERE id = ? LIMIT 1'
+    )
+    .bind(id)
+    .first();
+
+  const existing = existingRow ? mapJobRowD1(existingRow) : fallbackJob ? { ...fallbackJob } : {};
+  const merged: Record<string, unknown> = {
+    ...existing,
+    ...data,
+    id,
+  };
+
   const nowIso = new Date().toISOString();
+  const title = String(merged.title || id).trim().slice(0, 160) || id;
+  let slug = normalizeJobSlugD1(merged.slug, String(merged.titleEn || title), id);
+
+  const slugOwner = await db
+    .prepare('SELECT id FROM job_postings WHERE slug = ? AND id != ? LIMIT 1')
+    .bind(slug, id)
+    .first();
+  if (slugOwner) {
+    slug = `${slug.slice(0, 80)}-${id.toLowerCase().replace(/[^a-z0-9]/g, '').slice(-5) || Date.now().toString(36).slice(-4)}`;
+  }
+
+  const createdAt =
+    typeof merged.createdAt === 'string' && merged.createdAt.trim() ? merged.createdAt.trim() : nowIso;
+
   await db
     .prepare(
       `INSERT INTO job_postings (id, slug, title, title_en, department, category, vacancies, salary, salary_type, workplace, employment_type, working_hours, description, responsibilities_json, requirements_json, education_requirement, experience_requirement, benefits_json, start_date, deadline, status, contact_info, instructions, deleted, created_by, created_at, updated_at)
@@ -1735,43 +1877,69 @@ export async function upsertJobD1(
     )
     .bind(
       id,
-      String(data.slug || id).trim().toLowerCase(),
-      String(data.title || id),
-      String(data.titleEn || ''),
-      String(data.department || ''),
-      String(data.category || ''),
-      Math.trunc(Number(data.vacancies ?? 1) || 1),
-      String(data.salary || ''),
-      String(data.salaryType || ''),
-      String(data.workplace || ''),
-      String(data.employmentType || ''),
-      String(data.workingHours || ''),
-      String(data.description || ''),
-      JSON.stringify(Array.isArray(data.responsibilities) ? data.responsibilities : []),
-      JSON.stringify(Array.isArray(data.requirements) ? data.requirements : []),
-      String(data.educationRequirement || ''),
-      String(data.experienceRequirement || ''),
-      JSON.stringify(Array.isArray(data.benefits) ? data.benefits : []),
-      String(data.startDate || ''),
-      String(data.deadline || ''),
-      String(data.status || 'Draft'),
-      String(data.contactInfo || ''),
-      String(data.instructions || ''),
-      asBool(data.deleted, false) ? 1 : 0,
-      String(data.createdBy || actorEmail || ''),
-      String(data.createdAt || nowIso),
+      slug,
+      title,
+      String(merged.titleEn || '').trim().slice(0, 160),
+      String(merged.department || '').trim().slice(0, 100),
+      String(merged.category || 'Operations').trim().slice(0, 100) || 'Operations',
+      Math.max(1, Math.min(1000, Math.trunc(Number(merged.vacancies ?? 1) || 1))),
+      String(merged.salary || 'আলোচনা সাপেক্ষে').trim().slice(0, 120) || 'আলোচনা সাপেক্ষে',
+      String(merged.salaryType || 'Negotiable').trim().slice(0, 60),
+      String(merged.workplace || 'Chattogram').trim().slice(0, 160) || 'Chattogram',
+      String(merged.employmentType || 'Full-time').trim().slice(0, 80) || 'Full-time',
+      String(merged.workingHours || '').trim().slice(0, 120),
+      String(merged.description || '').trim().slice(0, 4000),
+      JSON.stringify(Array.isArray(merged.responsibilities) ? merged.responsibilities : []),
+      JSON.stringify(Array.isArray(merged.requirements) ? merged.requirements : []),
+      String(merged.educationRequirement || '').trim().slice(0, 300),
+      String(merged.experienceRequirement || '').trim().slice(0, 300),
+      JSON.stringify(Array.isArray(merged.benefits) ? merged.benefits : []),
+      String(merged.startDate || '').trim().slice(0, 32),
+      String(merged.deadline || '').trim().slice(0, 32),
+      String(merged.status || 'Draft').trim().slice(0, 32) || 'Draft',
+      String(merged.contactInfo || '').trim().slice(0, 300),
+      String(merged.instructions || '').trim().slice(0, 1000),
+      asBool(merged.deleted, false) ? 1 : 0,
+      String(merged.createdBy || actorEmail || '').trim().slice(0, 254),
+      createdAt,
       nowIso
     )
     .run();
+
+  const saved = await db
+    .prepare(
+      'SELECT id, slug, title, title_en, department, category, vacancies, salary, salary_type, workplace, employment_type, working_hours, description, responsibilities_json, requirements_json, education_requirement, experience_requirement, benefits_json, start_date, deadline, status, contact_info, instructions, deleted, created_by, created_at, updated_at FROM job_postings WHERE id = ? LIMIT 1'
+    )
+    .bind(id)
+    .first();
+  return saved ? mapJobRowD1(saved) : { ...merged, slug, updatedAt: nowIso };
 }
 
-export async function queryApplicationsD1(db: D1DatabaseLike): Promise<Record<string, unknown>[]> {
-  const res = await db
-    .prepare(
-      'SELECT id, application_code, job_id, job_slug, job_title, job_category, full_name, mobile, email, status, shortlisted, photo_url, photo_storage_path, admin_notes, reviewed_by, reviewed_at, archived, deleted, submitted_date_text, payload_json, created_at, updated_at FROM job_applications WHERE deleted = 0 ORDER BY created_at DESC LIMIT 500'
-    )
-    .all();
-  return (res.results || []).map((row) => ({
+export async function deleteJobD1(
+  db: D1DatabaseLike,
+  id: string,
+  hardDelete = false,
+  fallbackJob?: Record<string, unknown>
+): Promise<{ ok: boolean; mode: 'deleted' | 'archived' }> {
+  if (!isValidD1RecordId(id)) return { ok: false, mode: hardDelete ? 'deleted' : 'archived' };
+  if (hardDelete) {
+    await db.prepare('DELETE FROM job_postings WHERE id = ?').bind(id).run();
+    return { ok: true, mode: 'deleted' };
+  }
+  const existing = await db.prepare('SELECT id FROM job_postings WHERE id = ? LIMIT 1').bind(id).first();
+  if (!existing && fallbackJob) {
+    await upsertJobD1(db, id, { ...fallbackJob, deleted: true, status: 'Closed' }, '', fallbackJob);
+    return { ok: true, mode: 'archived' };
+  }
+  await db
+    .prepare("UPDATE job_postings SET deleted = 1, status = 'Closed', updated_at = ? WHERE id = ?")
+    .bind(new Date().toISOString(), id)
+    .run();
+  return { ok: true, mode: 'archived' };
+}
+
+function mapApplicationRowD1(row: Record<string, unknown>): Record<string, unknown> {
+  return {
     ...safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
     id: String(row.id),
     applicationCode: String(row.application_code || row.id),
@@ -1787,6 +1955,7 @@ export async function queryApplicationsD1(db: D1DatabaseLike): Promise<Record<st
     photoUrl: String(row.photo_url || ''),
     photoStoragePath: String(row.photo_storage_path || ''),
     adminNotes: String(row.admin_notes || ''),
+    notes: String(row.admin_notes || ''),
     reviewedBy: String(row.reviewed_by || ''),
     reviewedAt: String(row.reviewed_at || ''),
     archived: asBool(row.archived, false),
@@ -1794,7 +1963,677 @@ export async function queryApplicationsD1(db: D1DatabaseLike): Promise<Record<st
     submittedDateText: String(row.submitted_date_text || ''),
     createdAt: String(row.created_at || ''),
     updatedAt: String(row.updated_at || ''),
+  };
+}
+
+export async function queryApplicationsD1(db: D1DatabaseLike): Promise<Record<string, unknown>[]> {
+  const res = await db
+    .prepare(
+      'SELECT id, application_code, job_id, job_slug, job_title, job_category, full_name, mobile, email, status, shortlisted, photo_url, photo_storage_path, admin_notes, reviewed_by, reviewed_at, archived, deleted, submitted_date_text, payload_json, created_at, updated_at FROM job_applications WHERE deleted = 0 ORDER BY created_at DESC LIMIT 500'
+    )
+    .all();
+  return (res.results || []).map((row) => mapApplicationRowD1(row));
+}
+
+export async function reserveNextApplicationCodeD1(db: D1DatabaseLike): Promise<string> {
+  const year = new Date().getFullYear();
+  const yearId = String(year);
+  const nowIso = new Date().toISOString();
+  const counterRow = await db
+    .prepare('SELECT last_seq FROM job_application_counters WHERE id = ? LIMIT 1')
+    .bind(yearId)
+    .first();
+
+  let currentSeq = Number(counterRow?.last_seq ?? 0) || 0;
+  const prefix = `SN-JOB-${year}-`;
+  const existingApps = await db
+    .prepare('SELECT application_code FROM job_applications WHERE application_code LIKE ?')
+    .bind(`${prefix}%`)
+    .all();
+  for (const row of existingApps.results || []) {
+    const code = String(row.application_code || '');
+    const suffix = code.slice(prefix.length);
+    if (/^\d+$/.test(suffix)) {
+      const n = Number(suffix);
+      if (n > currentSeq) currentSeq = n;
+    }
+  }
+
+  const nextSeq = currentSeq + 1;
+  await db
+    .prepare(
+      `INSERT INTO job_application_counters (id, last_seq, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET last_seq = excluded.last_seq, updated_at = excluded.updated_at`
+    )
+    .bind(yearId, nextSeq, nowIso)
+    .run();
+
+  return `SN-JOB-${year}-${String(nextSeq).padStart(5, '0')}`;
+}
+
+export class RecruitmentD1Error extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status = 400) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export async function submitApplicationD1(
+  db: D1DatabaseLike,
+  input: Record<string, unknown>
+): Promise<{ id: string; applicationCode: string; item: Record<string, unknown> }> {
+  const jobId = String(input.jobId || '').trim();
+  if (!isValidD1RecordId(jobId)) {
+    throw new RecruitmentD1Error('INVALID_JOB_ID', 'Invalid job circular ID.', 400);
+  }
+
+  let job = await getJobBySlugOrIdD1(db, jobId, true);
+  if (!job && input.jobSnapshot && typeof input.jobSnapshot === 'object') {
+    const snap = input.jobSnapshot as Record<string, unknown>;
+    if (String(snap.status || '') === 'Published' && !asBool(snap.deleted, false)) {
+      job = await upsertJobD1(db, jobId, snap, 'public_portal');
+    }
+  }
+
+  if (!job || asBool(job.deleted, false) || String(job.status || '') !== 'Published') {
+    throw new RecruitmentD1Error(
+      'JOB_NOT_OPEN',
+      'Applications are not currently open for this position.',
+      400
+    );
+  }
+
+  const todayIso = getBangladeshTodayIsoD1();
+  const startDate = String(job.startDate || '').trim();
+  const deadline = String(job.deadline || '').trim();
+  if (startDate && todayIso < startDate) {
+    throw new RecruitmentD1Error('JOB_NOT_STARTED', 'Applications for this position have not opened yet.', 400);
+  }
+  if (deadline && todayIso > deadline) {
+    throw new RecruitmentD1Error('JOB_EXPIRED', 'The application deadline for this position has passed.', 400);
+  }
+
+  const fullName = String(input.fullName || '').trim().slice(0, 120);
+  const cleanMobile = normalizeBdMobileD1(String(input.mobile || ''));
+  const cleanNid = normalizeNidD1(String(input.nidNumber || ''));
+  const presentAddress = String(input.presentAddress || '').trim().slice(0, 400);
+  const educationLevel = String(input.educationLevel || '').trim().slice(0, 120);
+
+  if (fullName.length < 2) {
+    throw new RecruitmentD1Error('VALIDATION_ERROR', 'Please enter your full name.', 400);
+  }
+  if (!/^01[3-9]\d{8}$/.test(cleanMobile)) {
+    throw new RecruitmentD1Error(
+      'VALIDATION_ERROR',
+      'Please enter a valid 11-digit Bangladeshi mobile number.',
+      400
+    );
+  }
+  if (cleanNid.length < 8) {
+    throw new RecruitmentD1Error(
+      'VALIDATION_ERROR',
+      'Please enter a valid National ID (NID) or Birth Registration number.',
+      400
+    );
+  }
+  if (presentAddress.length < 3 || !educationLevel) {
+    throw new RecruitmentD1Error(
+      'VALIDATION_ERROR',
+      'Please complete all required personal, address, and education fields.',
+      400
+    );
+  }
+
+  const mobileLock = await computeJobApplicationLockD1(jobId, cleanMobile, 'mobile');
+  const existingMobLock = await db
+    .prepare('SELECT id FROM job_application_locks WHERE id = ? OR (job_id = ? AND key_hash = ?) LIMIT 1')
+    .bind(mobileLock.lockId, jobId, mobileLock.keyHash)
+    .first();
+  if (existingMobLock) {
+    throw new RecruitmentD1Error(
+      'DUPLICATE_MOBILE',
+      'An application with this mobile number has already been submitted for this role.',
+      409
+    );
+  }
+
+  const existingMobApp = await db
+    .prepare('SELECT id FROM job_applications WHERE job_id = ? AND mobile = ? AND deleted = 0 LIMIT 1')
+    .bind(jobId, cleanMobile)
+    .first();
+  if (existingMobApp) {
+    throw new RecruitmentD1Error(
+      'DUPLICATE_MOBILE',
+      'An application with this mobile number has already been submitted for this role.',
+      409
+    );
+  }
+
+  const nidLock = await computeJobApplicationLockD1(jobId, cleanNid, 'nid');
+  const existingNidLock = await db
+    .prepare('SELECT id FROM job_application_locks WHERE id = ? OR (job_id = ? AND key_hash = ?) LIMIT 1')
+    .bind(nidLock.lockId, jobId, nidLock.keyHash)
+    .first();
+  if (existingNidLock) {
+    throw new RecruitmentD1Error(
+      'DUPLICATE_NID',
+      'An application with this NID / Birth Registration number has already been submitted for this role.',
+      409
+    );
+  }
+
+  const requestedCode = String(input.applicationCode || '').trim().toUpperCase();
+  const useRequestedCode =
+    /^[A-Z0-9-]{6,32}$/.test(requestedCode) &&
+    !(await db
+      .prepare('SELECT id FROM job_applications WHERE id = ? OR application_code = ? LIMIT 1')
+      .bind(requestedCode, requestedCode)
+      .first());
+  const applicationCode = useRequestedCode ? requestedCode : await reserveNextApplicationCodeD1(db);
+
+  const nowIso = new Date().toISOString();
+  const submittedDateText =
+    String(input.submittedDateText || '').trim().slice(0, 40) || formatDateEnD1(todayIso);
+  const mobileHash = await computeMobileVerificationHashD1(cleanMobile);
+  const jobSlug = normalizeJobSlugD1(input.jobSlug || job.slug, String(job.title || 'career'), jobId);
+  const jobTitle = String(input.jobTitle || job.title || 'Position').trim().slice(0, 160);
+  const jobCategory = String(input.jobCategory || job.category || 'Operations').trim().slice(0, 100);
+
+  const fullPayload: Record<string, unknown> = {
+    ...input,
+    id: applicationCode,
+    applicationCode,
+    jobId,
+    jobSlug,
+    jobTitle,
+    jobCategory,
+    fullName,
+    nidNumber: cleanNid.slice(0, 40),
+    mobile: cleanMobile.slice(0, 32),
+    email: String(input.email || '').trim().toLowerCase().slice(0, 254),
+    presentAddress,
+    educationLevel,
+    appliedPosition: String(input.appliedPosition || jobTitle).trim().slice(0, 160),
+    status: 'Submitted',
+    shortlisted: false,
+    adminNotes: '',
+    notes: '',
+    reviewedBy: '',
+    reviewedAt: '',
+    statusHistory:
+      Array.isArray(input.statusHistory) && input.statusHistory.length > 0
+        ? input.statusHistory
+        : [
+            {
+              status: 'Submitted',
+              note: 'Submitted via online careers portal.',
+              changedAt: nowIso,
+            },
+          ],
+    archived: false,
+    deleted: false,
+    submittedDateText,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  delete fullPayload.jobSnapshot;
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO job_applications (id, application_code, job_id, job_slug, job_title, job_category, full_name, mobile, email, status, shortlisted, photo_url, photo_storage_path, admin_notes, reviewed_by, reviewed_at, archived, deleted, submitted_date_text, payload_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        applicationCode,
+        applicationCode,
+        jobId,
+        jobSlug,
+        jobTitle,
+        jobCategory,
+        fullName,
+        cleanMobile,
+        String(fullPayload.email || ''),
+        'Submitted',
+        0,
+        String(fullPayload.photoUrl || ''),
+        String(fullPayload.photoStoragePath || ''),
+        '',
+        '',
+        '',
+        0,
+        0,
+        submittedDateText,
+        JSON.stringify(fullPayload),
+        nowIso,
+        nowIso
+      ),
+    db
+      .prepare(
+        'INSERT OR IGNORE INTO job_application_locks (id, job_id, key_hash, created_at) VALUES (?, ?, ?, ?)'
+      )
+      .bind(mobileLock.lockId, jobId, mobileLock.keyHash, nowIso),
+    db
+      .prepare(
+        'INSERT OR IGNORE INTO job_application_locks (id, job_id, key_hash, created_at) VALUES (?, ?, ?, ?)'
+      )
+      .bind(nidLock.lockId, jobId, nidLock.keyHash, nowIso),
+    db
+      .prepare(
+        `INSERT INTO job_application_statuses (id, job_id, job_title, job_category, mobile_hash, status, submitted_date_text, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           job_id=excluded.job_id, job_title=excluded.job_title, job_category=excluded.job_category,
+           mobile_hash=excluded.mobile_hash, status=excluded.status, updated_at=excluded.updated_at`
+      )
+      .bind(
+        applicationCode,
+        jobId,
+        jobTitle,
+        jobCategory,
+        mobileHash,
+        'Submitted',
+        submittedDateText,
+        nowIso,
+        nowIso
+      ),
+  ]);
+
+  return {
+    id: applicationCode,
+    applicationCode,
+    item: fullPayload,
+  };
+}
+
+export async function updateApplicationD1(
+  db: D1DatabaseLike,
+  id: string,
+  patch: {
+    status?: string;
+    shortlisted?: boolean;
+    adminNotes?: string;
+    notes?: string;
+    reviewedBy?: string;
+    reviewedAt?: string;
+    statusHistory?: unknown[];
+    exam?: Record<string, unknown> | null;
+    interview?: Record<string, unknown> | null;
+    archived?: boolean;
+    deleted?: boolean;
+    fallbackApplication?: Record<string, unknown>;
+  }
+): Promise<Record<string, unknown> | null> {
+  if (!isValidD1RecordId(id)) return null;
+  let existingRow = await db
+    .prepare(
+      'SELECT id, application_code, job_id, job_slug, job_title, job_category, full_name, mobile, email, status, shortlisted, photo_url, photo_storage_path, admin_notes, reviewed_by, reviewed_at, archived, deleted, submitted_date_text, payload_json, created_at, updated_at FROM job_applications WHERE id = ? OR application_code = ? LIMIT 1'
+    )
+    .bind(id, id)
+    .first();
+
+  const nowIso = new Date().toISOString();
+  let base: Record<string, unknown>;
+  if (!existingRow) {
+    if (!patch.fallbackApplication) return null;
+    base = { ...patch.fallbackApplication, id };
+  } else {
+    base = mapApplicationRowD1(existingRow);
+  }
+
+  const appCode = String(base.applicationCode || id).trim() || id;
+  const nextStatus = patch.status || String(base.status || 'Submitted');
+  const nextNotes =
+    patch.adminNotes !== undefined
+      ? patch.adminNotes
+      : patch.notes !== undefined
+      ? patch.notes
+      : String(base.adminNotes || base.notes || '');
+  const nextShortlisted =
+    patch.shortlisted !== undefined
+      ? patch.shortlisted
+      : nextStatus === 'Shortlisted' || asBool(base.shortlisted, false);
+  const nextArchived =
+    patch.archived !== undefined ? patch.archived : asBool(base.archived, false);
+  const nextDeleted = patch.deleted !== undefined ? patch.deleted : asBool(base.deleted, false);
+  const nextReviewedBy =
+    patch.reviewedBy !== undefined ? patch.reviewedBy : String(base.reviewedBy || '');
+  const nextReviewedAt =
+    patch.reviewedAt !== undefined ? patch.reviewedAt : String(base.reviewedAt || nowIso);
+  const nextHistory = Array.isArray(patch.statusHistory)
+    ? patch.statusHistory.slice(-25)
+    : Array.isArray(base.statusHistory)
+    ? base.statusHistory
+    : [];
+  const nextExam = patch.exam !== undefined ? patch.exam || undefined : base.exam;
+  const nextInterview =
+    patch.interview !== undefined ? patch.interview || undefined : base.interview;
+
+  const jobId = String(base.jobId || 'general').trim() || 'general';
+  const jobSlug = normalizeJobSlugD1(base.jobSlug, String(base.jobTitle || 'career'), jobId);
+  const jobTitle = String(base.jobTitle || 'Position').slice(0, 160);
+  const jobCategory = String(base.jobCategory || 'Operations').slice(0, 100);
+  const fullName = String(base.fullName || 'Applicant').slice(0, 120);
+  const mobile = normalizeBdMobileD1(String(base.mobile || ''));
+  const email = String(base.email || '').trim().toLowerCase().slice(0, 254);
+  const submittedDateText = String(base.submittedDateText || nowIso.slice(0, 10)).slice(0, 40);
+  const createdAt =
+    typeof base.createdAt === 'string' && base.createdAt.trim() ? base.createdAt.trim() : nowIso;
+
+  const updatedPayload: Record<string, unknown> = {
+    ...base,
+    id: String(base.id || id),
+    applicationCode: appCode,
+    jobId,
+    jobSlug,
+    jobTitle,
+    jobCategory,
+    fullName,
+    mobile: mobile || String(base.mobile || ''),
+    email,
+    status: nextStatus,
+    shortlisted: nextShortlisted,
+    adminNotes: nextNotes,
+    notes: nextNotes,
+    reviewedBy: nextReviewedBy,
+    reviewedAt: nextReviewedAt,
+    statusHistory: nextHistory,
+    archived: nextArchived,
+    deleted: nextDeleted,
+    submittedDateText,
+    createdAt,
+    updatedAt: nowIso,
+  };
+  if (nextExam) {
+    updatedPayload.exam = nextExam;
+  } else {
+    delete updatedPayload.exam;
+  }
+  if (nextInterview) {
+    updatedPayload.interview = nextInterview;
+  } else {
+    delete updatedPayload.interview;
+  }
+
+  const mobileHash = mobile ? await computeMobileVerificationHashD1(mobile) : '';
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO job_applications (id, application_code, job_id, job_slug, job_title, job_category, full_name, mobile, email, status, shortlisted, photo_url, photo_storage_path, admin_notes, reviewed_by, reviewed_at, archived, deleted, submitted_date_text, payload_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status=excluded.status, shortlisted=excluded.shortlisted, admin_notes=excluded.admin_notes,
+           reviewed_by=excluded.reviewed_by, reviewed_at=excluded.reviewed_at,
+           archived=excluded.archived, deleted=excluded.deleted,
+           payload_json=excluded.payload_json, updated_at=excluded.updated_at`
+      )
+      .bind(
+        String(updatedPayload.id),
+        appCode,
+        jobId,
+        jobSlug,
+        jobTitle,
+        jobCategory,
+        fullName,
+        String(updatedPayload.mobile || ''),
+        email,
+        nextStatus,
+        nextShortlisted ? 1 : 0,
+        String(updatedPayload.photoUrl || ''),
+        String(updatedPayload.photoStoragePath || ''),
+        nextNotes,
+        nextReviewedBy,
+        nextReviewedAt,
+        nextArchived ? 1 : 0,
+        nextDeleted ? 1 : 0,
+        submittedDateText,
+        JSON.stringify(updatedPayload),
+        createdAt,
+        nowIso
+      ),
+    db
+      .prepare(
+        `INSERT INTO job_application_statuses (id, job_id, job_title, job_category, mobile_hash, status, submitted_date_text, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           job_id=excluded.job_id, job_title=excluded.job_title, job_category=excluded.job_category,
+           mobile_hash=CASE WHEN excluded.mobile_hash != '' THEN excluded.mobile_hash ELSE job_application_statuses.mobile_hash END,
+           status=excluded.status, updated_at=excluded.updated_at`
+      )
+      .bind(
+        appCode,
+        jobId,
+        jobTitle,
+        jobCategory,
+        mobileHash,
+        nextStatus,
+        submittedDateText,
+        createdAt,
+        nowIso
+      ),
+  ]);
+
+  return updatedPayload;
+}
+
+export async function deleteApplicationD1(
+  db: D1DatabaseLike,
+  id: string,
+  fallbackApp?: { applicationCode?: string; jobId?: string; mobile?: string; nidNumber?: string }
+): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  const row = await db
+    .prepare(
+      'SELECT id, application_code, job_id, mobile, payload_json FROM job_applications WHERE id = ? OR application_code = ? LIMIT 1'
+    )
+    .bind(id, id)
+    .first();
+
+  const appCode = String(row?.application_code || fallbackApp?.applicationCode || id);
+  const jobId = String(row?.job_id || fallbackApp?.jobId || '');
+  const payload = row ? safeJsonParse<Record<string, unknown>>(row.payload_json, {}) : {};
+  const mobile = String(row?.mobile || fallbackApp?.mobile || '');
+  const nid = String(payload.nidNumber || fallbackApp?.nidNumber || '');
+
+  const statements: D1PreparedStatementLike[] = [
+    db.prepare('DELETE FROM job_applications WHERE id = ? OR application_code = ?').bind(id, appCode),
+    db.prepare('DELETE FROM job_application_statuses WHERE id = ?').bind(appCode),
+  ];
+  if (jobId && mobile) {
+    const mLock = await computeJobApplicationLockD1(jobId, mobile, 'mobile');
+    statements.push(db.prepare('DELETE FROM job_application_locks WHERE id = ?').bind(mLock.lockId));
+  }
+  if (jobId && nid) {
+    const nLock = await computeJobApplicationLockD1(jobId, nid, 'nid');
+    statements.push(db.prepare('DELETE FROM job_application_locks WHERE id = ?').bind(nLock.lockId));
+  }
+
+  await db.batch(statements);
+  return true;
+}
+
+export async function lookupApplicationStatusD1(
+  db: D1DatabaseLike,
+  rawCode: string,
+  rawMobile: string
+): Promise<
+  | { ok: true; summary: Record<string, unknown> }
+  | { ok: false; code: 'NOT_FOUND' | 'MOBILE_MISMATCH' }
+> {
+  const cleanCode = String(rawCode || '').trim().toUpperCase();
+  if (!cleanCode || cleanCode.length < 6) return { ok: false, code: 'NOT_FOUND' };
+
+  const statusRow = await db
+    .prepare(
+      'SELECT id, job_id, job_title, job_category, mobile_hash, status, submitted_date_text FROM job_application_statuses WHERE id = ? LIMIT 1'
+    )
+    .bind(cleanCode)
+    .first();
+
+  const appRow = await db
+    .prepare(
+      'SELECT id, application_code, job_id, job_title, job_category, mobile, status, submitted_date_text, payload_json FROM job_applications WHERE (application_code = ? OR id = ?) AND deleted = 0 LIMIT 1'
+    )
+    .bind(cleanCode, cleanCode)
+    .first();
+
+  if (!statusRow && !appRow) {
+    return { ok: false, code: 'NOT_FOUND' };
+  }
+
+  const enteredHash = await computeMobileVerificationHashD1(rawMobile);
+  let storedHash = String(statusRow?.mobile_hash || '');
+  if (!storedHash && appRow?.mobile) {
+    storedHash = await computeMobileVerificationHashD1(String(appRow.mobile));
+  }
+
+  if (storedHash && storedHash !== enteredHash) {
+    return { ok: false, code: 'MOBILE_MISMATCH' };
+  }
+
+  const payload = appRow ? safeJsonParse<Record<string, unknown>>(appRow.payload_json, {}) : {};
+  const exam = (payload.exam && typeof payload.exam === 'object' ? payload.exam : null) as Record<
+    string,
+    unknown
+  > | null;
+  const interview = (payload.interview && typeof payload.interview === 'object'
+    ? payload.interview
+    : null) as Record<string, unknown> | null;
+
+  const summary: Record<string, unknown> = {
+    id: String(statusRow?.id || appRow?.application_code || cleanCode),
+    jobId: String(appRow?.job_id || statusRow?.job_id || ''),
+    jobTitle: String(appRow?.job_title || statusRow?.job_title || ''),
+    jobCategory: String(appRow?.job_category || statusRow?.job_category || ''),
+    status: String(appRow?.status || statusRow?.status || 'Submitted'),
+    submittedDateText: String(appRow?.submitted_date_text || statusRow?.submitted_date_text || ''),
+  };
+
+  if (exam && typeof exam.examDate === 'string' && exam.examDate) {
+    if (exam.examTitle) summary.examTitle = String(exam.examTitle);
+    summary.examDate = String(exam.examDate);
+    if (exam.startTime) summary.examStartTime = String(exam.startTime);
+    if (exam.endTime) summary.examEndTime = String(exam.endTime);
+    if (exam.duration) summary.examDuration = String(exam.duration);
+    if (exam.examTime) summary.examTime = String(exam.examTime);
+    if (exam.examLocation) summary.examLocation = String(exam.examLocation);
+    if (exam.examType) summary.examType = String(exam.examType);
+    if (exam.examInstructions) summary.examInstructions = String(exam.examInstructions);
+    if (typeof exam.totalMarks === 'number') summary.examTotalMarks = exam.totalMarks;
+    if (typeof exam.passMarks === 'number') summary.examPassMarks = exam.passMarks;
+  }
+
+  if (interview && typeof interview.interviewDate === 'string' && interview.interviewDate) {
+    summary.interviewDate = String(interview.interviewDate);
+    if (interview.interviewTime) summary.interviewTime = String(interview.interviewTime);
+    if (interview.interviewLocation) summary.interviewLocation = String(interview.interviewLocation);
+    if (interview.interviewType) summary.interviewType = String(interview.interviewType);
+    if (interview.interviewStatus) summary.interviewStatus = String(interview.interviewStatus);
+    if (interview.interviewNotes) summary.interviewNotes = String(interview.interviewNotes);
+  }
+
+  return { ok: true, summary };
+}
+
+export async function queryJobExamsD1(db: D1DatabaseLike): Promise<Record<string, unknown>[]> {
+  const res = await db
+    .prepare(
+      'SELECT id, title, job_id, job_title, exam_date, start_time, end_time, duration, location, exam_type, instructions, total_marks, pass_marks, created_by, created_at, updated_at FROM job_exams ORDER BY created_at DESC'
+    )
+    .all();
+  return (res.results || []).map((row) => ({
+    id: String(row.id),
+    title: String(row.title || ''),
+    jobId: String(row.job_id || ''),
+    jobTitle: String(row.job_title || ''),
+    examDate: String(row.exam_date || ''),
+    startTime: String(row.start_time || ''),
+    endTime: String(row.end_time || ''),
+    duration: String(row.duration || ''),
+    location: String(row.location || ''),
+    examType: String(row.exam_type || ''),
+    instructions: String(row.instructions || ''),
+    totalMarks: Number(row.total_marks ?? 100),
+    passMarks: Number(row.pass_marks ?? 40),
+    createdBy: String(row.created_by || ''),
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || ''),
   }));
+}
+
+export async function upsertJobExamD1(
+  db: D1DatabaseLike,
+  id: string,
+  data: Record<string, unknown>,
+  actorEmail = ''
+): Promise<Record<string, unknown>> {
+  if (!isValidD1RecordId(id)) throw new Error('Invalid exam ID');
+  const nowIso = new Date().toISOString();
+  const totalMarks = Math.max(1, Math.min(10000, Math.round(Number(data.totalMarks ?? 100) || 100)));
+  const passMarks = Math.max(0, Math.min(totalMarks, Math.round(Number(data.passMarks ?? 50) || 0)));
+  const createdAt =
+    typeof data.createdAt === 'string' && data.createdAt.trim() ? data.createdAt.trim() : nowIso;
+
+  await db
+    .prepare(
+      `INSERT INTO job_exams (id, title, job_id, job_title, exam_date, start_time, end_time, duration, location, exam_type, instructions, total_marks, pass_marks, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         title=excluded.title, job_id=excluded.job_id, job_title=excluded.job_title,
+         exam_date=excluded.exam_date, start_time=excluded.start_time, end_time=excluded.end_time,
+         duration=excluded.duration, location=excluded.location, exam_type=excluded.exam_type,
+         instructions=excluded.instructions, total_marks=excluded.total_marks,
+         pass_marks=excluded.pass_marks, updated_at=excluded.updated_at`
+    )
+    .bind(
+      id,
+      String(data.title || id).trim().slice(0, 160),
+      String(data.jobId || '').trim().slice(0, 128),
+      String(data.jobTitle || '').trim().slice(0, 160),
+      String(data.examDate || '').trim().slice(0, 40),
+      String(data.startTime || '').trim().slice(0, 40),
+      String(data.endTime || '').trim().slice(0, 40),
+      String(data.duration || '').trim().slice(0, 60),
+      String(data.location || '').trim().slice(0, 200),
+      String(data.examType || 'Written + Viva').trim().slice(0, 80),
+      String(data.instructions || '').trim().slice(0, 1000),
+      totalMarks,
+      passMarks,
+      String(data.createdBy || actorEmail || '').trim().slice(0, 254),
+      createdAt,
+      nowIso
+    )
+    .run();
+
+  return {
+    id,
+    title: String(data.title || id).trim().slice(0, 160),
+    jobId: String(data.jobId || '').trim().slice(0, 128),
+    jobTitle: String(data.jobTitle || '').trim().slice(0, 160),
+    examDate: String(data.examDate || '').trim().slice(0, 40),
+    startTime: String(data.startTime || '').trim().slice(0, 40),
+    endTime: String(data.endTime || '').trim().slice(0, 40),
+    duration: String(data.duration || '').trim().slice(0, 60),
+    location: String(data.location || '').trim().slice(0, 200),
+    examType: String(data.examType || 'Written + Viva').trim().slice(0, 80),
+    instructions: String(data.instructions || '').trim().slice(0, 1000),
+    totalMarks,
+    passMarks,
+    createdBy: String(data.createdBy || actorEmail || '').trim().slice(0, 254),
+    createdAt,
+    updatedAt: nowIso,
+  };
+}
+
+export async function deleteJobExamD1(db: D1DatabaseLike, id: string): Promise<boolean> {
+  if (!isValidD1RecordId(id)) return false;
+  await db.prepare('DELETE FROM job_exams WHERE id = ?').bind(id).run();
+  return true;
 }
 
 export async function queryComplaintsD1(db: D1DatabaseLike): Promise<Record<string, unknown>[]> {
@@ -2490,6 +3329,10 @@ const CORE_D1_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS activity_logs (id TEXT PRIMARY KEY, admin_uid TEXT NOT NULL, admin_email TEXT NOT NULL, action TEXT NOT NULL, module TEXT NOT NULL, record_id TEXT NOT NULL, details_json TEXT DEFAULT '{}', timestamp TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS job_postings (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL, title_en TEXT DEFAULT '', department TEXT DEFAULT '', category TEXT NOT NULL DEFAULT '', vacancies INTEGER NOT NULL DEFAULT 1, salary TEXT NOT NULL DEFAULT '', salary_type TEXT DEFAULT '', workplace TEXT NOT NULL DEFAULT '', employment_type TEXT NOT NULL DEFAULT '', working_hours TEXT DEFAULT '', description TEXT NOT NULL DEFAULT '', responsibilities_json TEXT NOT NULL DEFAULT '[]', requirements_json TEXT NOT NULL DEFAULT '[]', education_requirement TEXT DEFAULT '', experience_requirement TEXT DEFAULT '', benefits_json TEXT NOT NULL DEFAULT '[]', start_date TEXT NOT NULL DEFAULT '', deadline TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Draft', contact_info TEXT DEFAULT '', instructions TEXT DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0, created_by TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS job_applications (id TEXT PRIMARY KEY, application_code TEXT NOT NULL UNIQUE, job_id TEXT NOT NULL, job_slug TEXT NOT NULL, job_title TEXT NOT NULL, job_category TEXT NOT NULL, full_name TEXT NOT NULL, mobile TEXT NOT NULL, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'Submitted', shortlisted INTEGER NOT NULL DEFAULT 0, photo_url TEXT DEFAULT '', photo_storage_path TEXT DEFAULT '', admin_notes TEXT DEFAULT '', reviewed_by TEXT DEFAULT '', reviewed_at TEXT DEFAULT '', archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, submitted_date_text TEXT DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS job_application_locks (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, key_hash TEXT NOT NULL, created_at TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS job_application_counters (id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS job_exams (id TEXT PRIMARY KEY, title TEXT NOT NULL, job_id TEXT NOT NULL, job_title TEXT NOT NULL, exam_date TEXT NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL, duration TEXT NOT NULL, location TEXT NOT NULL, exam_type TEXT NOT NULL, instructions TEXT DEFAULT '', total_marks INTEGER NOT NULL DEFAULT 100, pass_marks INTEGER NOT NULL DEFAULT 40, created_by TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS job_application_statuses (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, job_title TEXT NOT NULL, job_category TEXT NOT NULL, mobile_hash TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'Submitted', submitted_date_text TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS complaints (id TEXT PRIMARY KEY, reference_code TEXT NOT NULL, customer_name TEXT NOT NULL, phone TEXT NOT NULL, email TEXT DEFAULT '', category TEXT NOT NULL, showroom_id TEXT NOT NULL, showroom_name TEXT NOT NULL, message TEXT NOT NULL, attachment_image TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'New', priority TEXT DEFAULT 'Normal', admin_note TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 ];
 

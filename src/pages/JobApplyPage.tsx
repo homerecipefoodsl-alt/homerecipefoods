@@ -28,6 +28,8 @@ import {
   db,
   handleFirestoreError,
 } from '../lib/firebase';
+import { tryFirestoreMirror } from '../lib/r2Store';
+import { WorkerApiError, fetchJobDetailFromWorker, submitApplicationToWorker } from '../lib/workerApi';
 import {
   computeJobApplicationLock,
   computeMobileVerificationHash,
@@ -42,6 +44,7 @@ import {
   normalizeNidNumber,
   reserveNextApplicationId,
   sanitizeUploadFileName,
+  toJobSlug,
   uploadRecruitmentFile,
   validateDocumentFile,
   validatePhotoFile,
@@ -116,11 +119,38 @@ export function JobApplyPage() {
   useEffect(() => {
     let active = true;
     const loadJob = async () => {
-      if (!db || !slug) {
+      if (!slug) {
         if (active) setLoadingJob(false);
         return;
       }
       setLoadingJob(true);
+      let blockedInactiveInD1 = false;
+      try {
+        const d1Res = await fetchJobDetailFromWorker(slug, false);
+        if (!active) return;
+        const d1Job = d1Res.item as unknown as JobPosting;
+        if (d1Job && d1Job.status === 'Published' && !d1Job.deleted) {
+          setJob(d1Job);
+          const titleInfo = resolveBilingualPair(d1Job.titleEn, d1Job.title);
+          setAppliedPosition(titleInfo.primary);
+          document.title = `Apply: ${titleInfo.primary} – Careers | Home Recipe Foods`;
+          setLoadingJob(false);
+          return;
+        }
+      } catch (err) {
+        if (err instanceof WorkerApiError && err.code === 'JOB_INACTIVE') {
+          blockedInactiveInD1 = true;
+        }
+      }
+
+      if (blockedInactiveInD1 || !db) {
+        if (active) {
+          setJob(null);
+          setLoadingJob(false);
+        }
+        return;
+      }
+
       try {
         const snap = await getDocs(
           query(
@@ -245,12 +275,6 @@ export function JobApplyPage() {
     e.preventDefault();
     setErrorMsg(null);
 
-    if (!db) {
-      setErrorMsg('Database connection is unavailable right now. Please try again shortly.');
-      return;
-    }
-    const activeDb = db;
-
     if (!job || getJobWindowState(job) !== 'open') {
       setErrorMsg('Applications are not currently open for this position.');
       return;
@@ -303,7 +327,7 @@ export function JobApplyPage() {
     }
 
     setSubmitting(true);
-    setSubmitStepLabel('Verifying your details...');
+    setSubmitStepLabel('Uploading photo & documents...');
 
     try {
       const cleanMobile = normalizeBdMobile(mobile);
@@ -311,43 +335,14 @@ export function JobApplyPage() {
         ? normalizeBdMobile(alternativeMobile)
         : '';
 
-      const mobileLock = await computeJobApplicationLock(job.id, cleanMobile, 'mobile');
-      const existingMobileLock = await getDoc(
-        doc(activeDb, 'jobApplicationLocks', mobileLock.lockId)
-      );
-      if (existingMobileLock.exists()) {
-        setErrorMsg('An application with this mobile number has already been submitted for this role.');
-        setSubmitting(false);
-        setSubmitStepLabel('');
-        return;
-      }
-
-      const nidLock = await computeJobApplicationLock(job.id, cleanNid, 'nid');
-      const existingNidLock = await getDoc(
-        doc(activeDb, 'jobApplicationLocks', nidLock.lockId)
-      );
-      if (existingNidLock.exists()) {
-        setErrorMsg(
-          'An application with this NID / Birth Registration number has already been submitted for this role.'
-        );
-        setSubmitting(false);
-        setSubmitStepLabel('');
-        return;
-      }
-
-      // Step 1: Reserve deterministic SN-JOB-YYYY-00001 application ID
-      setSubmitStepLabel('Generating Application ID...');
-      const applicationCode = await reserveNextApplicationId(activeDb);
-
-      // Step 2: Upload Photo & Documents (fail-fast before Firestore commit)
-      setSubmitStepLabel('Uploading photo & documents...');
+      const uploadFolderCode = `REQ_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       let photoUrl = '';
       let photoDataUrl = '';
       let photoStoragePath = '';
       const documentUrls: JobApplicationDocumentUrls = {};
 
       try {
-        const targetPhotoPath = `job-applications/${applicationCode}/photo/${sanitizeUploadFileName(
+        const targetPhotoPath = `job-applications/${uploadFolderCode}/photo/${sanitizeUploadFileName(
           photoFile.name
         )}`;
         const uploadedPhotoResult = await uploadRecruitmentFile(targetPhotoPath, photoFile);
@@ -367,7 +362,7 @@ export function JobApplyPage() {
           prefix: string
         ): Promise<JobApplicationDocumentRef | undefined> => {
           if (!file) return undefined;
-          const path = `job-applications/${applicationCode}/documents/${prefix}_${sanitizeUploadFileName(
+          const path = `job-applications/${uploadFolderCode}/documents/${prefix}_${sanitizeUploadFileName(
             file.name
           )}`;
           const url = await uploadRecruitmentFile(path, file);
@@ -400,24 +395,24 @@ export function JobApplyPage() {
         return;
       }
 
-      // Step 3: Commit Firestore documents atomically
       setSubmitStepLabel('Saving your application...');
       const mobileHash = await computeMobileVerificationHash(cleanMobile);
+      const mobileLock = await computeJobApplicationLock(job.id, cleanMobile, 'mobile');
+      const nidLock = await computeJobApplicationLock(job.id, cleanNid, 'nid');
       const submittedDateText = formatRecruitmentDateEn(getLocalTodayIso());
-      const nowTs = serverTimestamp();
       const resolvedPermanentAddress = sameAsPresent
         ? presentAddress.trim()
         : permanentAddress.trim() || presentAddress.trim();
+      const safeJobSlug =
+        job.slug && /^[a-z0-9-]+$/.test(job.slug.trim())
+          ? job.slug.trim()
+          : toJobSlug(job.titleEn || job.title, job.category || 'career');
 
-      const batch = writeBatch(db);
-
-      batch.set(doc(db, 'jobApplications', applicationCode), {
-        id: applicationCode,
-        applicationCode,
+      const baseApplicationPayload = {
         jobId: job.id,
-        jobSlug: job.slug,
+        jobSlug: safeJobSlug,
         jobTitle: job.title.slice(0, 160),
-        jobCategory: job.category.slice(0, 100),
+        jobCategory: (job.category || 'Operations').slice(0, 100),
         fullName: fullName.trim().slice(0, 120),
         fatherName: fatherName.trim().slice(0, 120),
         motherName: motherName.trim().slice(0, 120),
@@ -452,11 +447,11 @@ export function JobApplyPage() {
         referenceInfo: referenceInfo.trim().slice(0, 400),
         photoUrl,
         photoStoragePath,
-        photoDataUrl,
+        photoDataUrl: photoDataUrl.slice(0, 400000),
         documentUrls,
         cvUrlOrNote: cvUrlOrNote.trim().slice(0, 1000),
         declarationAccepted: true,
-        status: 'Submitted',
+        status: 'Submitted' as const,
         shortlisted: false,
         adminNotes: '',
         notes: '',
@@ -464,7 +459,7 @@ export function JobApplyPage() {
         reviewedAt: '',
         statusHistory: [
           {
-            status: 'Submitted',
+            status: 'Submitted' as const,
             note: 'Submitted via online careers portal.',
             changedAt: new Date().toISOString(),
           },
@@ -472,66 +467,162 @@ export function JobApplyPage() {
         archived: false,
         deleted: false,
         submittedDateText,
-        createdAt: nowTs,
-        updatedAt: nowTs,
-      });
+      };
 
-      batch.set(doc(db, 'jobApplicationLocks', mobileLock.lockId), {
-        id: mobileLock.lockId,
-        jobId: job.id,
-        keyHash: mobileLock.keyHash,
-        createdAt: nowTs,
-      });
+      const mirrorToFirestore = async (applicationCode: string) => {
+        if (!db) return;
+        const activeDb = db;
+        await tryFirestoreMirror(`jobApplications/${applicationCode}`, async () => {
+          const nowTs = serverTimestamp();
+          const batch = writeBatch(activeDb);
+          batch.set(doc(activeDb, 'jobApplications', applicationCode), {
+            id: applicationCode,
+            applicationCode,
+            ...baseApplicationPayload,
+            createdAt: nowTs,
+            updatedAt: nowTs,
+          });
+          batch.set(doc(activeDb, 'jobApplicationLocks', mobileLock.lockId), {
+            id: mobileLock.lockId,
+            jobId: job.id,
+            keyHash: mobileLock.keyHash,
+            createdAt: nowTs,
+          });
+          batch.set(doc(activeDb, 'jobApplicationLocks', nidLock.lockId), {
+            id: nidLock.lockId,
+            jobId: job.id,
+            keyHash: nidLock.keyHash,
+            createdAt: nowTs,
+          });
+          batch.set(doc(activeDb, 'jobApplicationStatuses', applicationCode), {
+            id: applicationCode,
+            jobId: job.id,
+            jobTitle: job.title.slice(0, 160),
+            jobCategory: (job.category || 'Operations').slice(0, 100),
+            mobileHash,
+            status: 'Submitted',
+            submittedDateText,
+            createdAt: nowTs,
+            updatedAt: nowTs,
+          });
+          await batch.commit();
+        });
+      };
 
-      batch.set(doc(db, 'jobApplicationLocks', nidLock.lockId), {
-        id: nidLock.lockId,
-        jobId: job.id,
-        keyHash: nidLock.keyHash,
-        createdAt: nowTs,
-      });
-
-      batch.set(doc(db, 'jobApplicationStatuses', applicationCode), {
-        id: applicationCode,
-        jobId: job.id,
-        jobTitle: job.title.slice(0, 160),
-        jobCategory: job.category.slice(0, 100),
-        mobileHash,
-        status: 'Submitted',
-        submittedDateText,
-        createdAt: nowTs,
-        updatedAt: nowTs,
-      });
+      let d1ApplicationCode: string | null = null;
+      let shouldFallbackToFirestore = false;
 
       try {
-        await batch.commit();
-      } catch (commitErr) {
-        const msg = commitErr instanceof Error ? commitErr.message.toLowerCase() : '';
-        if (msg.includes('already-exists')) {
-          setErrorMsg(
-            'An application using this mobile number or NID has already been submitted for this position.'
-          );
-        } else {
-          setErrorMsg(
-            'Unable to save your application. Please check your internet connection and retry.'
-          );
+        const d1Res = await submitApplicationToWorker({
+          ...baseApplicationPayload,
+          jobSnapshot: {
+            ...job,
+            slug: safeJobSlug,
+          },
+        });
+        d1ApplicationCode = d1Res.applicationCode;
+      } catch (d1Err) {
+        if (
+          d1Err instanceof WorkerApiError &&
+          (d1Err.status === 400 ||
+            d1Err.status === 409 ||
+            d1Err.code === 'DUPLICATE_MOBILE' ||
+            d1Err.code === 'DUPLICATE_NID' ||
+            d1Err.code === 'JOB_NOT_OPEN' ||
+            d1Err.code === 'JOB_EXPIRED' ||
+            d1Err.code === 'JOB_NOT_STARTED' ||
+            d1Err.code === 'VALIDATION_ERROR')
+        ) {
+          setErrorMsg(d1Err.message);
+          setSubmitting(false);
+          setSubmitStepLabel('');
+          return;
         }
-        try {
-          handleFirestoreError(commitErr, OperationType.WRITE, 'jobApplications');
-        } catch {
-          // Logged structurally
-        }
-        setSubmitting(false);
-        setSubmitStepLabel('');
+        shouldFallbackToFirestore = true;
+      }
+
+      if (d1ApplicationCode) {
+        void mirrorToFirestore(d1ApplicationCode);
+        setSubmittedCode(d1ApplicationCode);
+        setSubmittedMobile(cleanMobile);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
 
-      setSubmittedCode(applicationCode);
-      setSubmittedMobile(cleanMobile);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch (err) {
+      if (shouldFallbackToFirestore && db) {
+        const activeDb = db;
+        const existingMobileLock = await getDoc(
+          doc(activeDb, 'jobApplicationLocks', mobileLock.lockId)
+        );
+        if (existingMobileLock.exists()) {
+          setErrorMsg(
+            'An application with this mobile number has already been submitted for this role.'
+          );
+          return;
+        }
+        const existingNidLock = await getDoc(
+          doc(activeDb, 'jobApplicationLocks', nidLock.lockId)
+        );
+        if (existingNidLock.exists()) {
+          setErrorMsg(
+            'An application with this NID / Birth Registration number has already been submitted for this role.'
+          );
+          return;
+        }
+        const applicationCode = await reserveNextApplicationId(activeDb);
+        const nowTs = serverTimestamp();
+        const batch = writeBatch(activeDb);
+        batch.set(doc(activeDb, 'jobApplications', applicationCode), {
+          id: applicationCode,
+          applicationCode,
+          ...baseApplicationPayload,
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        });
+        batch.set(doc(activeDb, 'jobApplicationLocks', mobileLock.lockId), {
+          id: mobileLock.lockId,
+          jobId: job.id,
+          keyHash: mobileLock.keyHash,
+          createdAt: nowTs,
+        });
+        batch.set(doc(activeDb, 'jobApplicationLocks', nidLock.lockId), {
+          id: nidLock.lockId,
+          jobId: job.id,
+          keyHash: nidLock.keyHash,
+          createdAt: nowTs,
+        });
+        batch.set(doc(activeDb, 'jobApplicationStatuses', applicationCode), {
+          id: applicationCode,
+          jobId: job.id,
+          jobTitle: job.title.slice(0, 160),
+          jobCategory: (job.category || 'Operations').slice(0, 100),
+          mobileHash,
+          status: 'Submitted',
+          submittedDateText,
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        });
+        await batch.commit();
+        setSubmittedCode(applicationCode);
+        setSubmittedMobile(cleanMobile);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
       setErrorMsg(
-        'Unable to save your application. Please check your internet connection and retry.'
+        'Unable to save your application right now. Please check your internet connection and retry.'
       );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('already-exists')) {
+        setErrorMsg(
+          'An application using this mobile number or NID has already been submitted for this position.'
+        );
+      } else {
+        setErrorMsg(
+          'Unable to save your application. Please check your internet connection and retry.'
+        );
+      }
       try {
         handleFirestoreError(err, OperationType.WRITE, 'jobApplications');
       } catch {

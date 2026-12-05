@@ -13,6 +13,7 @@ import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { ApplicationStatusTracker } from '../components/ApplicationStatusTracker';
 import { resolveBilingualPair } from '../lib/bilingual';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
+import { fetchJobsFromWorker } from '../lib/workerApi';
 import {
   formatRecruitmentDateEn,
   getEmploymentTypeEn,
@@ -34,9 +35,48 @@ export function JobsPage() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    let d1List: JobPosting[] = [];
+    let fsList: JobPosting[] = [];
+    let inactiveIds = new Set<string>();
+    let d1Settled = false;
+
+    const mergeAndPublish = () => {
+      if (!active) return;
+      const byId = new Map<string, JobPosting>();
+      for (const j of fsList) {
+        if (!j || j.deleted || inactiveIds.has(j.id)) continue;
+        byId.set(j.id, j);
+      }
+      for (const j of d1List) {
+        if (!j || j.deleted || j.status !== 'Published') continue;
+        byId.set(j.id, j);
+      }
+      const merged = Array.from(byId.values()).sort((a, b) =>
+        (b.deadline || '').localeCompare(a.deadline || '')
+      );
+      setJobs(merged);
+    };
+
+    void (async () => {
+      try {
+        const res = await fetchJobsFromWorker(false);
+        if (!active) return;
+        d1List = (res.items || []) as unknown as JobPosting[];
+        inactiveIds = new Set(Array.isArray(res.inactiveIds) ? res.inactiveIds : []);
+        d1Settled = true;
+        mergeAndPublish();
+        setLoading(false);
+      } catch {
+        d1Settled = true;
+        if (!db && active) setLoading(false);
+      }
+    })();
+
     if (!db) {
-      setLoading(false);
-      return;
+      return () => {
+        active = false;
+      };
     }
 
     const q = query(
@@ -47,24 +87,28 @@ export function JobsPage() {
     const unsub = onSnapshot(
       q,
       (snap) => {
-        const list = snap.docs
+        fsList = snap.docs
           .map((d) => d.data() as JobPosting)
           .filter((j) => !j.deleted);
-        list.sort((a, b) => (b.deadline || '').localeCompare(a.deadline || ''));
-        setJobs(list);
+        mergeAndPublish();
         setLoading(false);
       },
       (err) => {
         setLoading(false);
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'jobPostings');
-        } catch {
-          // Handled cleanly
+        if (!d1Settled) {
+          try {
+            handleFirestoreError(err, OperationType.LIST, 'jobPostings');
+          } catch {
+            // Handled cleanly
+          }
         }
       }
     );
 
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   const availableCategories = useMemo(() => {

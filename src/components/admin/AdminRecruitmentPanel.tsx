@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Award,
@@ -47,7 +47,8 @@ import {
   hasValidFirestoreTimestamp,
   isValidFirestoreId,
 } from '../../lib/adminDb';
-import { db, requireDb } from '../../lib/firebase';
+import { auth, db } from '../../lib/firebase';
+import { serializeRecordForR2, tryFirestoreMirror } from '../../lib/r2Store';
 import {
   APPLICATION_STATUS_META,
   APPLICATION_STATUS_OPTIONS,
@@ -62,6 +63,18 @@ import {
   toJobSlug,
 } from '../../lib/recruitment';
 import { toBengaliDigits } from '../../lib/utils';
+import {
+  WorkerApiError,
+  deleteApplicationInWorker,
+  deleteJobExamFromWorker,
+  deleteJobFromWorker,
+  fetchApplicationsFromWorker,
+  fetchJobExamsFromWorker,
+  fetchJobsFromWorker,
+  saveJobExamToWorker,
+  saveJobToWorker,
+  updateApplicationInWorker,
+} from '../../lib/workerApi';
 import type {
   JobApplication,
   JobApplicationDocumentRef,
@@ -184,7 +197,42 @@ function splitLines(text: string): string[] {
     .slice(0, 30);
 }
 
+function getTimestampMs(val: unknown): number {
+  if (!val) return 0;
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : 0;
+  }
+  if (typeof val === 'object') {
+    const obj = val as { toMillis?: () => number; toDate?: () => Date; seconds?: number };
+    if (typeof obj.toMillis === 'function') {
+      try {
+        return obj.toMillis();
+      } catch {
+        return 0;
+      }
+    }
+    if (typeof obj.toDate === 'function') {
+      try {
+        return obj.toDate().getTime();
+      } catch {
+        return 0;
+      }
+    }
+    if (typeof obj.seconds === 'number') {
+      return obj.seconds * 1000;
+    }
+  }
+  return 0;
+}
+
 function getApplicantDateIso(app: JobApplication): string {
+  if (typeof app.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}/.test(app.createdAt)) {
+    return app.createdAt.slice(0, 10);
+  }
   const ts = app.createdAt as { toDate?: () => Date } | undefined;
   if (ts && typeof ts.toDate === 'function') {
     const dt = ts.toDate();
@@ -198,6 +246,27 @@ function getApplicantDateIso(app: JobApplication): string {
     return firstHistory.slice(0, 10);
   }
   return '';
+}
+
+async function getOptionalIdToken(): Promise<string | undefined> {
+  try {
+    const currentUser = auth?.currentUser;
+    if (!currentUser) return undefined;
+    return await currentUser.getIdToken();
+  } catch {
+    return undefined;
+  }
+}
+
+function formatRecruitmentActionError(
+  err: unknown,
+  context: string,
+  meta: Parameters<typeof formatAdminFirestoreError>[2]
+): string {
+  if (err instanceof WorkerApiError) {
+    return err.message;
+  }
+  return formatAdminFirestoreError(err, context, meta);
 }
 
 export function AdminRecruitmentPanel({
@@ -269,10 +338,132 @@ export function AdminRecruitmentPanel({
   const [savingApp, setSavingApp] = useState(false);
   const [confirmDeleteAppId, setConfirmDeleteAppId] = useState<string | null>(null);
 
+  const d1JobsRef = useRef<JobPosting[]>([]);
+  const fsJobsRef = useRef<JobPosting[]>([]);
+  const deletedJobIdsRef = useRef<Set<string>>(new Set());
+
+  const d1AppsRef = useRef<JobApplication[]>([]);
+  const fsAppsRef = useRef<JobApplication[]>([]);
+  const deletedAppIdsRef = useRef<Set<string>>(new Set());
+
+  const d1ExamsRef = useRef<JobExamTemplate[]>([]);
+  const fsExamsRef = useRef<JobExamTemplate[]>([]);
+  const deletedExamIdsRef = useRef<Set<string>>(new Set());
+
+  const syncMergedJobs = useCallback(() => {
+    const map = new Map<string, JobPosting>();
+    for (const item of fsJobsRef.current) {
+      if (item?.id && !deletedJobIdsRef.current.has(item.id)) {
+        map.set(item.id, item);
+      }
+    }
+    for (const item of d1JobsRef.current) {
+      if (item?.id && !deletedJobIdsRef.current.has(item.id)) {
+        map.set(item.id, item);
+      }
+    }
+    const merged = Array.from(map.values()).sort(
+      (a, b) =>
+        Math.max(getTimestampMs(b.updatedAt), getTimestampMs(b.createdAt)) -
+        Math.max(getTimestampMs(a.updatedAt), getTimestampMs(a.createdAt))
+    );
+    setJobs(merged);
+    setExamForm((prev) =>
+      !prev.jobId && merged.length > 0 ? { ...prev, jobId: merged[0].id } : prev
+    );
+    return merged;
+  }, []);
+
+  const syncMergedApps = useCallback(() => {
+    const map = new Map<string, JobApplication>();
+    for (const item of fsAppsRef.current) {
+      if (item?.id && !deletedAppIdsRef.current.has(item.id)) {
+        map.set(item.id, item);
+      }
+    }
+    for (const item of d1AppsRef.current) {
+      if (item?.id && !deletedAppIdsRef.current.has(item.id)) {
+        map.set(item.id, item);
+      }
+    }
+    const merged = Array.from(map.values()).sort(
+      (a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt)
+    );
+    setApplications(merged);
+    setSelectedApp((prev) =>
+      prev ? merged.find((a) => a.id === prev.id) || null : null
+    );
+    return merged;
+  }, []);
+
+  const syncMergedExams = useCallback(() => {
+    const map = new Map<string, JobExamTemplate>();
+    for (const item of fsExamsRef.current) {
+      if (item?.id && !deletedExamIdsRef.current.has(item.id)) {
+        map.set(item.id, item);
+      }
+    }
+    for (const item of d1ExamsRef.current) {
+      if (item?.id && !deletedExamIdsRef.current.has(item.id)) {
+        map.set(item.id, item);
+      }
+    }
+    const merged = Array.from(map.values()).sort(
+      (a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt)
+    );
+    setExams(merged);
+    return merged;
+  }, []);
+
   useEffect(() => {
-    if (!db) {
-      setLoading(false);
-      return;
+    let cancelled = false;
+    let d1Ready = false;
+
+    const loadD1Primary = async () => {
+      try {
+        const idToken = await getOptionalIdToken();
+        const [jobsRes, appsRes, examsRes] = await Promise.allSettled([
+          fetchJobsFromWorker(true, idToken),
+          fetchApplicationsFromWorker(idToken),
+          fetchJobExamsFromWorker(idToken),
+        ]);
+        if (cancelled) return;
+
+        let anySuccess = false;
+        if (jobsRes.status === 'fulfilled') {
+          d1JobsRef.current = jobsRes.value.items as unknown as JobPosting[];
+          syncMergedJobs();
+          anySuccess = true;
+        }
+        if (appsRes.status === 'fulfilled') {
+          d1AppsRef.current = appsRes.value.items as unknown as JobApplication[];
+          syncMergedApps();
+          anySuccess = true;
+        }
+        if (examsRes.status === 'fulfilled') {
+          d1ExamsRef.current = examsRes.value.items as unknown as JobExamTemplate[];
+          syncMergedExams();
+          anySuccess = true;
+        }
+        if (anySuccess) {
+          d1Ready = true;
+          setLoading(false);
+        }
+      } catch {
+        // Fallback to Firestore if Worker is unavailable
+      } finally {
+        if (!cancelled && !auth?.currentUser) {
+          setLoading(false);
+        }
+      }
+    };
+
+    void loadD1Primary();
+
+    if (!db || !auth?.currentUser) {
+      return () => {
+        cancelled = true;
+      };
     }
 
     const activeDb = db;
@@ -282,15 +473,16 @@ export function AdminRecruitmentPanel({
       onSnapshot(
         query(collection(activeDb, 'jobPostings'), orderBy('updatedAt', 'desc')),
         (snap) => {
-          const list = snap.docs.map((d) => d.data() as JobPosting);
-          setJobs(list);
-          setExamForm((prev) =>
-            !prev.jobId && list.length > 0 ? { ...prev, jobId: list[0].id } : prev
-          );
+          fsJobsRef.current = snap.docs.map((d) => d.data() as JobPosting);
+          syncMergedJobs();
           setLoading(false);
         },
         (err) => {
           setLoading(false);
+          if (d1Ready) {
+            console.warn('[HRF Recruitment] Firestore jobPostings listener skipped:', err);
+            return;
+          }
           setErrorMsg(
             formatAdminFirestoreError(err, 'jobPostings_list', {
               collection: 'jobPostings',
@@ -305,13 +497,14 @@ export function AdminRecruitmentPanel({
       onSnapshot(
         query(collection(activeDb, 'jobApplications'), orderBy('createdAt', 'desc')),
         (snap) => {
-          const list = snap.docs.map((d) => d.data() as JobApplication);
-          setApplications(list);
-          setSelectedApp((prev) =>
-            prev ? list.find((a) => a.id === prev.id) || null : null
-          );
+          fsAppsRef.current = snap.docs.map((d) => d.data() as JobApplication);
+          syncMergedApps();
         },
         (err) => {
+          if (d1Ready) {
+            console.warn('[HRF Recruitment] Firestore jobApplications listener skipped:', err);
+            return;
+          }
           setErrorMsg(
             formatAdminFirestoreError(err, 'jobApplications_list', {
               collection: 'jobApplications',
@@ -326,9 +519,14 @@ export function AdminRecruitmentPanel({
       onSnapshot(
         query(collection(activeDb, 'jobExams'), orderBy('createdAt', 'desc')),
         (snap) => {
-          setExams(snap.docs.map((d) => d.data() as JobExamTemplate));
+          fsExamsRef.current = snap.docs.map((d) => d.data() as JobExamTemplate);
+          syncMergedExams();
         },
         (err) => {
+          if (d1Ready) {
+            console.warn('[HRF Recruitment] Firestore jobExams listener skipped:', err);
+            return;
+          }
           setErrorMsg(
             formatAdminFirestoreError(err, 'jobExams_list', {
               collection: 'jobExams',
@@ -340,51 +538,75 @@ export function AdminRecruitmentPanel({
     );
 
     return () => {
+      cancelled = true;
       unsubs.forEach((u) => u());
     };
-  }, []);
+  }, [syncMergedApps, syncMergedExams, syncMergedJobs]);
 
   const refreshRecruitmentData = useCallback(async () => {
     setRefreshing(true);
     setErrorMsg(null);
     try {
-      const firestore = requireDb();
-      const [jobsRes, appsRes, examsRes] = await Promise.allSettled([
-        fetchCollectionFromServer(
-          query(collection(firestore, 'jobPostings'), orderBy('updatedAt', 'desc'))
-        ),
-        fetchCollectionFromServer(
-          query(collection(firestore, 'jobApplications'), orderBy('createdAt', 'desc'))
-        ),
-        fetchCollectionFromServer(
-          query(collection(firestore, 'jobExams'), orderBy('createdAt', 'desc'))
-        ),
+      const idToken = await getOptionalIdToken();
+      const [d1JobsRes, d1AppsRes, d1ExamsRes] = await Promise.allSettled([
+        fetchJobsFromWorker(true, idToken),
+        fetchApplicationsFromWorker(idToken),
+        fetchJobExamsFromWorker(idToken),
       ]);
 
-      const failures: unknown[] = [];
-      if (jobsRes.status === 'fulfilled') {
-        setJobs(jobsRes.value.docs.map((d) => d.data() as JobPosting));
+      let d1Ok = false;
+      const d1Failures: unknown[] = [];
+
+      if (d1JobsRes.status === 'fulfilled') {
+        d1JobsRef.current = d1JobsRes.value.items as unknown as JobPosting[];
+        d1Ok = true;
       } else {
-        failures.push(jobsRes.reason);
+        d1Failures.push(d1JobsRes.reason);
       }
-      if (appsRes.status === 'fulfilled') {
-        const list = appsRes.value.docs.map((d) => d.data() as JobApplication);
-        setApplications(list);
-        setSelectedApp((prev) =>
-          prev ? list.find((a) => a.id === prev.id) || null : null
-        );
+      if (d1AppsRes.status === 'fulfilled') {
+        d1AppsRef.current = d1AppsRes.value.items as unknown as JobApplication[];
+        d1Ok = true;
       } else {
-        failures.push(appsRes.reason);
+        d1Failures.push(d1AppsRes.reason);
       }
-      if (examsRes.status === 'fulfilled') {
-        setExams(examsRes.value.docs.map((d) => d.data() as JobExamTemplate));
+      if (d1ExamsRes.status === 'fulfilled') {
+        d1ExamsRef.current = d1ExamsRes.value.items as unknown as JobExamTemplate[];
+        d1Ok = true;
       } else {
-        failures.push(examsRes.reason);
+        d1Failures.push(d1ExamsRes.reason);
       }
 
-      if (failures.length > 0) {
+      if (db && auth?.currentUser) {
+        const [fsJobsRes, fsAppsRes, fsExamsRes] = await Promise.allSettled([
+          fetchCollectionFromServer(
+            query(collection(db, 'jobPostings'), orderBy('updatedAt', 'desc'))
+          ),
+          fetchCollectionFromServer(
+            query(collection(db, 'jobApplications'), orderBy('createdAt', 'desc'))
+          ),
+          fetchCollectionFromServer(
+            query(collection(db, 'jobExams'), orderBy('createdAt', 'desc'))
+          ),
+        ]);
+
+        if (fsJobsRes.status === 'fulfilled') {
+          fsJobsRef.current = fsJobsRes.value.docs.map((d) => d.data() as JobPosting);
+        }
+        if (fsAppsRes.status === 'fulfilled') {
+          fsAppsRef.current = fsAppsRes.value.docs.map((d) => d.data() as JobApplication);
+        }
+        if (fsExamsRes.status === 'fulfilled') {
+          fsExamsRef.current = fsExamsRes.value.docs.map((d) => d.data() as JobExamTemplate);
+        }
+      }
+
+      syncMergedJobs();
+      syncMergedApps();
+      syncMergedExams();
+
+      if (!d1Ok && d1Failures.length > 0 && (!db || !auth?.currentUser)) {
         setErrorMsg(
-          formatAdminFirestoreError(failures[0], 'recruitment_refresh', {
+          formatRecruitmentActionError(d1Failures[0], 'recruitment_refresh', {
             collection: 'jobApplications',
             operation: 'READ',
           })
@@ -392,7 +614,7 @@ export function AdminRecruitmentPanel({
       }
     } catch (err) {
       setErrorMsg(
-        formatAdminFirestoreError(err, 'recruitment_refresh', {
+        formatRecruitmentActionError(err, 'recruitment_refresh', {
           collection: 'jobPostings',
           operation: 'READ',
         })
@@ -400,7 +622,7 @@ export function AdminRecruitmentPanel({
     } finally {
       setRefreshing(false);
     }
-  }, []);
+  }, [syncMergedApps, syncMergedExams, syncMergedJobs]);
 
   const visibleJobs = useMemo(() => jobs.filter((j) => !j.deleted), [jobs]);
   const visibleApplications = useMemo(
@@ -585,7 +807,6 @@ export function AdminRecruitmentPanel({
         );
       }
 
-      const firestore = requireDb();
       const slug =
         (jobForm.slug && /^[a-z0-9-]+$/.test(jobForm.slug.trim())
           ? jobForm.slug.trim()
@@ -595,7 +816,7 @@ export function AdminRecruitmentPanel({
       const requirements = splitLines(jobForm.requirementsText);
       const benefits = splitLines(jobForm.benefitsText);
 
-      const payload: Record<string, unknown> = {
+      const d1Payload: Record<string, unknown> = {
         id,
         slug,
         title: jobForm.title.trim().slice(0, 160),
@@ -624,66 +845,84 @@ export function AdminRecruitmentPanel({
         contactInfo: jobForm.contactInfo.trim().slice(0, 300),
         instructions: jobForm.instructions.trim().slice(0, 1000),
         deleted: false,
-        updatedAt: serverTimestamp(),
+        createdBy: authSession.email || user?.email || '',
       };
 
-      const jobRef = doc(firestore, 'jobPostings', id);
-      if (isEdit) {
-        const existingSnap = await fetchDocFromServer(jobRef);
-        if (!existingSnap.exists()) {
-          throw new AdminAuthError(
-            'not-found',
-            `নিয়োগ বিজ্ঞপ্তি (jobPostings/${id}) ডাটাবেসে পাওয়া যায়নি। রিফ্রেশ করে আবার চেষ্টা করুন।`
-          );
-        }
-        const existingData = existingSnap.data() as Record<string, unknown>;
-        const allowedJobKeys = new Set([
-          'id', 'slug', 'title', 'titleEn', 'department', 'category', 'vacancies', 'salary', 'salaryType',
-          'workplace', 'employmentType', 'workingHours', 'description', 'responsibilities',
-          'requirements', 'educationRequirement', 'experienceRequirement', 'benefits',
-          'startDate', 'deadline', 'status', 'contactInfo', 'instructions',
-          'deleted', 'createdBy', 'createdAt', 'updatedAt',
-        ]);
-        const editPayload: Record<string, unknown> = {
-          ...payload,
-          createdAt: hasValidFirestoreTimestamp(existingData.createdAt)
-            ? existingData.createdAt
-            : serverTimestamp(),
-        };
-        for (const key of Object.keys(existingData)) {
-          if (!allowedJobKeys.has(key)) {
-            editPayload[key] = deleteField();
+      const existingJobObj = jobs.find((j) => j.id === id);
+      const idToken = await getOptionalIdToken();
+
+      // 1. Primary Save in Cloudflare D1
+      const workerRes = await saveJobToWorker(id, d1Payload, {
+        isNew: !isEdit,
+        fallbackJob: existingJobObj
+          ? serializeRecordForR2(existingJobObj as unknown as Record<string, unknown>)
+          : undefined,
+        bearerToken: idToken,
+      });
+
+      deletedJobIdsRef.current.delete(id);
+      const savedJob = (workerRes.item || d1Payload) as unknown as JobPosting;
+      d1JobsRef.current = [savedJob, ...d1JobsRef.current.filter((j) => j.id !== id)];
+      syncMergedJobs();
+
+      // 2. Non-blocking best-effort Firestore mirror
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        void tryFirestoreMirror(`jobPostings/${id}`, async () => {
+          const jobRef = doc(firestore, 'jobPostings', id);
+          const allowedJobKeys = new Set([
+            'id', 'slug', 'title', 'titleEn', 'department', 'category', 'vacancies', 'salary', 'salaryType',
+            'workplace', 'employmentType', 'workingHours', 'description', 'responsibilities',
+            'requirements', 'educationRequirement', 'experienceRequirement', 'benefits',
+            'startDate', 'deadline', 'status', 'contactInfo', 'instructions',
+            'deleted', 'createdBy', 'createdAt', 'updatedAt',
+          ]);
+          const fsPayload: Record<string, unknown> = {
+            ...d1Payload,
+            updatedAt: serverTimestamp(),
+          };
+          if (isEdit) {
+            const existingSnap = await fetchDocFromServer(jobRef).catch(() => null);
+            if (existingSnap?.exists()) {
+              const existingData = existingSnap.data() as Record<string, unknown>;
+              const editPayload: Record<string, unknown> = {
+                ...fsPayload,
+                createdAt: hasValidFirestoreTimestamp(existingData.createdAt)
+                  ? existingData.createdAt
+                  : serverTimestamp(),
+              };
+              for (const key of Object.keys(existingData)) {
+                if (!allowedJobKeys.has(key)) {
+                  editPayload[key] = deleteField();
+                }
+              }
+              await updateDoc(jobRef, editPayload);
+              return;
+            }
           }
-        }
-        await updateDoc(jobRef, editPayload);
-        await logAdminActivity(
-          'update',
-          'jobPostings',
-          id,
-          String(payload.title),
-          `Status=${jobForm.status}`
-        );
-        setBannerMsg('নিয়োগ বিজ্ঞপ্তি সফলভাবে আপডেট হয়েছে।');
-      } else {
-        await setDoc(jobRef, {
-          ...payload,
-          createdBy: authSession.email || user?.email || '',
-          createdAt: serverTimestamp(),
+          await setDoc(jobRef, {
+            ...fsPayload,
+            createdAt: serverTimestamp(),
+          });
         });
-        await logAdminActivity(
-          'create',
-          'jobPostings',
-          id,
-          String(payload.title),
-          `Status=${jobForm.status}`
-        );
-        setBannerMsg('নতুন নিয়োগ বিজ্ঞপ্তি তৈরি হয়েছে।');
       }
 
+      await logAdminActivity(
+        isEdit ? 'update' : 'create',
+        'jobPostings',
+        id,
+        String(d1Payload.title),
+        `Status=${jobForm.status}`
+      );
+      setBannerMsg(
+        isEdit
+          ? 'নিয়োগ বিজ্ঞপ্তি সফলভাবে আপডেট হয়েছে।'
+          : 'নতুন নিয়োগ বিজ্ঞপ্তি তৈরি হয়েছে।'
+      );
       setEditorOpen(false);
     } catch (err) {
       setErrorMsg(
-        formatAdminFirestoreError(err, 'job_save', {
+        formatRecruitmentActionError(err, 'job_save', {
           collection: 'jobPostings',
           documentId: id,
           path: `jobPostings/${id}`,
@@ -724,6 +963,12 @@ export function AdminRecruitmentPanel({
     if (typeof existingData.title !== 'string' || existingData.title.trim().length < 2) {
       patch.title = (job.title || 'Job Circular').trim().slice(0, 160);
     }
+    if (typeof existingData.titleEn !== 'string') {
+      patch.titleEn = String(job.titleEn || '').slice(0, 160);
+    }
+    if (typeof existingData.department !== 'string') {
+      patch.department = String(job.department || '').slice(0, 100);
+    }
     if (typeof existingData.category !== 'string' || existingData.category.trim().length < 1) {
       patch.category = (job.category || 'Operations').trim().slice(0, 100);
     }
@@ -737,11 +982,17 @@ export function AdminRecruitmentPanel({
     if (typeof existingData.salary !== 'string' || existingData.salary.trim().length < 1) {
       patch.salary = (job.salary || 'আলোচনা সাপেক্ষে').trim().slice(0, 120);
     }
+    if (typeof existingData.salaryType !== 'string') {
+      patch.salaryType = String(job.salaryType || 'Negotiable').slice(0, 60);
+    }
     if (typeof existingData.workplace !== 'string' || existingData.workplace.trim().length < 1) {
       patch.workplace = (job.workplace || 'Chattogram').trim().slice(0, 160);
     }
     if (typeof existingData.employmentType !== 'string' || existingData.employmentType.trim().length < 1) {
       patch.employmentType = (job.employmentType || 'Full-time').trim().slice(0, 80);
+    }
+    if (typeof existingData.workingHours !== 'string') {
+      patch.workingHours = String(job.workingHours || '').slice(0, 120);
     }
     if (typeof existingData.description !== 'string' || existingData.description.trim().length < 5) {
       patch.description = (job.description || 'Home Recipe Foods career circular').trim().slice(0, 4000);
@@ -758,11 +1009,32 @@ export function AdminRecruitmentPanel({
           ? job.requirements
           : ['সততা ও দায়িত্বশীলতা'];
     }
+    if (typeof existingData.educationRequirement !== 'string') {
+      patch.educationRequirement = String(job.educationRequirement || '').slice(0, 300);
+    }
+    if (typeof existingData.experienceRequirement !== 'string') {
+      patch.experienceRequirement = String(job.experienceRequirement || '').slice(0, 300);
+    }
+    if (!Array.isArray(existingData.benefits)) {
+      patch.benefits = Array.isArray(job.benefits) ? job.benefits : [];
+    }
     if (typeof existingData.startDate !== 'string' || existingData.startDate.length < 8) {
       patch.startDate = job.startDate || '2026-01-01';
     }
     if (typeof existingData.deadline !== 'string' || existingData.deadline.length < 8) {
       patch.deadline = job.deadline || '2026-12-31';
+    }
+    if (typeof existingData.contactInfo !== 'string') {
+      patch.contactInfo = String(job.contactInfo || '').slice(0, 300);
+    }
+    if (typeof existingData.instructions !== 'string') {
+      patch.instructions = String(job.instructions || '').slice(0, 1000);
+    }
+    if (typeof existingData.deleted !== 'boolean') {
+      patch.deleted = Boolean(job.deleted);
+    }
+    if (typeof existingData.createdBy !== 'string') {
+      patch.createdBy = String(job.createdBy || '').slice(0, 254);
     }
     for (const key of Object.keys(existingData)) {
       if (!allowedJobKeys.has(key)) {
@@ -784,18 +1056,35 @@ export function AdminRecruitmentPanel({
       if (!isValidFirestoreId(job.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'বিজ্ঞপ্তির আইডি সঠিক নয়।');
       }
-      const firestore = requireDb();
-      const jobRef = doc(firestore, 'jobPostings', job.id);
-      const existingSnap = await fetchDocFromServer(jobRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `নিয়োগ বিজ্ঞপ্তি (jobPostings/${job.id}) ডাটাবেসে পাওয়া যায়নি।`
-        );
+
+      const idToken = await getOptionalIdToken();
+      const workerRes = await saveJobToWorker(
+        job.id,
+        { status },
+        {
+          isNew: false,
+          fallbackJob: serializeRecordForR2(job as unknown as Record<string, unknown>),
+          bearerToken: idToken,
+        }
+      );
+
+      deletedJobIdsRef.current.delete(job.id);
+      const updatedJob = (workerRes.item || { ...job, status }) as unknown as JobPosting;
+      d1JobsRef.current = [updatedJob, ...d1JobsRef.current.filter((j) => j.id !== job.id)];
+      syncMergedJobs();
+
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        void tryFirestoreMirror(`jobPostings/${job.id}/status`, async () => {
+          const jobRef = doc(firestore, 'jobPostings', job.id);
+          const existingSnap = await fetchDocFromServer(jobRef).catch(() => null);
+          if (!existingSnap?.exists()) return;
+          const existingData = existingSnap.data() as Record<string, unknown>;
+          const statusUpdate = buildLegacyJobPostingPatch(job, existingData, { status });
+          await updateDoc(jobRef, statusUpdate);
+        });
       }
-      const existingData = existingSnap.data() as Record<string, unknown>;
-      const statusUpdate = buildLegacyJobPostingPatch(job, existingData, { status });
-      await updateDoc(jobRef, statusUpdate);
+
       await logAdminActivity(
         'update_status',
         'jobPostings',
@@ -806,7 +1095,7 @@ export function AdminRecruitmentPanel({
       setBannerMsg(`"${job.title}" বিজ্ঞপ্তির অবস্থা "${status}" করা হয়েছে।`);
     } catch (err) {
       setErrorMsg(
-        formatAdminFirestoreError(err, 'job_status', {
+        formatRecruitmentActionError(err, 'job_status', {
           collection: 'jobPostings',
           documentId: job.id,
           path: `jobPostings/${job.id}`,
@@ -830,33 +1119,61 @@ export function AdminRecruitmentPanel({
       if (!isValidFirestoreId(job.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'বিজ্ঞপ্তির আইডি সঠিক নয়।');
       }
-      const firestore = requireDb();
-      const jobRef = doc(firestore, 'jobPostings', job.id);
-      const existingSnap = await fetchDocFromServer(jobRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `নিয়োগ বিজ্ঞপ্তি (jobPostings/${job.id}) ইতিমধ্যে মুছে ফেলা হয়েছে বা পাওয়া যায়নি।`
-        );
-      }
+
+      const idToken = await getOptionalIdToken();
+      await deleteJobFromWorker(job.id, {
+        hardDelete: Boolean(hardDelete && isSuperAdmin),
+        fallbackJob: serializeRecordForR2(job as unknown as Record<string, unknown>),
+        bearerToken: idToken,
+      });
+
       if (hardDelete && isSuperAdmin) {
-        await deleteDoc(jobRef);
+        deletedJobIdsRef.current.add(job.id);
+        d1JobsRef.current = d1JobsRef.current.filter((j) => j.id !== job.id);
+        fsJobsRef.current = fsJobsRef.current.filter((j) => j.id !== job.id);
+        syncMergedJobs();
+
+        if (db && auth?.currentUser) {
+          const firestore = db;
+          void tryFirestoreMirror(`jobPostings/${job.id}/delete`, async () => {
+            const jobRef = doc(firestore, 'jobPostings', job.id);
+            const existingSnap = await fetchDocFromServer(jobRef).catch(() => null);
+            if (existingSnap?.exists()) {
+              await deleteDoc(jobRef);
+            }
+          });
+        }
         await logAdminActivity('delete', 'jobPostings', job.id, job.title);
         setBannerMsg(`"${job.title}" স্থায়ীভাবে ডিলিট করা হয়েছে।`);
       } else {
-        const existingData = existingSnap.data() as Record<string, unknown>;
-        const archiveUpdate = buildLegacyJobPostingPatch(job, existingData, {
-          deleted: true,
-          status: 'Closed',
-        });
-        await updateDoc(jobRef, archiveUpdate);
+        const archivedJob = { ...job, deleted: true, status: 'Closed' as JobCircularStatus };
+        d1JobsRef.current = d1JobsRef.current.map((j) => (j.id === job.id ? archivedJob : j));
+        if (!d1JobsRef.current.some((j) => j.id === job.id)) {
+          d1JobsRef.current = [archivedJob, ...d1JobsRef.current];
+        }
+        syncMergedJobs();
+
+        if (db && auth?.currentUser) {
+          const firestore = db;
+          void tryFirestoreMirror(`jobPostings/${job.id}/archive`, async () => {
+            const jobRef = doc(firestore, 'jobPostings', job.id);
+            const existingSnap = await fetchDocFromServer(jobRef).catch(() => null);
+            if (!existingSnap?.exists()) return;
+            const existingData = existingSnap.data() as Record<string, unknown>;
+            const archiveUpdate = buildLegacyJobPostingPatch(job, existingData, {
+              deleted: true,
+              status: 'Closed',
+            });
+            await updateDoc(jobRef, archiveUpdate);
+          });
+        }
         await logAdminActivity('archive', 'jobPostings', job.id, job.title);
         setBannerMsg(`"${job.title}" আর্কাইভ করা হয়েছে।`);
       }
       setConfirmDeleteJobId(null);
     } catch (err) {
       setErrorMsg(
-        formatAdminFirestoreError(err, 'job_delete', {
+        formatRecruitmentActionError(err, 'job_delete', {
           collection: 'jobPostings',
           documentId: job.id,
           path: `jobPostings/${job.id}`,
@@ -902,11 +1219,10 @@ export function AdminRecruitmentPanel({
         );
       }
 
-      const firestore = requireDb();
       const totalMarks = Math.max(1, Math.min(10000, Math.round(Number(examForm.totalMarks) || 100)));
       const passMarks = Math.max(0, Math.min(totalMarks, Math.round(Number(examForm.passMarks) || 0)));
 
-      await setDoc(doc(firestore, 'jobExams', examId), {
+      const d1ExamPayload: Record<string, unknown> = {
         id: examId,
         title: examForm.title.trim().slice(0, 160),
         jobId: targetJob.id,
@@ -921,9 +1237,25 @@ export function AdminRecruitmentPanel({
         totalMarks,
         passMarks,
         createdBy: authSession.email || user?.email || '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      };
+
+      const idToken = await getOptionalIdToken();
+      const workerRes = await saveJobExamToWorker(d1ExamPayload, idToken);
+      deletedExamIdsRef.current.delete(examId);
+      const savedExam = (workerRes.item || d1ExamPayload) as unknown as JobExamTemplate;
+      d1ExamsRef.current = [savedExam, ...d1ExamsRef.current.filter((x) => x.id !== examId)];
+      syncMergedExams();
+
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        void tryFirestoreMirror(`jobExams/${examId}`, async () => {
+          await setDoc(doc(firestore, 'jobExams', examId), {
+            ...d1ExamPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
 
       await logAdminActivity(
         'create',
@@ -936,7 +1268,7 @@ export function AdminRecruitmentPanel({
       setExamForm(createEmptyExamTemplateForm(targetJob.id));
     } catch (err) {
       setErrorMsg(
-        formatAdminFirestoreError(err, 'job_exam_create', {
+        formatRecruitmentActionError(err, 'job_exam_create', {
           collection: 'jobExams',
           documentId: examId,
           path: `jobExams/${examId}`,
@@ -964,13 +1296,26 @@ export function AdminRecruitmentPanel({
       if (!isValidFirestoreId(exam.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'পরীক্ষার টেমপ্লেট আইডি সঠিক নয়।');
       }
-      const firestore = requireDb();
-      const examRef = doc(firestore, 'jobExams', exam.id);
-      const existingSnap = await fetchDocFromServer(examRef);
-      if (!existingSnap.exists()) {
-        throw new AdminAuthError('not-found', 'পরীক্ষার টেমপ্লেটটি ইতিমধ্যে ডিলিট হয়েছে।');
+
+      const idToken = await getOptionalIdToken();
+      await deleteJobExamFromWorker(exam.id, idToken);
+
+      deletedExamIdsRef.current.add(exam.id);
+      d1ExamsRef.current = d1ExamsRef.current.filter((x) => x.id !== exam.id);
+      fsExamsRef.current = fsExamsRef.current.filter((x) => x.id !== exam.id);
+      syncMergedExams();
+
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        void tryFirestoreMirror(`jobExams/${exam.id}/delete`, async () => {
+          const examRef = doc(firestore, 'jobExams', exam.id);
+          const existingSnap = await fetchDocFromServer(examRef).catch(() => null);
+          if (existingSnap?.exists()) {
+            await deleteDoc(examRef);
+          }
+        });
       }
-      await deleteDoc(examRef);
+
       await logAdminActivity('delete', 'jobExams', exam.id, exam.title);
       if (selectedExamTemplateId === exam.id) {
         setSelectedExamTemplateId('');
@@ -978,7 +1323,7 @@ export function AdminRecruitmentPanel({
       setBannerMsg(`"${exam.title}" পরীক্ষা টেমপ্লেট ডিলিট করা হয়েছে।`);
     } catch (err) {
       setErrorMsg(
-        formatAdminFirestoreError(err, 'job_exam_delete', {
+        formatRecruitmentActionError(err, 'job_exam_delete', {
           collection: 'jobExams',
           documentId: exam.id,
           path: `jobExams/${exam.id}`,
@@ -1064,24 +1409,6 @@ export function AdminRecruitmentPanel({
         );
       }
 
-      const firestore = requireDb();
-      const appRef = doc(firestore, 'jobApplications', params.app.id);
-      const statusRef = doc(
-        firestore,
-        'jobApplicationStatuses',
-        params.app.applicationCode
-      );
-      const [appSnap, statusSnap] = await Promise.all([
-        fetchDocFromServer(appRef),
-        fetchDocFromServer(statusRef),
-      ]);
-      if (!appSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `আবেদনটি (jobApplications/${params.app.id}) ডাটাবেসে পাওয়া যায়নি। রিফ্রেশ করে আবার চেষ্টা করুন।`
-        );
-      }
-
       const nowIso = new Date().toISOString();
       const reviewerEmail = authSession.email || user?.email || '';
       const nextHistory = [
@@ -1094,245 +1421,307 @@ export function AdminRecruitmentPanel({
         },
       ].slice(-25);
 
-      const existingAppData = appSnap.data() as Record<string, unknown>;
-      const allowedAppKeys = new Set([
-        'id', 'applicationCode', 'jobId', 'jobSlug', 'jobTitle', 'jobCategory',
-        'fullName', 'fatherName', 'motherName', 'dateOfBirth', 'gender',
-        'maritalStatus', 'nationality', 'nidNumber', 'passportNumber',
-        'mobile', 'alternativeMobile', 'email', 'presentAddress', 'permanentAddress',
-        'educationLevel', 'institution', 'subjectDepartment', 'passingYear', 'resultGpa',
-        'hasPreviousExperience', 'experienceYears', 'previousOrganization',
-        'currentOccupation', 'expectedSalary', 'appliedPosition',
-        'computerSkills', 'languageSkills', 'aboutSelf', 'skills', 'referenceInfo',
-        'photoUrl', 'photoStoragePath', 'photoDataUrl', 'documentUrls', 'cvUrlOrNote', 'declarationAccepted',
-        'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
-        'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted',
-        'submittedDateText', 'createdAt', 'updatedAt',
-      ]);
-
       const cleanNotes = params.notes.trim().slice(0, 2000);
-      const appUpdates: Record<string, unknown> = {
+      const nextShortlisted =
+        params.shortlisted !== undefined
+          ? params.shortlisted
+          : params.status === 'Shortlisted' || Boolean(params.app.shortlisted);
+
+      const idToken = await getOptionalIdToken();
+      const workerRes = await updateApplicationInWorker(
+        params.app.id,
+        {
+          status: params.status,
+          shortlisted: nextShortlisted,
+          adminNotes: cleanNotes,
+          notes: cleanNotes,
+          reviewedBy: reviewerEmail.slice(0, 254),
+          reviewedAt: nowIso,
+          statusHistory: nextHistory,
+          ...(params.examPayload !== undefined ? { exam: params.examPayload } : {}),
+          ...(params.interviewPayload !== undefined ? { interview: params.interviewPayload } : {}),
+          ...(params.archived !== undefined ? { archived: params.archived } : {}),
+          fallbackApplication: serializeRecordForR2(
+            params.app as unknown as Record<string, unknown>
+          ),
+        },
+        idToken
+      );
+
+      deletedAppIdsRef.current.delete(params.app.id);
+      const updatedApp = (workerRes.item || {
+        ...params.app,
         status: params.status,
-        shortlisted:
-          params.shortlisted !== undefined
-            ? params.shortlisted
-            : params.status === 'Shortlisted' || Boolean(params.app.shortlisted),
+        shortlisted: nextShortlisted,
         adminNotes: cleanNotes,
         notes: cleanNotes,
         reviewedBy: reviewerEmail.slice(0, 254),
         reviewedAt: nowIso,
         statusHistory: nextHistory,
-        updatedAt: serverTimestamp(),
-      };
+        ...(params.examPayload !== undefined ? { exam: params.examPayload } : {}),
+        ...(params.interviewPayload !== undefined ? { interview: params.interviewPayload } : {}),
+        ...(params.archived !== undefined ? { archived: params.archived } : {}),
+      }) as unknown as JobApplication;
 
-      if (typeof existingAppData.id !== 'string' || !isValidFirestoreId(existingAppData.id)) {
-        appUpdates.id = params.app.id;
-      }
-      if (
-        typeof existingAppData.applicationCode !== 'string' ||
-        !/^[A-Z0-9-]+$/.test(existingAppData.applicationCode) ||
-        existingAppData.applicationCode.length < 6
-      ) {
-        appUpdates.applicationCode = (
-          params.app.applicationCode || `HRF-${params.app.id.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16)}`
-        ).slice(0, 32);
-      }
-      if (typeof existingAppData.jobId !== 'string' || !isValidFirestoreId(existingAppData.jobId)) {
-        appUpdates.jobId = isValidFirestoreId(params.app.jobId) ? params.app.jobId : 'general';
-      }
-      if (
-        typeof existingAppData.jobSlug !== 'string' ||
-        !/^[a-z0-9-]+$/.test(existingAppData.jobSlug)
-      ) {
-        appUpdates.jobSlug = toJobSlug(params.app.jobTitle || 'career', params.app.jobCategory || 'job');
-      }
-      if (typeof existingAppData.jobTitle !== 'string' || existingAppData.jobTitle.trim().length < 1) {
-        appUpdates.jobTitle = (params.app.jobTitle || 'Position').slice(0, 160);
-      }
-      if (
-        typeof existingAppData.jobCategory !== 'string' ||
-        existingAppData.jobCategory.trim().length < 1
-      ) {
-        appUpdates.jobCategory = (params.app.jobCategory || 'Operations').slice(0, 100);
-      }
-      if (typeof existingAppData.fullName !== 'string' || existingAppData.fullName.trim().length < 2) {
-        appUpdates.fullName = (params.app.fullName || 'Applicant').slice(0, 120);
-      }
-      if (
-        typeof existingAppData.dateOfBirth !== 'string' ||
-        existingAppData.dateOfBirth.trim().length < 4
-      ) {
-        appUpdates.dateOfBirth = (params.app.dateOfBirth || '1998-01-01').slice(0, 32);
-      }
-      if (typeof existingAppData.gender !== 'string' || existingAppData.gender.trim().length < 1) {
-        appUpdates.gender = (params.app.gender || 'Not Specified').slice(0, 32);
-      }
-      if (typeof existingAppData.mobile !== 'string' || existingAppData.mobile.trim().length < 10) {
-        appUpdates.mobile = (params.app.mobile || '01700000000').slice(0, 32);
-      }
-      if (typeof existingAppData.email !== 'string') {
-        appUpdates.email = String(params.app.email || '').slice(0, 254);
-      }
-      if (
-        typeof existingAppData.presentAddress !== 'string' ||
-        existingAppData.presentAddress.trim().length < 3
-      ) {
-        appUpdates.presentAddress = (params.app.presentAddress || 'Chattogram').slice(0, 400);
-      }
-      if (
-        typeof existingAppData.educationLevel !== 'string' ||
-        existingAppData.educationLevel.trim().length < 1
-      ) {
-        appUpdates.educationLevel = (params.app.educationLevel || 'Not Specified').slice(0, 120);
-      }
-      if (typeof existingAppData.hasPreviousExperience !== 'boolean') {
-        appUpdates.hasPreviousExperience = Boolean(params.app.hasPreviousExperience);
-      }
-      if (
-        typeof existingAppData.appliedPosition !== 'string' ||
-        existingAppData.appliedPosition.trim().length < 1
-      ) {
-        appUpdates.appliedPosition = (
-          params.app.appliedPosition ||
-          params.app.jobTitle ||
-          'Position'
-        ).slice(0, 160);
-      }
-      if (typeof existingAppData.photoDataUrl !== 'string') {
-        appUpdates.photoDataUrl = String(params.app.photoDataUrl || '').slice(0, 400000);
-      }
-      if (typeof existingAppData.cvUrlOrNote !== 'string') {
-        appUpdates.cvUrlOrNote = String(params.app.cvUrlOrNote || '').slice(0, 1000);
-      }
-      if (
-        typeof existingAppData.submittedDateText !== 'string' ||
-        existingAppData.submittedDateText.trim().length < 4
-      ) {
-        appUpdates.submittedDateText = (
-          params.app.submittedDateText || new Date().toISOString().slice(0, 10)
-        ).slice(0, 40);
-      }
-      if (!hasValidFirestoreTimestamp(existingAppData.createdAt)) {
-        appUpdates.createdAt = serverTimestamp();
-      }
-      for (const key of Object.keys(existingAppData)) {
-        if (!allowedAppKeys.has(key)) {
-          appUpdates[key] = deleteField();
-        }
-      }
+      d1AppsRef.current = [
+        updatedApp,
+        ...d1AppsRef.current.filter((a) => a.id !== params.app.id),
+      ];
+      syncMergedApps();
+      setSelectedApp(updatedApp);
 
-      if (params.examPayload !== undefined) {
-        appUpdates.exam = params.examPayload;
-      }
-      if (params.interviewPayload !== undefined) {
-        appUpdates.interview = params.interviewPayload;
-      }
-      if (params.archived !== undefined) {
-        appUpdates.archived = params.archived;
-      }
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        void tryFirestoreMirror(`jobApplications/${params.app.id}`, async () => {
+          const appRef = doc(firestore, 'jobApplications', params.app.id);
+          const statusRef = doc(
+            firestore,
+            'jobApplicationStatuses',
+            params.app.applicationCode
+          );
+          const [appSnap, statusSnap] = await Promise.all([
+            fetchDocFromServer(appRef),
+            fetchDocFromServer(statusRef),
+          ]);
+          if (!appSnap.exists()) return;
 
-      const batch = writeBatch(firestore);
-      batch.update(appRef, appUpdates);
+          const existingAppData = appSnap.data() as Record<string, unknown>;
+          const allowedAppKeys = new Set([
+            'id', 'applicationCode', 'jobId', 'jobSlug', 'jobTitle', 'jobCategory',
+            'fullName', 'fatherName', 'motherName', 'dateOfBirth', 'gender',
+            'maritalStatus', 'nationality', 'nidNumber', 'passportNumber',
+            'mobile', 'alternativeMobile', 'email', 'presentAddress', 'permanentAddress',
+            'educationLevel', 'institution', 'subjectDepartment', 'passingYear', 'resultGpa',
+            'hasPreviousExperience', 'experienceYears', 'previousOrganization',
+            'currentOccupation', 'expectedSalary', 'appliedPosition',
+            'computerSkills', 'languageSkills', 'aboutSelf', 'skills', 'referenceInfo',
+            'photoUrl', 'photoStoragePath', 'photoDataUrl', 'documentUrls', 'cvUrlOrNote', 'declarationAccepted',
+            'status', 'shortlisted', 'exam', 'interview', 'adminNotes', 'notes',
+            'reviewedBy', 'reviewedAt', 'statusHistory', 'archived', 'deleted',
+            'submittedDateText', 'createdAt', 'updatedAt',
+          ]);
 
-      // Keep Zero-PII status tracker synchronized with mobileHash & createdAt preserved
-      const mobileHash = await computeMobileVerificationHash(params.app.mobile);
-      const activeExam =
-        params.examPayload !== undefined ? params.examPayload : params.app.exam;
-      const activeInterview =
-        params.interviewPayload !== undefined
-          ? params.interviewPayload
-          : params.app.interview;
+          const appUpdates: Record<string, unknown> = {
+            status: params.status,
+            shortlisted: nextShortlisted,
+            adminNotes: cleanNotes,
+            notes: cleanNotes,
+            reviewedBy: reviewerEmail.slice(0, 254),
+            reviewedAt: nowIso,
+            statusHistory: nextHistory,
+            updatedAt: serverTimestamp(),
+          };
 
-      const resolvedStatusId =
-        statusSnap.exists() &&
-        typeof statusSnap.data()?.id === 'string' &&
-        isValidFirestoreId(statusSnap.data()?.id as string)
-          ? String(statusSnap.data()?.id)
-          : params.app.applicationCode;
-      const resolvedStatusJobId =
-        statusSnap.exists() &&
-        typeof statusSnap.data()?.jobId === 'string' &&
-        isValidFirestoreId(statusSnap.data()?.jobId as string)
-          ? String(statusSnap.data()?.jobId)
-          : isValidFirestoreId(params.app.jobId)
-          ? params.app.jobId
-          : 'general';
-
-      const statusData: Record<string, unknown> = {
-        id: resolvedStatusId,
-        jobId: resolvedStatusJobId,
-        jobTitle: (params.app.jobTitle || 'Position').slice(0, 160),
-        jobCategory: (params.app.jobCategory || 'Operations').slice(0, 100),
-        mobileHash,
-        status: params.status,
-        submittedDateText: (
-          params.app.submittedDateText || new Date().toISOString().slice(0, 10)
-        ).slice(0, 40),
-        ...(activeExam?.examDate
-          ? {
-              ...(activeExam.examTitle ? { examTitle: activeExam.examTitle } : {}),
-              examDate: activeExam.examDate,
-              ...(activeExam.startTime ? { examStartTime: activeExam.startTime } : {}),
-              ...(activeExam.endTime ? { examEndTime: activeExam.endTime } : {}),
-              ...(activeExam.duration ? { examDuration: activeExam.duration } : {}),
-              examTime: activeExam.examTime || '',
-              examLocation: activeExam.examLocation || '',
-              examType: activeExam.examType || '',
-              examInstructions: activeExam.examInstructions || '',
-              ...(typeof activeExam.totalMarks === 'number'
-                ? { examTotalMarks: Math.round(activeExam.totalMarks) }
-                : {}),
-              ...(typeof activeExam.passMarks === 'number'
-                ? { examPassMarks: Math.round(activeExam.passMarks) }
-                : {}),
-            }
-          : {}),
-        ...(activeInterview?.interviewDate
-          ? {
-              interviewDate: activeInterview.interviewDate,
-              interviewTime: activeInterview.interviewTime || '',
-              interviewLocation: activeInterview.interviewLocation || '',
-              ...(activeInterview.interviewType
-                ? { interviewType: activeInterview.interviewType }
-                : {}),
-              ...(activeInterview.interviewStatus
-                ? { interviewStatus: activeInterview.interviewStatus }
-                : {}),
-              interviewNotes: activeInterview.interviewNotes || '',
-            }
-          : {}),
-        updatedAt: serverTimestamp(),
-      };
-
-      if (statusSnap.exists()) {
-        const existingStatusData = statusSnap.data() as Record<string, unknown>;
-        const allowedStatusKeys = new Set([
-          'id', 'jobId', 'jobTitle', 'jobCategory', 'mobileHash', 'status', 'submittedDateText',
-          'examTitle', 'examDate', 'examStartTime', 'examEndTime', 'examDuration',
-          'examTime', 'examLocation', 'examType', 'examInstructions',
-          'examTotalMarks', 'examPassMarks',
-          'interviewDate', 'interviewTime', 'interviewLocation', 'interviewType',
-          'interviewStatus', 'interviewNotes', 'createdAt', 'updatedAt',
-        ]);
-        if (!hasValidFirestoreTimestamp(existingStatusData.createdAt)) {
-          statusData.createdAt = serverTimestamp();
-        }
-        for (const key of Object.keys(existingStatusData)) {
-          if (!allowedStatusKeys.has(key) && !(key in statusData)) {
-            statusData[key] = deleteField();
+          if (typeof existingAppData.id !== 'string' || !isValidFirestoreId(existingAppData.id)) {
+            appUpdates.id = params.app.id;
           }
-        }
-        batch.update(statusRef, statusData);
-      } else {
-        batch.set(statusRef, {
-          ...statusData,
-          createdAt: hasValidFirestoreTimestamp(params.app.createdAt)
-            ? params.app.createdAt
-            : serverTimestamp(),
+          if (
+            typeof existingAppData.applicationCode !== 'string' ||
+            !/^[A-Z0-9-]+$/.test(existingAppData.applicationCode) ||
+            existingAppData.applicationCode.length < 6
+          ) {
+            appUpdates.applicationCode = (
+              params.app.applicationCode || `HRF-${params.app.id.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16)}`
+            ).slice(0, 32);
+          }
+          if (typeof existingAppData.jobId !== 'string' || !isValidFirestoreId(existingAppData.jobId)) {
+            appUpdates.jobId = isValidFirestoreId(params.app.jobId) ? params.app.jobId : 'general';
+          }
+          if (
+            typeof existingAppData.jobSlug !== 'string' ||
+            !/^[a-z0-9-]+$/.test(existingAppData.jobSlug)
+          ) {
+            appUpdates.jobSlug = toJobSlug(params.app.jobTitle || 'career', params.app.jobCategory || 'job');
+          }
+          if (typeof existingAppData.jobTitle !== 'string' || existingAppData.jobTitle.trim().length < 1) {
+            appUpdates.jobTitle = (params.app.jobTitle || 'Position').slice(0, 160);
+          }
+          if (
+            typeof existingAppData.jobCategory !== 'string' ||
+            existingAppData.jobCategory.trim().length < 1
+          ) {
+            appUpdates.jobCategory = (params.app.jobCategory || 'Operations').slice(0, 100);
+          }
+          if (typeof existingAppData.fullName !== 'string' || existingAppData.fullName.trim().length < 2) {
+            appUpdates.fullName = (params.app.fullName || 'Applicant').slice(0, 120);
+          }
+          if (
+            typeof existingAppData.dateOfBirth !== 'string' ||
+            existingAppData.dateOfBirth.trim().length < 4
+          ) {
+            appUpdates.dateOfBirth = (params.app.dateOfBirth || '1998-01-01').slice(0, 32);
+          }
+          if (typeof existingAppData.gender !== 'string' || existingAppData.gender.trim().length < 1) {
+            appUpdates.gender = (params.app.gender || 'Not Specified').slice(0, 32);
+          }
+          if (typeof existingAppData.mobile !== 'string' || existingAppData.mobile.trim().length < 10) {
+            appUpdates.mobile = (params.app.mobile || '01700000000').slice(0, 32);
+          }
+          if (typeof existingAppData.email !== 'string') {
+            appUpdates.email = String(params.app.email || '').slice(0, 254);
+          }
+          if (
+            typeof existingAppData.presentAddress !== 'string' ||
+            existingAppData.presentAddress.trim().length < 3
+          ) {
+            appUpdates.presentAddress = (params.app.presentAddress || 'Chattogram').slice(0, 400);
+          }
+          if (
+            typeof existingAppData.educationLevel !== 'string' ||
+            existingAppData.educationLevel.trim().length < 1
+          ) {
+            appUpdates.educationLevel = (params.app.educationLevel || 'Not Specified').slice(0, 120);
+          }
+          if (typeof existingAppData.hasPreviousExperience !== 'boolean') {
+            appUpdates.hasPreviousExperience = Boolean(params.app.hasPreviousExperience);
+          }
+          if (
+            typeof existingAppData.appliedPosition !== 'string' ||
+            existingAppData.appliedPosition.trim().length < 1
+          ) {
+            appUpdates.appliedPosition = (
+              params.app.appliedPosition ||
+              params.app.jobTitle ||
+              'Position'
+            ).slice(0, 160);
+          }
+          if (typeof existingAppData.photoDataUrl !== 'string') {
+            appUpdates.photoDataUrl = String(params.app.photoDataUrl || '').slice(0, 400000);
+          }
+          if (typeof existingAppData.cvUrlOrNote !== 'string') {
+            appUpdates.cvUrlOrNote = String(params.app.cvUrlOrNote || '').slice(0, 1000);
+          }
+          if (
+            typeof existingAppData.submittedDateText !== 'string' ||
+            existingAppData.submittedDateText.trim().length < 4
+          ) {
+            appUpdates.submittedDateText = (
+              params.app.submittedDateText || new Date().toISOString().slice(0, 10)
+            ).slice(0, 40);
+          }
+          if (!hasValidFirestoreTimestamp(existingAppData.createdAt)) {
+            appUpdates.createdAt = serverTimestamp();
+          }
+          for (const key of Object.keys(existingAppData)) {
+            if (!allowedAppKeys.has(key)) {
+              appUpdates[key] = deleteField();
+            }
+          }
+
+          if (params.examPayload !== undefined) {
+            appUpdates.exam = params.examPayload;
+          }
+          if (params.interviewPayload !== undefined) {
+            appUpdates.interview = params.interviewPayload;
+          }
+          if (params.archived !== undefined) {
+            appUpdates.archived = params.archived;
+          }
+
+          const batch = writeBatch(firestore);
+          batch.update(appRef, appUpdates);
+
+          const mobileHash = await computeMobileVerificationHash(params.app.mobile);
+          const activeExam =
+            params.examPayload !== undefined ? params.examPayload : params.app.exam;
+          const activeInterview =
+            params.interviewPayload !== undefined
+              ? params.interviewPayload
+              : params.app.interview;
+
+          const resolvedStatusId =
+            statusSnap.exists() &&
+            typeof statusSnap.data()?.id === 'string' &&
+            isValidFirestoreId(statusSnap.data()?.id as string)
+              ? String(statusSnap.data()?.id)
+              : params.app.applicationCode;
+          const resolvedStatusJobId =
+            statusSnap.exists() &&
+            typeof statusSnap.data()?.jobId === 'string' &&
+            isValidFirestoreId(statusSnap.data()?.jobId as string)
+              ? String(statusSnap.data()?.jobId)
+              : isValidFirestoreId(params.app.jobId)
+              ? params.app.jobId
+              : 'general';
+
+          const statusData: Record<string, unknown> = {
+            id: resolvedStatusId,
+            jobId: resolvedStatusJobId,
+            jobTitle: (params.app.jobTitle || 'Position').slice(0, 160),
+            jobCategory: (params.app.jobCategory || 'Operations').slice(0, 100),
+            mobileHash,
+            status: params.status,
+            submittedDateText: (
+              params.app.submittedDateText || new Date().toISOString().slice(0, 10)
+            ).slice(0, 40),
+            ...(activeExam?.examDate
+              ? {
+                  ...(activeExam.examTitle ? { examTitle: activeExam.examTitle } : {}),
+                  examDate: activeExam.examDate,
+                  ...(activeExam.startTime ? { examStartTime: activeExam.startTime } : {}),
+                  ...(activeExam.endTime ? { examEndTime: activeExam.endTime } : {}),
+                  ...(activeExam.duration ? { examDuration: activeExam.duration } : {}),
+                  examTime: activeExam.examTime || '',
+                  examLocation: activeExam.examLocation || '',
+                  examType: activeExam.examType || '',
+                  examInstructions: activeExam.examInstructions || '',
+                  ...(typeof activeExam.totalMarks === 'number'
+                    ? { examTotalMarks: Math.round(activeExam.totalMarks) }
+                    : {}),
+                  ...(typeof activeExam.passMarks === 'number'
+                    ? { examPassMarks: Math.round(activeExam.passMarks) }
+                    : {}),
+                }
+              : {}),
+            ...(activeInterview?.interviewDate
+              ? {
+                  interviewDate: activeInterview.interviewDate,
+                  interviewTime: activeInterview.interviewTime || '',
+                  interviewLocation: activeInterview.interviewLocation || '',
+                  ...(activeInterview.interviewType
+                    ? { interviewType: activeInterview.interviewType }
+                    : {}),
+                  ...(activeInterview.interviewStatus
+                    ? { interviewStatus: activeInterview.interviewStatus }
+                    : {}),
+                  interviewNotes: activeInterview.interviewNotes || '',
+                }
+              : {}),
+            updatedAt: serverTimestamp(),
+          };
+
+          if (statusSnap.exists()) {
+            const existingStatusData = statusSnap.data() as Record<string, unknown>;
+            const allowedStatusKeys = new Set([
+              'id', 'jobId', 'jobTitle', 'jobCategory', 'mobileHash', 'status', 'submittedDateText',
+              'examTitle', 'examDate', 'examStartTime', 'examEndTime', 'examDuration',
+              'examTime', 'examLocation', 'examType', 'examInstructions',
+              'examTotalMarks', 'examPassMarks',
+              'interviewDate', 'interviewTime', 'interviewLocation', 'interviewType',
+              'interviewStatus', 'interviewNotes', 'createdAt', 'updatedAt',
+            ]);
+            if (!hasValidFirestoreTimestamp(existingStatusData.createdAt)) {
+              statusData.createdAt = serverTimestamp();
+            }
+            for (const key of Object.keys(existingStatusData)) {
+              if (!allowedStatusKeys.has(key) && !(key in statusData)) {
+                statusData[key] = deleteField();
+              }
+            }
+            batch.update(statusRef, statusData);
+          } else {
+            batch.set(statusRef, {
+              ...statusData,
+              createdAt: hasValidFirestoreTimestamp(params.app.createdAt)
+                ? params.app.createdAt
+                : serverTimestamp(),
+            });
+          }
+
+          await batch.commit();
         });
       }
 
-      await batch.commit();
       await logAdminActivity(
         'update_application',
         'jobApplications',
@@ -1343,7 +1732,7 @@ export function AdminRecruitmentPanel({
       setBannerMsg(`${params.app.applicationCode} — ${params.historyNote}`);
     } catch (err) {
       setErrorMsg(
-        formatAdminFirestoreError(err, 'job_application_update', {
+        formatRecruitmentActionError(err, 'job_application_update', {
           collection: 'jobApplications',
           documentId: params.app.id,
           path: `jobApplications/${params.app.id}`,
@@ -1470,25 +1859,42 @@ export function AdminRecruitmentPanel({
       if (!isValidFirestoreId(app.id)) {
         throw new AdminAuthError('validation/preflight-failed', 'আবেদনের আইডি সঠিক নয়।');
       }
-      const firestore = requireDb();
-      const appRef = doc(firestore, 'jobApplications', app.id);
-      const appSnap = await fetchDocFromServer(appRef);
-      if (!appSnap.exists()) {
-        throw new AdminAuthError(
-          'not-found',
-          `আবেদনটি (jobApplications/${app.id}) ইতিমধ্যে মুছে ফেলা হয়েছে।`
-        );
+      const idToken = await getOptionalIdToken();
+      await deleteApplicationInWorker(
+        app.id,
+        {
+          applicationCode: app.applicationCode,
+          jobId: app.jobId,
+          mobile: app.mobile,
+          nidNumber: app.nidNumber,
+        },
+        idToken
+      );
+
+      deletedAppIdsRef.current.add(app.id);
+      d1AppsRef.current = d1AppsRef.current.filter((a) => a.id !== app.id);
+      fsAppsRef.current = fsAppsRef.current.filter((a) => a.id !== app.id);
+      syncMergedApps();
+
+      if (db && auth?.currentUser) {
+        const firestore = db;
+        void tryFirestoreMirror(`jobApplications/${app.id}/delete`, async () => {
+          const appRef = doc(firestore, 'jobApplications', app.id);
+          const appSnap = await fetchDocFromServer(appRef).catch(() => null);
+          if (!appSnap?.exists()) return;
+          const batch = writeBatch(firestore);
+          batch.delete(appRef);
+          if (isValidFirestoreId(app.applicationCode)) {
+            const statusRef = doc(firestore, 'jobApplicationStatuses', app.applicationCode);
+            const statusSnap = await fetchDocFromServer(statusRef).catch(() => null);
+            if (statusSnap?.exists()) {
+              batch.delete(statusRef);
+            }
+          }
+          await batch.commit();
+        });
       }
-      const batch = writeBatch(firestore);
-      batch.delete(appRef);
-      if (isValidFirestoreId(app.applicationCode)) {
-        const statusRef = doc(firestore, 'jobApplicationStatuses', app.applicationCode);
-        const statusSnap = await fetchDocFromServer(statusRef);
-        if (statusSnap.exists()) {
-          batch.delete(statusRef);
-        }
-      }
-      await batch.commit();
+
       await logAdminActivity(
         'delete',
         'jobApplications',
@@ -1501,7 +1907,7 @@ export function AdminRecruitmentPanel({
       setBannerMsg(`${app.applicationCode} স্থায়ীভাবে ডিলিট করা হয়েছে।`);
     } catch (err) {
       setErrorMsg(
-        formatAdminFirestoreError(err, 'job_application_delete', {
+        formatRecruitmentActionError(err, 'job_application_delete', {
           collection: 'jobApplications',
           documentId: app.id,
           path: `jobApplications/${app.id}`,

@@ -324,3 +324,152 @@ export async function submitContactToWorker(payload: {
   });
 }
 
+export async function fetchJobsFromWorker(
+  includeHidden = false,
+  bearerToken?: string
+): Promise<{ ok: true; items: Record<string, unknown>[]; inactiveIds?: string[] }> {
+  return workerApiFetch(`/api/jobs${includeHidden ? '?includeHidden=1' : ''}`, {
+    method: 'GET',
+    bearerToken,
+  });
+}
+
+export async function fetchJobDetailFromWorker(
+  slugOrId: string,
+  includeHidden = false,
+  bearerToken?: string
+): Promise<{ ok: true; item: Record<string, unknown> }> {
+  return workerApiFetch(
+    `/api/jobs/${encodeURIComponent(slugOrId)}${includeHidden ? '?includeHidden=1' : ''}`,
+    {
+      method: 'GET',
+      bearerToken,
+    }
+  );
+}
+
+export async function saveJobToWorker(
+  id: string,
+  data: Record<string, unknown>,
+  options?: {
+    isNew?: boolean;
+    fallbackJob?: Record<string, unknown>;
+    bearerToken?: string;
+  }
+): Promise<{ ok: true; id: string; item: Record<string, unknown> }> {
+  const isNew = Boolean(options?.isNew);
+  return workerApiFetch(isNew ? '/api/jobs' : `/api/jobs/${encodeURIComponent(id)}`, {
+    method: isNew ? 'POST' : 'PATCH',
+    body: {
+      ...data,
+      id,
+      ...(options?.fallbackJob ? { fallbackJob: options.fallbackJob } : {}),
+    },
+    bearerToken: options?.bearerToken,
+  });
+}
+
+export async function deleteJobFromWorker(
+  id: string,
+  options?: {
+    hardDelete?: boolean;
+    fallbackJob?: Record<string, unknown>;
+    bearerToken?: string;
+  }
+): Promise<{ ok: true; deletedId: string; mode?: string }> {
+  return workerApiFetch(
+    `/api/jobs/${encodeURIComponent(id)}${options?.hardDelete ? '?hard=1' : ''}`,
+    {
+      method: 'DELETE',
+      body: options?.fallbackJob ? { fallbackJob: options.fallbackJob } : undefined,
+      bearerToken: options?.bearerToken,
+    }
+  );
+}
+
+export async function fetchApplicationsFromWorker(
+  bearerToken?: string
+): Promise<{ ok: true; items: Record<string, unknown>[] }> {
+  return workerApiFetch('/api/applications', {
+    method: 'GET',
+    bearerToken,
+  });
+}
+
+export async function submitApplicationToWorker(
+  payload: Record<string, unknown>
+): Promise<{ ok: true; id: string; applicationCode: string; item: Record<string, unknown> }> {
+  return workerApiFetch('/api/applications', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export async function updateApplicationInWorker(
+  id: string,
+  payload: Record<string, unknown>,
+  bearerToken?: string
+): Promise<{ ok: true; id: string; item: Record<string, unknown> }> {
+  return workerApiFetch(`/api/applications/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: payload,
+    bearerToken,
+  });
+}
+
+export async function deleteApplicationInWorker(
+  id: string,
+  payload?: {
+    applicationCode?: string;
+    jobId?: string;
+    mobile?: string;
+    nidNumber?: string;
+  },
+  bearerToken?: string
+): Promise<{ ok: true; deletedId: string }> {
+  return workerApiFetch(`/api/applications/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    body: payload,
+    bearerToken,
+  });
+}
+
+export async function lookupApplicationStatusFromWorker(
+  code: string,
+  mobile: string
+): Promise<{ ok: true; summary: Record<string, unknown> }> {
+  return workerApiFetch('/api/applications/status', {
+    method: 'POST',
+    body: { code, mobile },
+  });
+}
+
+export async function fetchJobExamsFromWorker(
+  bearerToken?: string
+): Promise<{ ok: true; items: Record<string, unknown>[] }> {
+  return workerApiFetch('/api/job-exams', {
+    method: 'GET',
+    bearerToken,
+  });
+}
+
+export async function saveJobExamToWorker(
+  payload: Record<string, unknown>,
+  bearerToken?: string
+): Promise<{ ok: true; id: string; item: Record<string, unknown> }> {
+  return workerApiFetch('/api/job-exams', {
+    method: 'POST',
+    body: payload,
+    bearerToken,
+  });
+}
+
+export async function deleteJobExamFromWorker(
+  id: string,
+  bearerToken?: string
+): Promise<{ ok: true; deletedId: string }> {
+  return workerApiFetch(`/api/job-exams/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    bearerToken,
+  });
+}

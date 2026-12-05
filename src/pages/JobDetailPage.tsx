@@ -17,6 +17,7 @@ import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/
 import { ApplicationStatusTracker } from '../components/ApplicationStatusTracker';
 import { resolveBilingualPair } from '../lib/bilingual';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
+import { WorkerApiError, fetchJobDetailFromWorker } from '../lib/workerApi';
 import {
   formatRecruitmentDateEn,
   getEmploymentTypeEn,
@@ -34,11 +35,37 @@ export function JobDetailPage() {
   useEffect(() => {
     let active = true;
     const loadJob = async () => {
-      if (!db || !slug) {
+      if (!slug) {
         if (active) setLoading(false);
         return;
       }
       setLoading(true);
+      let blockedInactiveInD1 = false;
+      try {
+        const d1Res = await fetchJobDetailFromWorker(slug, false);
+        if (!active) return;
+        const d1Job = d1Res.item as unknown as JobPosting;
+        if (d1Job && d1Job.status === 'Published' && !d1Job.deleted) {
+          setJob(d1Job);
+          const titleInfo = resolveBilingualPair(d1Job.titleEn, d1Job.title);
+          document.title = `${titleInfo.primary} – Careers | Home Recipe Foods`;
+          setLoading(false);
+          return;
+        }
+      } catch (err) {
+        if (err instanceof WorkerApiError && err.code === 'JOB_INACTIVE') {
+          blockedInactiveInD1 = true;
+        }
+      }
+
+      if (blockedInactiveInD1 || !db) {
+        if (active) {
+          setJob(null);
+          setLoading(false);
+        }
+        return;
+      }
+
       try {
         const snap = await getDocs(
           query(
@@ -54,7 +81,6 @@ export function JobDetailPage() {
           const data = snap.docs[0].data() as JobPosting;
           if (!data.deleted) foundJob = data;
         } else if (/^[a-zA-Z0-9_-]{1,128}$/.test(slug)) {
-          // Fallback lookup by document ID (/jobs/:jobId)
           try {
             const byIdSnap = await getDoc(doc(db, 'jobPostings', slug));
             if (byIdSnap.exists()) {

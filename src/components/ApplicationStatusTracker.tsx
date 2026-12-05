@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
+import { WorkerApiError, lookupApplicationStatusFromWorker } from '../lib/workerApi';
 import {
   APPLICATION_STATUS_META,
   computeMobileVerificationHash,
@@ -93,13 +94,29 @@ export function ApplicationStatusTracker({
       return;
     }
 
-    if (!db) {
-      setErrorMsg('Database connection is unavailable right now.');
-      return;
-    }
-
     setLoading(true);
     try {
+      try {
+        const d1Res = await lookupApplicationStatusFromWorker(cleanCode, mobile);
+        if (d1Res?.summary) {
+          setResult(d1Res.summary as unknown as JobApplicationStatusSummary);
+          return;
+        }
+      } catch (d1Err) {
+        if (d1Err instanceof WorkerApiError && d1Err.code === 'MOBILE_MISMATCH') {
+          setErrorMsg(
+            'Application ID and mobile number do not match. Please verify your mobile number.'
+          );
+          return;
+        }
+        // Not found in D1 or D1 unavailable — fallback to Firestore
+      }
+
+      if (!db) {
+        setNotFound(true);
+        return;
+      }
+
       const snap = await getDoc(doc(db, 'jobApplicationStatuses', cleanCode));
       if (!snap.exists()) {
         setNotFound(true);
